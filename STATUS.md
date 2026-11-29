@@ -77,6 +77,10 @@ chats only). Scope:
 
 - The Claude Code adapter (started; see Now).
 - Then a thin Canvas/Atlas/Navigator knowledge view.
+- Engine join, slices 1 and 2 (plan approved November 29:
+  [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md)): the
+  engine's own side is built in its repository; the app's side waits for
+  step 3's trial and the Claude Code adapter's live check to pass.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 

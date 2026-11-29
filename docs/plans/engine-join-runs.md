@@ -1,6 +1,6 @@
 # Engine Join, Slices 1 And 2: The Engine Helper And A Read-Only Runs Screen
 
-Status: Approved (Nov 29, 2026): owner's yes in thread "Join slices 1 and 2" ("1", answering "Yes, merge the plan", Nov 29, 2026); the engine side (slice 1) is already built in the engine's own repository; pull requests 2 to 6 not started.
+Status: Approved (Nov 29, 2026): owner's yes in thread "Join slices 1 and 2" ("1", answering "Yes, merge the plan", Nov 29, 2026); the engine side (slice 1) is already built in the engine's own repository; pull requests 2 to 6 wait for step 3's trial and the Claude Code adapter's live check to pass (see "Where This Sits").
 
 Builder: a Claude building session from the owner's CONVO-CORE project
 (`cloudwork-bot`). Reviewers: Codex on every pull request, plus the usual
@@ -40,6 +40,22 @@ replies one line at a time, and proves no process is left after Stop, quit or
 crash. The engine helper gets the same treatment, as its own small module so
 it doesn't widen the protected participant path. The Desk then asks the
 helper for runs and draws a plain list.
+
+## Where This Sits
+
+PLAN.md is the authority on build order. This is a thin, read-only first
+slice of PLAN.md's step 6 ("Agents working together: the Pi harness for
+agent profiles"): the engine it joins is built on Pi Durable, the foundation
+the owner chose on October 21.
+
+Owner decision, November 29, 2026 (thread "Join slices 1 and 2": "3", to
+"Right after step 3's trial and the Claude Code adapter's live check pass,
+ahead of steps 4 and 5"): pull requests 2 to 6 start only once both of those
+have passed. The reason is that pull request 3 changes the same supervisor
+the Claude Code adapter runs under, and that adapter's live check has not
+passed yet. Until then nothing from this plan is opened against the app, and
+the rest of step 6 stays where it is. PLAN.md and STATUS.md carry the same
+placement.
 
 ## Finish Line
 
@@ -178,7 +194,8 @@ typed. It is shown. Prompts and replies are not.
    helper is left.
 4. The status line.
 5. The Runs screen, on invented sample data.
-6. Switch it on in True Convo Test, and update STATUS.md.
+6. Switch it on in True Convo Test. STATUS.md lists this work from pull
+   request 1 on, and each later pull request updates its entry.
 
 ## Proofs
 
