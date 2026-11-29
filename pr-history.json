@@ -1,7 +1,7 @@
 {
  "schemaVersion": 1,
  "repository": "CloudworkSystems/open-convo",
- "takenAt": "2026-11-23T22:02:31.632Z",
+ "takenAt": "2026-11-29T18:42:13.300Z",
  "pulls": [
   {
    "number": 1,
@@ -9442,6 +9442,38 @@
    "headHash": "7d4424dd25cf2ce693617f41a522cc9940d53999",
    "updatedAt": "2026-11-22T18:26:13Z",
    "link": "https://github.com/CloudworkSystems/open-convo/pull/333"
+  },
+  {
+   "number": 334,
+   "title": "Plan: engine join slices 1 and 2, the engine helper and a read-only Runs screen",
+   "agent": "claude",
+   "state": "open",
+   "draft": "",
+   "branch": "claude/engine-join-runs-plan",
+   "createdAt": "2026-11-29T08:07:46Z",
+   "endedAt": "",
+   "daysOpen": "",
+   "commits": 4,
+   "filesChanged": 1,
+   "additions": 209,
+   "deletions": 0,
+   "areas": "docs/plans",
+   "labels": "agent: claude",
+   "codexRounds": 2,
+   "codexLatest": "open findings",
+   "codexP0": 0,
+   "codexP1": 3,
+   "codexP2": 0,
+   "codexP3": 0,
+   "outsideReviewer": "",
+   "outsideRounds": 0,
+   "outsideLatest": "",
+   "outsideCommit": "",
+   "outsideOnHead": "",
+   "ownerApproved": "",
+   "headHash": "842fd03d75f9bc88de2c76fc029c9e5a0b41d50c",
+   "updatedAt": "2026-11-29T17:58:20Z",
+   "link": "https://github.com/CloudworkSystems/open-convo/pull/334"
   }
  ]
 }
