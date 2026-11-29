@@ -48,9 +48,10 @@ In True Convo Test, never the real app:
 1. A status line reads "Engine: running" with the helper's version. After
    quitting from the menu, after Command-Q, and after the app is killed, no
    helper process is left.
-2. The owner runs an engine job from the command line, on invented work, and
-   sees it appear on the Runs screen within a few seconds, with its steps and
-   their pass or fail.
+2. The owner runs an engine job from the command line, on invented work and
+   writing to the test logbook, and sees it appear on the Runs screen within
+   a few seconds, with its steps and their pass or fail. Jobs in the real
+   logbook never appear.
 3. The real True Convo app is unchanged.
 
 ## In And Out
@@ -120,9 +121,18 @@ typed. It is shown. Prompts and replies are not.
   True Convo Test's settings. It never searches the disk for an engine.
 - It runs in its own process group, and the app proves the group is empty
   after Stop, quit and crash, the same proof the Claude adapter uses.
-- The logbook is a plain file at `~/.tca/trace.db`. That is acceptable for
-  invented data only, which is this repo's rule for anything outside the
-  protected store. The Runs screen says so in one line.
+- The engine's real logbook (`~/.tca/trace.db`) already holds the owner's
+  real jobs, so True Convo Test never reads it. Test uses a separate logbook
+  holding invented jobs only, at a path the owner sets in Test's settings
+  (for example `~/.tca/test/trace.db`). The app always starts the helper with
+  `--db <that path>`, never without it, so the helper's own default is never
+  used. The app refuses to start the helper when the setting is empty or
+  names the real logbook (compared after resolving the full path), and says
+  so in the status line. The command-line jobs for the trial write to the
+  same test logbook (`TCA_TRACE_DB=<that path>`).
+- That test logbook is a plain file, which is acceptable for invented data
+  only, this repo's rule for anything outside the protected store. The Runs
+  screen says so in one line.
 - If `contractVersion` doesn't match, the app shows that and asks nothing
   else.
 - New code goes in its own module (`EngineHelper…`), not under the
@@ -133,7 +143,8 @@ typed. It is shown. Prompts and replies are not.
 
 1. **No connection.** Node or the helper isn't at the path set: the status
    line reads "Engine: not found" with the path it tried. The rest of the app
-   works as before.
+   works as before. The logbook setting is empty or names the real logbook:
+   "Engine: not started, set a test logbook", and the helper isn't run.
 2. **Interrupted.** The helper crashes or is killed: "Engine: stopped". The
    Runs screen keeps what it had, marked as old, with a Retry button. One
    retry, then it waits for the owner. No restart loop. If the app quits or
@@ -175,14 +186,16 @@ In True Convo Test, with an invented logbook:
 1. The status line reads "Engine: running" with a version.
 2. Quit from the menu, with Command-Q, and by force quit; each time Activity
    Monitor shows no helper left.
-3. A job run from the command line shows up on Runs within a few seconds,
-   with its steps and pass or fail.
-4. Set a wrong helper path: "Engine: not found" with the path.
-5. Kill the helper: "Engine: stopped", old list kept, Retry works once.
-6. Point at an empty folder: "No jobs have run yet".
-7. Hang the helper (a test switch that stops it answering): after five
+3. A job run from the command line into the test logbook shows up on Runs
+   within a few seconds, with its steps and pass or fail.
+4. Set the logbook setting to the real logbook, or leave it empty: the helper
+   isn't started and the status line says why. No real job ever shows.
+5. Set a wrong helper path: "Engine: not found" with the path.
+6. Kill the helper: "Engine: stopped", old list kept, Retry works once.
+7. Point at an empty folder: "No jobs have run yet".
+8. Hang the helper (a test switch that stops it answering): after five
    seconds it reads as stopped and no process is left.
-8. No message on any of these shows a raw error.
-9. The real True Convo app is unchanged.
+9. No message on any of these shows a raw error.
+10. The real True Convo app is unchanged.
 
 — Claude, CONVO-CORE project, thread "Join slices 1 and 2"
