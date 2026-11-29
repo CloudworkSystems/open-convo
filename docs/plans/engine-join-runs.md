@@ -93,7 +93,7 @@ envelope style of
 | --- | --- | --- |
 | `hello` | `{}` | `name`, `helperVersion`, `contractVersion:1`, `operations`, `logbook` (`ready`, `missing` or `unreadable`) |
 | `runs.list` | `{limit?}`, 1 to 200, default 50 | `logbook`, `runs`: newest first, each with id, kind, short title, status, failure, lanes, start and end times, and step counts |
-| `runs.get` | `{runId}` | `run`, `steps` (each with its gate checks), `events` (type, name, step, time and duration only) |
+| `runs.get` | `{runId}` | `run`, `steps` (each with its gate checks), `events` (type, name, step, time and duration only), `truncated` |
 | `bye` | `{}` | none; the helper then exits |
 
 Refusal reasons: `malformed-envelope`, `unsupported-version`,
@@ -106,6 +106,14 @@ What the helper promises, each proved by its own tests:
   and never creates it. The file is byte-for-byte unchanged after reads.
 - It never reads event payloads, which hold every prompt and reply. Text it
   does return is clipped (titles at 200 characters, notes at 300).
+- Every reply is bounded, however long the job (Codex P1 on #334, round 2).
+  `runs.list` returns at most 200 runs. `runs.get` returns at most 200
+  steps, 10 checks per step, 20 items per check and 500 events, and no reply
+  line passes 1 MiB: past that, events and then steps are cut from the end.
+  A cut reply says `truncated: true`, and the Runs screen shows "Some steps
+  of this job aren't shown." The app reads at most 1 MiB plus 64 KiB per
+  reply line and treats anything longer as a bad reply. The shared test
+  cases include one job past every limit.
 - It exits after `bye`, and when its standard input closes.
 - No logbook yet is an empty list, not an error.
 
