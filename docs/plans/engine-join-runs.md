@@ -1,6 +1,6 @@
 # Engine Join, Slices 1 And 2: The Engine Helper And A Read-Only Runs Screen
 
-Status: Draft (Nov 29, 2026): proposed for the owner's yes; the engine side (slice 1) is already built in the engine's own repository.
+Status: Approved (Nov 29, 2026): owner's yes in thread "Join slices 1 and 2" ("1", answering "Yes, merge the plan", Nov 29, 2026); the engine side (slice 1) is already built in the engine's own repository; pull requests 2 to 6 not started.
 
 Builder: a Claude building session from the owner's CONVO-CORE project
 (`cloudwork-bot`). Reviewers: Codex on every pull request, plus the usual
