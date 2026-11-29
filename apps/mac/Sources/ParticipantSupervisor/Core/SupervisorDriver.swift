@@ -129,9 +129,12 @@ final class DarwinSupervisor: SupervisorSystem {
             return engine.exitCode   // 3: spawned nothing
         }
 
-        // Only the pinned command line, from an empty private folder; anything
+        // Only the pinned command line (Claude Code's, or the engine helper's
+        // under the network block), from an empty private folder; anything
         // else spawns nothing, whoever started this supervisor.
-        guard CLICommandLineRule.isPinned(cliArguments), WorkingFolderRule.currentDirectoryIsPrivateEmpty(),
+        let pinned = CLICommandLineRule.isPinned(cliArguments)
+            || EngineHelperCommandLineRule.isPinned(binary: cliPath, arguments: cliArguments)
+        guard pinned, WorkingFolderRule.currentDirectoryIsPrivateEmpty(),
               let pid = spawnCLI(path: cliPath, arguments: cliArguments) else {
             engine.spawnFailed(now: monotonicMillis())
             return engine.exitCode
