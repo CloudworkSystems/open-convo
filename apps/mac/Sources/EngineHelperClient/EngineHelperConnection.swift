@@ -98,12 +98,23 @@ public actor EngineHelperConnection {
     private var generation = 0
     private var pending: (id: String, continuation: CheckedContinuation<Data, any Error>)?
     private var groupCleared = false
-    /// A start is between its first line and its return.
-    private var startInFlight = false
+    // Lifecycle rules, so start and stop can't interleave whatever the callers do:
+    // 1. Starts and stops run one at a time, in order (`lifecycleTail`).
+    // 2. Starts asked for while one is waiting or running share its result.
+    // 3. No start is taken while any Stop is in progress.
+    // 4. A Stop cancels the start it found waiting or running (`stopEpoch`),
+    //    then runs after it and ends whatever is left.
+    /// The last start or stop queued; the next one waits for it.
+    private var lifecycleTail: Task<Void, Never>?
+    /// The start now waiting or running, shared by every caller meanwhile.
+    private var startTask: Task<EngineHelperStatus, Never>?
+    /// Stops between their first line and their return.
+    private var stopsInProgress = 0
     /// Counts Stops, so a start that was waiting when one arrived gives up.
     private var stopEpoch = 0
-    /// After `bye`: its reply and the process's end are expected.
-    private var stopping = false
+    /// True while any Stop is in progress: no request is taken, and the
+    /// helper's last lines and its end are expected.
+    private var stopping: Bool { stopsInProgress > 0 }
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     /// A participant run's stdout allowance counts every byte over the
@@ -131,15 +142,31 @@ public actor EngineHelperConnection {
     /// Starts the helper and says hello. Returns the status it ends in.
     @discardableResult
     public func start() async -> EngineHelperStatus {
+        // Rule 3: nothing starts while a Stop is in progress.
+        if stopping { return status }
+        // Rule 2: join the start already waiting or running.
+        if let startTask { return await startTask.value }
         if case .running = status { return status }
-        // One start at a time, whatever the status does meanwhile: the old
-        // helper's last events can flip it while this start waits for cleanup.
-        if startInFlight { return status }
-        startInFlight = true
-        defer { startInFlight = false }
-        status = .starting
-        // A Stop that arrives while this start waits cancels it.
         let epoch = stopEpoch
+        let previous = lifecycleTail
+        let task = Task { [weak self] () -> EngineHelperStatus in
+            await previous?.value
+            guard let self else { return .stopped }
+            return await self.startInOrder(epoch: epoch)
+        }
+        startTask = task
+        lifecycleTail = Task { _ = await task.value }
+        let result = await task.value
+        if startTask == task { startTask = nil }
+        return result
+    }
+
+    /// One start, run in its turn. `epoch` is the Stop count when it was asked for.
+    private func startInOrder(epoch: Int) async -> EngineHelperStatus {
+        // Rule 4: a Stop arrived while this start waited its turn.
+        guard epoch == stopEpoch else { return status }
+        if case .running = status { return status }
+        status = .starting
         await endProcess()
         guard epoch == stopEpoch else {
             status = .stopped
@@ -242,10 +269,23 @@ public actor EngineHelperConnection {
     /// its input, then the supervisor's stop. Returns once the group is
     /// cleared or the supervisor is gone.
     public func stop() async {
-        // From here no new request is taken, and a waiting one fails.
-        stopping = true
+        // From here no new request or start is taken, a waiting request
+        // fails, and a start in its turn gives up.
+        stopsInProgress += 1
         stopEpoch += 1
         fail(.stopped)
+        let previous = lifecycleTail
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.stopInOrder()
+        }
+        lifecycleTail = task
+        await task.value
+        stopsInProgress -= 1
+    }
+
+    /// One stop, run in its turn, after any start that was ahead of it.
+    private func stopInOrder() async {
         if let process,
            let line = EngineHelperCodec.requestLine(id: UUID().uuidString.lowercased(), operation: "bye", payload: [:]) {
             // The bye reply is not waited for: the helper exits after it, and
@@ -253,7 +293,6 @@ public actor EngineHelperConnection {
             if process.writeInput(line) { _ = await waitCleared(for: .seconds(2)) }
         }
         await endProcess()
-        stopping = false
         if status != .notSet, !isNotFound { status = .stopped }
     }
 

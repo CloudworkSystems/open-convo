@@ -53,6 +53,7 @@ enum FakeHelper {
     const quiet = args.includes("--test-stop-answering");
     const doc = JSON.parse(readFileSync(new URL("./engine-helper-v1.json", import.meta.url), "utf8"));
     const logbook = db.includes("missing") ? "missing" : "sample";
+    const slowBye = db.includes("slow-bye");
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const rl = createInterface({ input: process.stdin });
     let hellos = 0;
@@ -86,9 +87,9 @@ enum FakeHelper {
       process.stdout.write(JSON.stringify(reply) + "\n");
       if (req.operation === "hello") hellos += 1;
       if (req.operation === "hello" && db.includes("crash")) process.exit(3);
-      if (req.operation === "bye") process.exit(0);
+      if (req.operation === "bye") { if (slowBye) setTimeout(() => process.exit(0), 1000); else process.exit(0); }
     });
-    rl.on("close", () => process.exit(0));
+    rl.on("close", () => { if (slowBye) setTimeout(() => process.exit(0), 1000); else process.exit(0); });
     """#
 
     /// A folder with the fake helper and the cases beside it, plus a private
@@ -322,6 +323,55 @@ struct EngineHelperLiveTests {
         #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
         let grown = residentBytes() - before
         #expect(grown < 16 * 1_048_576, "memory grew by \(grown) bytes for a 64 MiB endless line")
+    }
+
+    @Test("Starts and stops fired together in any order: when every Stop has returned and no later start was made, nothing runs")
+    func startStopStorm() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        for round in 0..<6 {
+            let connection = setup.connection(round % 2 == 0 ? "invented-sample.db" : "invented-crash.db")
+            if round % 3 != 0 { _ = await connection.start() }
+            await withTaskGroup(of: Void.self) { group in
+                for i in 0..<12 {
+                    group.addTask {
+                        try? await Task.sleep(for: .milliseconds(Int.random(in: 0...30)))
+                        if i % 3 == 0 { await connection.stop() } else { _ = await connection.start() }
+                    }
+                }
+            }
+            // The storm may end on a start; one last Stop settles it.
+            await connection.stop()
+            #expect(await connection.status == .stopped)
+            #expect(await waitUntil(seconds: 20) { setup.processes().isEmpty }, "round \(round): no process left: \(setup.processes())")
+            // And nothing comes up afterwards by itself.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(setup.processes().isEmpty, "round \(round): a helper came up after Stop")
+        }
+    }
+
+    @Test("A start made while a Stop is in progress is not taken")
+    func noStartDuringStop() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        // This helper takes a second to leave after bye, so Stop is in progress for about that long.
+        let connection = setup.connection("invented-slow-bye.db")
+        #expect(await connection.start() == .running(version: "0.1.0"))
+        let began = Date()
+        async let stopped: Void = connection.stop()
+        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<20 {
+            _ = await connection.start()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(Date().timeIntervalSince(began) < 0.9, "every start above was made while Stop was in progress")
+        await stopped
+        #expect(await connection.status == .stopped)
+        #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(setup.processes().isEmpty, "a start made during Stop came up afterwards")
+        #expect(await connection.start() == .running(version: "0.1.0"), "a start after Stop returned works")
+        await connection.stop()
     }
 
     @Test("Overlapping retries start one helper, and stop leaves none")
