@@ -143,3 +143,38 @@ test('a reply with an unknown refusal reason or extra envelope field is dropped,
   await assert.rejects(port.laterSet(false), (error: Error) => !(error instanceof FirstRunRefused));
   await assert.rejects(port.laterNext(), (error: Error) => !(error instanceof FirstRunRefused));
 });
+
+// The engine's own shared cases (docs/engine-helper-v2.json): every ok reply to
+// a screen request must pass the page's checks unchanged.
+test("every ok reply in the engine's shared cases passes the page's checks", async () => {
+  const shared = JSON.parse(readFileSync(new URL('../../../../docs/engine-helper-v2.json', import.meta.url), 'utf8')) as {
+    contractVersion: number; cases: { name: string; requests: Wire[]; replies: Wire[] }[];
+  };
+  assert.equal(shared.contractVersion, 2);
+  const calls: Record<string, (port: FirstRunPort, body: Wire) => Promise<unknown>> = {
+    'setup.check': (port, body) => port.setupCheck(body.again ? { again: true } : undefined),
+    'interview.next': (port, body) => port.interviewNext(body.launch ? { launch: true } : undefined),
+    'interview.answer': (port, body) => port.interviewAnswer(body.questionId, body.answer),
+    'interview.skip': (port, body) => port.interviewSkip(body.questionId),
+    'interview.stop': (port) => port.interviewStop(),
+    'fact.decide': (port, body) => port.factDecide(body.factId, body.decision, body.text),
+    'facts.share': (port, body) => port.factsShare(body.memoryIds, body.allow),
+    'room.ask': (port, body) => port.roomAsk(body.question),
+    'later.next': (port) => port.laterNext(),
+    'later.answer': (port, body) => port.laterAnswer(body.questionId, body.answer),
+    'later.skip': (port, body) => port.laterSkip(body.questionId),
+    'later.set': (port, body) => port.laterSet(body.on),
+  };
+  let checked = 0;
+  for (const entry of shared.cases) {
+    for (const [index, reply] of entry.replies.entries()) {
+      const request = entry.requests[index]?.request;
+      if (!request || reply.outcome !== 'ok' || !calls[reply.operation]) continue;
+      const { v, requestId, operation, outcome, ...fields } = reply;
+      const { port } = await engineFor(() => ({ outcome: 'ok', reply: fields }));
+      await assert.doesNotReject(calls[reply.operation](port, request.payload), `${entry.name}: ${operation}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked >= 30, `checked ${checked} replies`);
+});

@@ -49,7 +49,9 @@ invalid-payload payload-too-large unknown-question unknown-fact
 no-room-tools memory-locked
 ```
 
-`memory-locked` means the test memory can't be opened (no Keychain key, or
+An unexpected fault inside the engine (a full disk, say) gets no reply: the
+helper writes one line to standard error and exits with code 1, and the app
+treats it as stopped. `memory-locked` means the test memory can't be opened (no Keychain key, or
 the person said no to the Keychain). A refused request changed nothing.
 
 ## Waiting Times
@@ -155,7 +157,10 @@ the person typed them on this screen.
 
 ## The Shared Cases
 
-[engine-helper-v2.json](engine-helper-v2.json) holds invented cases. Each
+[engine-helper-v2.json](engine-helper-v2.json) holds 35 invented cases. Its
+SHA-256 is `2c23f8e2e9139e8f389402216d824acfc9906b5ee59d5d75079c943b107c022f`,
+and the engine pins that value (CONVO-CORE branch `first-run-helper`,
+commit `bb671ab`, `tca/bridge/scripts/first-run-helper-vectors.mts`). Each
 runs on a fresh test folder with a fake AI tool and a fake Mac, so no case
 reaches the network or a real tool. The engine replays every case through
 its helper and pins the file's SHA-256. The Swift side parses every reply
