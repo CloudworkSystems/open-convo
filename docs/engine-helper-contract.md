@@ -134,7 +134,11 @@ after JSON parsing.
 
 - The engine replays every case through its helper, byte for byte, and pins
   the file's SHA-256, so a change on one side fails the other's tests until
-  both change together.
+  both change together. The 20-case file's SHA-256 is
+  `3d05839ad88b34e8898e097f030f879600233c7f8ef9b773e7e5d30335a73c93`, and the
+  engine's copy pins that value (CONVO-CORE commit `cd3937e`,
+  `tca/bridge/scripts/helper-vectors.mts`). This pull request's description
+  quotes the earlier 19-case hash; this line is the current one.
 - The Swift side (pull request 3) parses every reply into its own types,
   refuses the ones its types don't allow, and uses the cases as the replies
   of its fake helper.
