@@ -1,6 +1,6 @@
 # Self-Update and Sharing the Mac App
 
-Status: Approved on the owner's yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by the owner on November 30: his own website. Fresh yes on November 30, 12:11 AM Eastern, covering Codex rounds 1 and 2. The independent review's two P1 fixes (the key backup's vault and the test copy's Sparkle), Codex's round 3 P1 (hardened runtime on the release path only) and round 5 P1 (either credential alone can push an update) change requirements and wait for his new yes.
+Status: Approved on the owner's yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by the owner on November 30: his own website. Fresh yes on November 30, 12:11 AM Eastern, covering Codex rounds 1 and 2. The independent review's two P1 fixes (the key backup's vault and the test copy's Sparkle), Codex's round 3 P1 (hardened runtime on the release path only) round 5 P1 (either credential alone can push an update) and round 6 P1s (a DMG download with a move to Applications, and the split install-failure checks) change requirements and wait for his new yes.
 
 Builder: Claude building sessions. Reviewer: Codex, plus an independent review, per OPEN-CONVO's AGENTS.md. Finish line: under "Finish Line" below.
 
@@ -10,7 +10,7 @@ Today the True Convo app is like a cake you can only bake in your own kitchen. Y
 
 1. **Apple's stamp.** Apple checks the app for anything harmful and stamps it, so a stranger's Mac opens it without a scary warning. That needs the $99 Apple Developer account.
 2. **A doorbell for updates.** The app checks a small list on the internet now and then. If the list names a newer version, it asks "Update now?" and swaps itself out. Each new version carries two locks: your secret seal and Apple's Developer ID stamp. The app takes an update when either one matches, so you can replace a lost seal using the stamp, or a changed stamp using the seal. That also means either one on its own, in the wrong hands, is enough to push a fake update, so both stay locked away where only you can reach them.
-3. **A shelf to put it on.** Somewhere people download it from. You put each new version up by hand. No bot does it.
+3. **A shelf to put it on.** Somewhere people download it from. You put each new version up by hand. No bot does it. The download is a disk image with an Applications shortcut, and the app offers to move itself into Applications, because a Mac won't let an app update itself while it runs straight from the Downloads folder.
 
 Nothing here happens on its own. You approve each release, every time.
 
@@ -40,10 +40,10 @@ Nothing here happens on its own. You approve each release, every time.
 - `SUFeedURL` points at the appcast, an XML list of versions, and must be an `https://` address. The app refuses to start its updater with any other feed address. There are no automatic downloads: the app asks before it installs. The user can turn checking off.
 - Sparkle's system profile stays off (`SUEnableSystemProfiling` false, its default), so a check sends nothing beyond what any web request does.
 - The test copy ("True Convo Test") runs the same program, so it embeds `Sparkle.framework` the same way as the real app and signs it ad hoc without the hardened runtime, so it builds, loads Sparkle and opens. Its updater is off: its `Info.plist` has no `SUFeedURL`, `SUEnableAutomaticChecks` is false, and it shows no "Check for Updates" item. It can never check for or install any update, the real app's included.
-- New script `apps/mac/scripts/make_release.sh`. It takes a notarized app, makes the zip, signs it with `sign_update`, and writes the appcast entry. It stops there. Uploading is the owner's step.
+- New script `apps/mac/scripts/make_release.sh`. It takes a notarized app, makes the update zip, signs it with `sign_update`, and writes the appcast entry. It also makes the first-download DMG (the app plus an Applications shortcut), signs it with the Developer ID, notarizes and staples it. It stops there. Uploading is the owner's step.
 
 **Part 3: the shelf.**
-- Host: the owner's own website (his pick, November 30). Which domain and service is still open. The suggestion is a static host such as Cloudflare, holding the zip and the appcast. It works while the repo is private. Later options are GitHub Releases (needs a public repo) and a Homebrew cask that points at either one. The Mac App Store is ruled out, because its sandbox blocks typing at the cursor and running the Claude CLI. Uploads are by hand; no bot account touches them.
+- Host: the owner's own website (his pick, November 30). Which domain and service is still open. The suggestion is a static host such as Cloudflare, holding the DMG for first downloads, the update zip and the appcast. The download page offers only the DMG, never the bare zip. It works while the repo is private. Later options are GitHub Releases (needs a public repo) and a Homebrew cask that points at either one. The Mac App Store is ruled out, because its sandbox blocks typing at the cursor and running the Claude CLI. Uploads are by hand; no bot account touches them.
 - The EdDSA private key gets a backup in one of the owner's personal 1Password vaults, never the agents' vault "True Convo AI". No script, agent or service account ever reads the key or its backup. Losing it doesn't strand installed copies: an update signed by the current Developer ID can bring in a new EdDSA public key. Anyone who holds the key alone could push code to every copy, so a lost or leaked key is handled by rotating it with the Developer ID, and a lost or leaked Developer ID by rotating it with the key, following the written rotation procedure.
 - The Developer ID signing identity stays in the owner's login keychain. No agent reads it. It is the second lock, and on its own it can push an update, so it gets the same care as the EdDSA key. Release signing runs only as a command the owner starts on his Mac.
 - Version numbers: `CFBundleShortVersionString` for people, plus a `CFBundleVersion` that always goes up, which Sparkle compares.
@@ -71,7 +71,7 @@ Nothing here happens on its own. You approve each release, every time.
 5. A tampered N+1 (one byte changed) is refused, with the message above.
 6. True Convo Test never offers the real app's update.
 7. With the network off, version N checks for updates, shows nothing and keeps working; with it back on, the next check finds N+1.
-8. Quitting or cutting the network partway through installing N+1 leaves version N opening normally.
+8. Cutting the network partway through downloading N+1 leaves version N running and opening normally, and a later check, with the network back, downloads and installs N+1 cleanly.
 9. On a fresh install, the app asks once whether to check for updates, with yes as the default, and doesn't ask again.
 10. The refusal message in check 5 is in plain words, and its "Copy details" button copies the log, which holds no key material, seal or file path.
 11. Packaging keeps Sparkle's framework links (the bundle passes `codesign --verify --strict`), and refuses the bundle when a link planted inside `Sparkle.framework` points outside it, or is absolute.
@@ -80,6 +80,8 @@ Nothing here happens on its own. You approve each release, every time.
 13. The packaged app's `Info.plist` has an `https://` `SUFeedURL` and `SUEnableSystemProfiling` off, and a build with an `http://` feed address is refused.
 14. The packaged app's `Info.plist` sets `SUAllowsAutomaticUpdates` and `SUAutomaticallyUpdate` to NO, and neither the first-run prompt nor Sparkle's settings offer automatic install.
 15. An N+1 signed with both a wrong EdDSA key and a wrong Developer ID is refused, with the message in check 5, and version N keeps running.
+16. A forced installer failure (a corrupted N+1 archive, or one signed wrongly) leaves version N intact, and N reopens normally.
+17. The DMG, downloaded through a web browser so the file is quarantined, opens without a warning (`spctl` accepts it). Installed the way a user would, by dragging the app to Applications, version N then finds, installs and relaunches as N+1. Opened straight from the DMG or from Downloads, the app offers to move itself to Applications before it checks for updates.
 
 ## Carried To The Build
 
@@ -91,6 +93,13 @@ Findings from this plan's review after Codex round 2. These are requirements for
    - A test builds an update signed with a wrong EdDSA key and a wrong Developer ID (a throwaway test identity) and checks that version N refuses it with the "couldn't be checked" message and keeps running. Finish-line check 15 covers it.
    - A short written rotation procedure goes in `apps/mac/` beside the release scripts: how the owner replaces a lost or leaked EdDSA key using a Developer ID-signed update, and how he replaces a changed Developer ID using an EdDSA-signed update, never both in one release. It names no key values and no paths to key material.
    - Storage stays as above: the EdDSA key and its backup only in the owner's personal vault and login keychain, the Developer ID only in his login keychain, with no agent, script or service account access to either.
+4. **App Translocation** (Codex P1 on #336, round 6). An app opened straight from an extracted, quarantined ZIP can run from a read-only translocated copy, and Sparkle can't replace it. So:
+   - The first download is a notarized, stapled DMG holding the app and an Applications shortcut. `make_release.sh` builds, signs, notarizes and staples it. The ZIP is only the Sparkle update archive, named in the appcast, and the download page never offers it.
+   - On launch, when the app runs from outside `/Applications` (translocated, or from the DMG or Downloads), it offers to move itself to Applications and relaunch, and it doesn't start an update check until it runs from there.
+   - Finish-line check 17: download the DMG through a browser so it is quarantined, install it the way a user would, then confirm an update from N to N+1 works.
+5. **Install-failure checks** (Codex P1 on #336, round 6). Quitting during an install is Sparkle's normal handoff: its installer finishes replacing the app after the app exits, so ending on N+1 there is correct, not a failure. The old quit-during-install check is replaced by two:
+   - Cut the network during the download: the app stays on N, and a later check retries cleanly (finish-line check 8).
+   - Force an installer failure with a corrupted or wrongly signed archive: N stays intact and reopens (finish-line check 16).
 
 ## Needs the Owner
 
