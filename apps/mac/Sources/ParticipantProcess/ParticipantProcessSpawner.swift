@@ -128,6 +128,11 @@ enum ParticipantInput: Sendable {
 /// dropped, so a runaway CLI can neither grow memory nor block on a full pipe.
 public struct ParticipantProcessLimits: Equatable, Sendable {
     public var stdoutBytes = 32 * 1_048_576
+    /// False (every participant run): `stdoutBytes` counts the whole run.
+    /// True (the engine helper, which lives for many replies): it counts one
+    /// line, starting again after each newline, so a line that never ends is
+    /// cut off here, before anything is queued for the reader of `events`.
+    public var stdoutBytesPerLine = false
     public var stderrBytes = 65_536
     public var readChunk = 65_536
 
@@ -505,12 +510,12 @@ public final class SpawnedParticipant: @unchecked Sendable {
         }
 
         Self.startReader(.stdout, name: "participant-stdout", descriptor: stdoutRead, keep: limits.stdoutBytes,
-                         chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
+                         perLine: limits.stdoutBytesPerLine, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
                          data: { .stdout($0) }, limit: .stdoutLimitReached,
                          closed: { .stdoutClosed(totalBytes: $0) },
                          failed: { .stdoutReadFailed(totalBytes: $0, failure: $1) })
         Self.startReader(.stderr, name: "participant-stderr", descriptor: stderrRead, keep: limits.stderrBytes,
-                         chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
+                         perLine: false, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
                          data: { .stderr($0) }, limit: nil,
                          closed: { .stderrClosed(totalBytes: $0) },
                          failed: { .stderrReadFailed(totalBytes: $0, failure: $1) })
@@ -590,7 +595,7 @@ public final class SpawnedParticipant: @unchecked Sendable {
     /// Drains one output pipe until EOF (`closed`) or a failed read
     /// (`failed`, with the errno's fixed class); EINTR is retried.
     private static func startReader(_ pipe: ParticipantOutputPipe, name: String, descriptor: Int32, keep: Int,
-                                    chunk: Int, read: ParticipantPipeRead,
+                                    perLine: Bool, chunk: Int, read: ParticipantPipeRead,
                                     yield: @escaping @Sendable (ParticipantProcessEvent) -> Void,
                                     done: @escaping @Sendable () -> Void,
                                     data: @escaping @Sendable (Data) -> ParticipantProcessEvent,
@@ -608,6 +613,29 @@ public final class SpawnedParticipant: @unchecked Sendable {
                 if result.count > 0 {
                     let count = min(result.count, buffer.count)
                     total += count
+                    if perLine, !limitReported {
+                        // The allowance is per line: walk the chunk a line at
+                        // a time, and stop for good at the first line over it.
+                        var start = 0
+                        var taken = 0
+                        while start < count {
+                            let newline = buffer[start..<count].firstIndex(of: 0x0A)
+                            let end = newline.map { $0 + 1 } ?? count
+                            let length = end - start
+                            if kept + length > keep {
+                                taken = start + max(0, keep - kept)
+                                limitReported = true
+                                break
+                            }
+                            kept = newline == nil ? kept + length : 0
+                            start = end
+                            taken = end
+                        }
+                        if taken > 0 { yield(data(Data(buffer[0..<taken]))) }
+                        if limitReported, let limit { yield(limit) }
+                        continue
+                    }
+                    if perLine { continue }   // past the limit: read and drop
                     let room = max(0, keep - kept)
                     if room > 0 {
                         let taken = min(room, count)

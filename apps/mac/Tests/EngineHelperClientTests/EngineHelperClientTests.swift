@@ -65,6 +65,14 @@ enum FakeHelper {
         return;
       }
       if (db.includes("garbage") && req.operation !== "hello") { process.stdout.write("not json\n"); return; }
+      if (db.includes("endless") && req.operation === "runs.list") {
+        // 64 MiB with no newline: far past the per-line allowance.
+        const block = "x".repeat(1048576);
+        let sent = 0;
+        const more = () => { while (sent < 64) { sent += 1; if (!process.stdout.write(block)) return process.stdout.once("drain", more); } };
+        more();
+        return;
+      }
       if (db.includes("oversize") && req.operation === "runs.list") {
         process.stdout.write(JSON.stringify({ v: 1, requestId: req.requestId, operation: "runs.list", outcome: "ok", logbook: "ready", runs: [], filler: "x".repeat(1048576 + 65536) }) + "\n");
         return;
@@ -302,6 +310,20 @@ struct EngineHelperLiveTests {
         }
     }
 
+    @Test("A reply that never ends is cut off at the reader: a bad reply, the helper is ended, and memory stays bounded")
+    func endless() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        let connection = setup.connection("invented-endless.db")
+        #expect(await connection.start() == .running(version: "0.1.0"))
+        let before = residentBytes()
+        await #expect(throws: EngineHelperError.badReply) { try await connection.listRuns() }
+        #expect(await connection.status == .stopped)
+        #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+        let grown = residentBytes() - before
+        #expect(grown < 16 * 1_048_576, "memory grew by \(grown) bytes for a 64 MiB endless line")
+    }
+
     @Test("Overlapping retries start one helper, and stop leaves none")
     func overlappingRetries() async throws {
         let setup = try FakeHelper.setUp()
@@ -344,7 +366,8 @@ struct EngineHelperLiveTests {
 
     @Test("Many replies over a long life don't use up an output allowance: the limit is per line")
     func longLife() async throws {
-        #expect(EngineHelperConnection.limits.stdoutBytes == Int.max)
+        #expect(EngineHelperConnection.limits.stdoutBytesPerLine)
+        #expect(EngineHelperConnection.limits.stdoutBytes == EngineHelperContract.maxReplyBytes + 1)
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
         let connection = setup.connection("invented-sample.db")
@@ -447,6 +470,15 @@ struct EngineHelperKillProofTests {
 
     @Test("Killed while a request waits for an answer")
     func killedPending() async throws { try await killed(mode: "pending") }
+}
+
+func residentBytes() -> Int {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count) }
+    }
+    return result == KERN_SUCCESS ? Int(info.resident_size) : 0
 }
 
 final class Seen: @unchecked Sendable {

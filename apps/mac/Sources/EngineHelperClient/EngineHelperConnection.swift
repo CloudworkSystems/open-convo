@@ -107,12 +107,14 @@ public actor EngineHelperConnection {
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     /// A participant run's stdout allowance counts every byte over the
-    /// process's life; a helper lives for many replies, so that allowance is
-    /// lifted and the per-line limit (`EngineHelperContract.maxReplyBytes`,
-    /// checked as lines arrive) bounds memory instead.
+    /// process's life; a helper lives for many replies, so here it counts one
+    /// line (the reply limit plus its newline). A line that never ends is cut
+    /// off in the spawner's reader, before anything is queued in memory, and
+    /// reported as the limit reached, which ends the helper as a bad reply.
     static var limits: ParticipantProcessLimits {
         var limits = ParticipantProcessLimits()
-        limits.stdoutBytes = Int.max
+        limits.stdoutBytes = EngineHelperContract.maxReplyBytes + 1
+        limits.stdoutBytesPerLine = true
         return limits
     }
 
