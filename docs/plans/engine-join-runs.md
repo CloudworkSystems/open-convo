@@ -1,6 +1,6 @@
 # Engine Join, Slices 1 And 2: The Engine Helper And A Read-Only Runs Screen
 
-Status: Approved (Nov 29, 2026): owner's yes in thread "Join slices 1 and 2" ("1", answering "Yes, merge the plan", Nov 29, 2026); the engine side (slice 1) is already built in the engine's own repository; pull requests 2 to 6 wait for step 3's trial and the Claude Code adapter's live check to pass (see "Where This Sits").
+Status: In progress (Nov 30, 2026): plan merged (#334) on the owner's yes of Nov 29; the engine side (slice 1) is built in the engine's own repository; pull request 2, the contract, is open; 3 to 6 follow. The wait in "Where This Sits" was lifted by the owner on Nov 29 (see "Revision, November 29: The Wait Is Lifted").
 
 Builder: a Claude building session from the owner's CONVO-CORE project
 (`cloudwork-bot`). Reviewers: Codex on every pull request, plus the usual
@@ -224,3 +224,57 @@ In True Convo Test, with an invented logbook:
 10. The real True Convo app is unchanged.
 
 — Claude, CONVO-CORE project, thread "Join slices 1 and 2"
+## Revision, November 29: The Helper Runs Under The Existing Supervisor
+
+Reading the Mac app for pull request 3 showed that its supervisor (the
+small program that starts Claude Code in its own process group and proves
+the group is empty after Stop, quit and crash) only accepts Claude Code's
+pinned command line, and that its spawner writes one message to standard
+input and then closes it. The helper needs standard input kept open for
+many requests. The owner chose, on November 29 in thread "Join slices 1
+and 2" ("1", to "Teach the existing watchdog a second, fixed command"),
+to extend the existing supervisor rather than write a second one.
+
+This replaces "New code goes in its own module (`EngineHelper…`), not under
+the owner-protected `Participant*` paths" in "The Safety Model":
+
+- The supervisor accepts exactly one more command line: the system's
+  `sandbox-exec` with the network-block profile, running
+  `<node path> <helper path> --db <test logbook path>`, every path absolute,
+  optionally followed by `--test-stop-answering`. Anything else still spawns
+  nothing. The network-block profile is the same text the Claude sign-in
+  check uses, and a test keeps the two equal.
+- The spawner gains a launch whose standard input stays open, for the
+  helper only. Claude Code's launches are unchanged: one message, then
+  standard input closes.
+- Both changes are under the owner-protected `Participant*` paths, so
+  pull request 3 waits for the owner's approval on GitHub. Each change is
+  kept small and separate from the rest of pull request 3.
+- The request-and-reply client, the five-second timeouts and the
+  contract's types go in a new module, `EngineHelperClient`, outside the
+  protected paths.
+- The kill proof reuses the participant path's existing test seams (the
+  pausing supervisor and the test host) instead of new ones.
+
+## Revision, November 29: The Wait Is Lifted
+
+"Where This Sits" says pull requests 2 to 6 start only once step 3's owner
+trial and the Claude Code adapter's live check have passed. The owner lifted
+that wait the same evening (thread "Join slices 1 and 2", November 29,
+8:49 PM New York time: "I don't want to wait. What next"). Pull requests 2 to
+6 start now. PLAN.md and STATUS.md say the same.
+
+What the wait guarded against still gets its own guard: pull request 3
+changes the supervisor the Claude Code adapter runs under while that
+adapter's live check has not passed. So:
+
+- Pull request 3 keeps the supervisor and spawner change in its own commit,
+  apart from the client, and that change leaves Claude Code's launch
+  byte-for-byte as it was (its pinned command line, its one-message standard
+  input, its environment rule). The existing participant tests all pass
+  unchanged, and that is stated in the pull request with the count.
+- The paths are owner-protected, so pull request 3 merges only on the
+  owner's approval on GitHub.
+- If the adapter's live check is run while pull request 3 is open or newly
+  merged and it fails, the supervisor change is the first thing ruled out:
+  the check is re-run on the commit before it.
