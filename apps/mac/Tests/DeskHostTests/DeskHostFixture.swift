@@ -246,12 +246,13 @@ final class HostHarness {
     init(executor: MutationExecutor = BackgroundMutationExecutor(), fileManager: FileManager = .default,
          seed: WorkspaceSeed = .inventedRevisionZero(), ledgerCapacity: Int = ProofStore.defaultLedgerCapacity,
          faults: AtomicWriteFaults? = nil, withSink: Bool = true, participants: ParticipantHostConfiguration? = nil,
-         drafts: DraftBindingRegistry = DraftBindingRegistry(), prepareStore: ((ProofStore) throws -> Void)? = nil) throws {
+         drafts: DraftBindingRegistry = DraftBindingRegistry(), info: HostInfo = HostHarness.info,
+         prepareStore: ((ProofStore) throws -> Void)? = nil) throws {
         fixture = try DeskHostFixture()
         store = try fixture.makeStore(seed: seed, ledgerCapacity: ledgerCapacity, fileManager: fileManager, faults: faults)
         try prepareStore?(store)
         self.drafts = drafts
-        host = DeskHostProtocol(store: store, connections: connections, drafts: drafts, info: Self.info, events: withSink ? sink : nil,
+        host = DeskHostProtocol(store: store, connections: connections, drafts: drafts, info: info, events: withSink ? sink : nil,
                                 executor: executor, participants: participants)
         connection = connections.issue()
     }

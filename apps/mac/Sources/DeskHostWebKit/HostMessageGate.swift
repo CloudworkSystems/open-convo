@@ -78,7 +78,7 @@ public enum HostRequestPipeline {
         case refused(HostResponse)
     }
 
-    public static func decode(_ body: NSDictionary, acceptsParticipant: Bool = false) -> Decoded {
+    public static func decode(_ body: NSDictionary, acceptsParticipant: Bool = false, acceptsFirstRun: Bool = false) -> Decoded {
         let value: JSONValue
         do {
             value = try JSONBridge.jsonValue(from: body, byteBudget: ProofLimits.envelopeBytes)
@@ -91,7 +91,7 @@ public enum HostRequestPipeline {
             return .refused(.refused(.payloadTooLarge, echo: HostEcho()))
         }
         do {
-            return .request(try HostRequest(validating: value, acceptsParticipant: acceptsParticipant))
+            return .request(try HostRequest(validating: value, acceptsParticipant: acceptsParticipant, acceptsFirstRun: acceptsFirstRun))
         } catch let rejection as HostRequestRejection {
             return .refused(.refused(rejection.refusal, echo: rejection.echo))
         } catch {

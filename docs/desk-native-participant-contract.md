@@ -3408,3 +3408,71 @@ server-managed and `~/.claude.json`), the three names stay overrides. The
 reason and the owner's yes are in docs/plans/claude-code-adapter.md,
 "Revision, November 5". A new pinned CLI version is re-read for these names
 before it is pinned.
+
+## 22. Revision 6: the first-run requests, `firstRun.ask` (November 30, 2026)
+
+In plain words: the Desk's first-run screens
+([docs/plans/first-run-screens.md](plans/first-run-screens.md)) reach the
+engine's first-run helper through one more host operation. The app passes
+each request to the helper (contract v2, `docs/engine-helper-contract-v2.md`)
+and hands its reply back. It is on in True Convo Test only, when the app was
+built with the helper wired. Nothing in sections 1 to 21 changes.
+
+**Capabilities.** `host.capabilities` lists `firstRun.ask` last, only when
+the first-run helper is wired. So a page sees one of four lists: the seven;
+the seven and the five participant operations; the seven and
+`firstRun.ask`; or the seven, the five and `firstRun.ask`. A host without it
+refuses the name as `unknown-operation`, at the same step and with the same
+echo as any unknown name.
+
+**Request.** The payload is exactly `{request, body}`:
+
+- `request` is one of `setup.check`, `interview.next`, `interview.answer`,
+  `interview.skip`, `interview.stop`, `fact.decide`, `facts.share`,
+  `room.ask`, `later.next`, `later.answer`, `later.skip`, `later.set`. The
+  app alone sends `hello` and `bye`.
+- `body` is an object: the helper request's payload, passed on unchanged.
+
+Checks, in order: v1's preflight (nesting depth, connection and
+generation, longest text item, as every request); a payload key other than
+the two is `unknown-field`; a missing key, an unknown `request` or a `body`
+that isn't an object is `malformed-envelope`. None of these reaches the
+helper.
+
+**Replies.**
+
+- `ok`: the base echo fields plus exactly `reply`, an object: the helper's
+  `ok` reply with `v`, `requestId`, `operation` and `outcome` removed. The
+  app checks only that the helper's reply is a JSON object that echoes the
+  request; it doesn't read the fields.
+- `refused`: the base fields plus `reason`. The helper's own reason when it
+  refused (one of contract v2's ten), otherwise one of:
+  - `first-run-off`: not True Convo Test, or the four settings are missing
+    or refused (a real `~/.tca` folder included). Nothing was started.
+  - `first-run-stopped`: the helper couldn't start, crashed, sent a bad
+    reply or speaks another contract version, or the app is quitting. The
+    helper was ended. The next request starts it again; nothing restarts by
+    itself.
+  - `first-run-timeout`: no reply within the request's waiting time (5
+    seconds, 30 for `setup.check`, 4 minutes for `interview.answer`,
+    `later.answer` and `room.ask`). The helper's process group was ended.
+  - `first-run-busy`: another `firstRun.ask` is still running. One at a
+    time.
+  - `payload-too-large`: the request line would pass the helper's 64 KiB.
+
+These reasons are not in section 12's fixed enum: they belong to this
+operation's reply only.
+
+**Lane.** `firstRun.ask` never takes or waits behind the workspace barrier
+and never enters the workspace actor, as the participant operations. It
+touches no store. Its answer gets the same stale-reply checks as every
+other answer (section 3): it is dropped if the connection went stale, or a
+lock, window close or quit began, while it ran.
+
+**Process.** The helper runs under the participant supervisor as its own
+pinned launch, `<node> <helper> --dir <folder> --vault <folder>`, **not**
+under the network block (the owner's D1, November 30, 2026), with the app's
+environment passed through unchanged. It starts on the first request, and
+gets `bye` at quit.
+
+— Claude, first-run connection (Mac side)

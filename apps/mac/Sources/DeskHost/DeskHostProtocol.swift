@@ -159,6 +159,10 @@ public actor DeskHostProtocol {
     /// byte path here and the WebKit object path alike, so capabilities and
     /// both transports can never disagree.
     public nonisolated let acceptsParticipant: Bool
+    /// Whether this host decodes and advertises `firstRun.ask`: true exactly
+    /// when `info.firstRun` is given (participant contract section 22).
+    public nonisolated let acceptsFirstRun: Bool
+    private nonisolated let firstRun: (any FirstRunAsking)?
     /// The participant configuration's identity space; nil on a v1 host.
     private let identities: RequestIdentityIndex?
     /// The request holding the workspace barrier, with its payload hash: in
@@ -201,6 +205,8 @@ public actor DeskHostProtocol {
         self.clock = clock
         self.participants = participants
         self.acceptsParticipant = participants != nil
+        self.firstRun = info.firstRun
+        self.acceptsFirstRun = info.firstRun != nil
         let identities = participants?.identities
         self.identities = identities
         // The store reports first, so the index knows every stored id
@@ -467,13 +473,24 @@ public actor DeskHostProtocol {
     public func handle(data: Data) async -> HostResponse {
         let request: HostRequest
         do {
-            request = try HostRequest.decode(data, acceptsParticipant: acceptsParticipant)
+            request = try HostRequest.decode(data, acceptsParticipant: acceptsParticipant, acceptsFirstRun: acceptsFirstRun)
         } catch let rejection as HostRequestRejection {
             return .refused(rejection.refusal, echo: rejection.echo)
         } catch {
             return .refused(.malformedEnvelope, echo: HostEcho())
         }
+        if request.operation == .firstRunAsk { return await handleFirstRun(request) }
         return await handle(request)
+    }
+
+    /// `firstRun.ask` (participant contract section 22), without entering
+    /// this actor: it never waits behind the store lock or the workspace
+    /// barrier, and a helper request that runs for minutes holds nothing
+    /// here. A host without the first-run helper refuses it as an unknown
+    /// name, before anything else.
+    public nonisolated func handleFirstRun(_ request: HostRequest) async -> HostResponse {
+        guard request.operation == .firstRunAsk, let firstRun else { return .refused(.unknownOperation, echo: request.echo) }
+        return await FirstRunAsk.handle(request, connections: connections, asker: firstRun)
     }
 
     /// The typed path. `handle(data:)` enforces `ProofLimits.envelopeBytes`
@@ -486,6 +503,7 @@ public actor DeskHostProtocol {
         // one is refused first, as the byte path refuses it while decoding:
         // never a connection or payload answer that would show it was read.
         if !acceptsParticipant, request.operation.isParticipant { return .refused(.unknownOperation, echo: echo) }
+        if request.operation == .firstRunAsk { return await handleFirstRun(request) }
         if let refusal = HostPreflight.check(request, connections: connections) { return .refused(refusal, echo: echo) }
         switch request.operation {
         case .capabilities: return capabilities(request)
@@ -501,6 +519,9 @@ public actor DeskHostProtocol {
         // name.
         case .participantAvailability, .participantStart, .participantStop, .participantStatus, .participantEvents:
             return .refused(.unknownOperation, echo: echo)
+        // Answered above, before the preflight here.
+        case .firstRunAsk:
+            return .refused(.unknownOperation, echo: echo)
         }
     }
 
@@ -515,7 +536,7 @@ public actor DeskHostProtocol {
             "appVersion": .string(info.appVersion),
             "store": .string(store.status.rawValue),
             "lock": .string(store.isLocked ? "locked" : "unlocked"),
-            "operations": .array((acceptsParticipant ? HostOperation.participantAdvertised : HostOperation.advertised)
+            "operations": .array(HostOperation.advertised(withParticipants: acceptsParticipant, withFirstRun: acceptsFirstRun)
                 .map { .string($0.rawValue) }),
             "workspaceHandle": .string(store.workspaceHandle),
             "limits": ProofLimits.capabilitiesValue

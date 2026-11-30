@@ -106,10 +106,34 @@ public enum ProofLimits {
 public struct HostInfo: Equatable, Sendable {
     public let appVersion: String
     public let hostBuild: String
+    /// The first-run helper's client (participant contract section 22), in
+    /// True Convo Test only; nil everywhere else. A host built with it
+    /// accepts and advertises `firstRun.ask`. It travels here so the app
+    /// hands it to every Desk host it builds, with a participant lane or
+    /// without, through the one value both already take.
+    public let firstRun: (any FirstRunAsking)?
 
-    public init(appVersion: String, hostBuild: String) {
+    public init(appVersion: String, hostBuild: String, firstRun: (any FirstRunAsking)? = nil) {
         precondition(!appVersion.isEmpty && !hostBuild.isEmpty, "capabilities require nonempty version strings")
         self.appVersion = appVersion
         self.hostBuild = hostBuild
+        self.firstRun = firstRun
+    }
+
+    /// The same info with `firstRun` as the first-run helper's client.
+    public func withFirstRun(_ firstRun: (any FirstRunAsking)?) -> HostInfo {
+        HostInfo(appVersion: appVersion, hostBuild: hostBuild, firstRun: firstRun)
+    }
+
+    /// Equal versions, and the first-run client either absent in both or
+    /// the same object in both.
+    public static func == (lhs: HostInfo, rhs: HostInfo) -> Bool {
+        guard lhs.appVersion == rhs.appVersion, lhs.hostBuild == rhs.hostBuild else { return false }
+        switch (lhs.firstRun, rhs.firstRun) {
+        case (nil, nil): return true
+        case (let left?, let right?):
+            return (left as AnyObject) === (right as AnyObject)
+        default: return false
+        }
     }
 }
