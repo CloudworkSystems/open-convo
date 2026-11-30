@@ -84,6 +84,11 @@ chats only). Scope:
   supervisor's helper launch and the helper's client, with its kill proof,
   are in review (pull request 3 of the plan). The status line and the Runs
   screen follow; nothing is linked into the app yet.
+- First-run screens ([docs/plans/first-run-screens.md](docs/plans/first-run-screens.md),
+  owner's yes to D1 to D3 on November 30): the Desk's Setup page runs the
+  five screens. The connection to the engine's first-run helper is being
+  built, in True Convo Test only; without it the screens run on a pretend
+  engine with invented data.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 

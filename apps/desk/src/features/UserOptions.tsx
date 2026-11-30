@@ -8,6 +8,7 @@ import { AvatarCrop, type AvatarCropHandle } from './AvatarCrop';
 import { readAvatarImage } from './avatar-crop';
 import './user-options.css';
 import { useDeskRuntime } from '../app/runtime';
+import { LaterQuestionsSwitch } from './FirstRun';
 
 const sameIdentity = (left: IdentityPreferences, right: IdentityPreferences) => left.brandName === right.brandName && left.displayName === right.displayName && left.brandImage === right.brandImage && left.sessionNamingGuidance === right.sessionNamingGuidance
   && (left.email ?? '') === (right.email ?? '') && (left.avatarImage ?? null) === (right.avatarImage ?? null);
@@ -121,6 +122,8 @@ export function UserOptions({ page, theme, layout, onTheme, onLayout, onClose, o
       <section hidden={page !== 'help'} className="settings-help"><h3>Find your way around</h3>
         <p>Session folders organize topics, projects or goals. Sessions outside those folders live in Ungrouped sessions. Open a folder to find its conversations.</p>
         <p>Navigator and Canvas show the same sample records. Atlas is planned as a 3D knowledge view. Rail Map shows a saved snapshot of this project's branches and pull requests. Use Codex annotations to point out what needs to change.</p>
+        <h3>Questions from agents</h3>
+        <LaterQuestionsSwitch />
       </section>
       <form hidden={page !== 'user'} className="identity-settings" onSubmit={async (event) => {
         event.preventDefault();

@@ -21,6 +21,7 @@ import { NexusPrimitives } from './NexusPrimitives';
 import { Data, Setup, Work, type SaveStatus } from './Modules';
 import { HistoryReader } from './HistoryReader';
 import { MemoryPage } from './MemoryPage';
+import { LaterQuestionCard } from './FirstRun';
 import './workspace-layout.css';
 import { useDeskRuntime } from '../app/runtime';
 import { shownMessageText } from '../domain/side-chat';
@@ -406,6 +407,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
             <span>{saveStatus.message}</span><span className="save-qualifier">{runtime.mode === 'native-proof' ? 'Private use unavailable · auxiliary settings last for this visit' : 'Unencrypted sample workspace'}</span>
           </div>
           {layoutWarning && <p role="status" className="layout-warning">{layoutWarning}</p>}
+          {state.selection.route !== 'setup' && <LaterQuestionCard />}
           <main id="desk-main" tabIndex={-1} className={`desk-main route-${state.selection.route}`}>
             {state.selection.route === 'sessions' && nexusView === 'navigator' && <div className="conversation-layout">
               <Conversation goal={goal} session={session} messages={messages} draft={session ? state.drafts[session.id] ?? '' : ''}
