@@ -54,6 +54,13 @@
 /apps/mac/**/*Availability* @CloudworkSystems
 /apps/mac/**/*Wiring* @CloudworkSystems
 
+# The first-run helper client: it starts the engine's first-run helper with
+# network access and the person's own environment, so it can lead to paid AI
+# use through their keys (docs/plans/first-run-screens.md, owner's ask,
+# November 30, 2026).
+/apps/mac/Sources/FirstRunHelperClient/ @CloudworkSystems
+/apps/mac/Tests/FirstRunHelperClientTests/ @CloudworkSystems
+
 # Other paid cloud calls: the OpenAI realtime transcriber and its smoke
 # command, and any file named for a paid AI provider or an API key. (The
 # batch transcription requests and API-key lookups live in main.swift,
