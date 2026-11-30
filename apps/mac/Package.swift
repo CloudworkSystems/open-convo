@@ -192,6 +192,25 @@ let package = Package(
             name: "ParticipantDeskControls",
             dependencies: ["DeskHost", "DeskWindowKit", "ParticipantProcess"]
         ),
+        // The engine helper's client (docs/plans/engine-join-runs.md): contract
+        // v1's types, and one helper process started under the participant
+        // supervisor, asked one request at a time, stopped. Not linked by the
+        // app until the plan's pull request 6.
+        .target(
+            name: "EngineHelperClient",
+            dependencies: ["ParticipantProcess", "ParticipantSupervisorCore"]
+        ),
+        // Test-only, never bundled: plays the app so the kill proof can SIGKILL it.
+        .executableTarget(
+            name: "EngineHelperTestHost",
+            dependencies: ["EngineHelperClient"]
+        ),
+        .testTarget(
+            name: "EngineHelperClientTests",
+            dependencies: ["EngineHelperClient", "ParticipantProcess", "ParticipantSupervisorCore"],
+            // A byte copy of docs/engine-helper-v1.json; a test fails if it differs.
+            resources: [.copy("Fixtures/engine-helper-v1.json")]
+        ),
         .testTarget(
             name: "ParticipantProcessTests",
             // DeskHostWebKit and DeskWindowKit only so tests can drive the real
