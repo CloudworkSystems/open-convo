@@ -123,11 +123,13 @@ has tried it. Each step ends with something the owner can try.
    search and sorting stays at step 7.
 3. **Engine join, slices 1 and 2** (owner decision, November 29): True Convo
    Test starts the CONVO-CORE engine's read-only helper and shows a
-   read-only Runs screen. A thin first slice of step 6, moved up. Its code
-   starts only once step 3's owner trial and the Claude Code adapter's live
-   check have both passed, because it changes the supervisor that adapter
-   runs under; it comes ahead of steps 4 and 5. It doesn't wait for item 2,
-   and item 2 doesn't wait for it. The rest of step 6 stays where it is.
+   read-only Runs screen. A thin first slice of step 6, moved up, ahead of
+   steps 4 and 5. Its code was first held until step 3's owner trial and the
+   Claude Code adapter's live check had passed, because it changes the
+   supervisor that adapter runs under; the owner lifted that wait the same
+   evening, so it is built now, with the guards in the plan's revision of
+   that date. It doesn't wait for items 1 and 2, and they don't wait for it.
+   The rest of step 6 stays where it is.
    Plan: [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
 
 ### Day One And Public Launch (Owner Decision, October 22)
