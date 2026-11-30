@@ -144,6 +144,31 @@ test('a reply with an unknown refusal reason or extra envelope field is dropped,
   await assert.rejects(port.laterNext(), (error: Error) => !(error instanceof FirstRunRefused));
 });
 
+test('requests the screens make at the same moment go one at a time, as the app requires', async () => {
+  let inFlight = 0;
+  const h = host([...plainHost, 'firstRun.ask']);
+  const post = h.environment.postMessage;
+  h.environment.postMessage = async (request: Wire) => {
+    if (request.operation !== 'firstRun.ask') return post(request);
+    h.sent.push(structuredClone(request));
+    const base = { v: 1, connectionId: request.connectionId, generation: request.generation, operation: request.operation, requestId: request.requestId };
+    if (inFlight > 0) return { ...base, outcome: 'refused', reason: 'first-run-busy' };
+    inFlight += 1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    inFlight -= 1;
+    return request.payload.request === 'later.next'
+      ? { ...base, outcome: 'ok', reply: { question: null, on: true } }
+      : { ...base, outcome: 'ok', reply: { intro: 'Invented intro.', question: null, openNow: true } };
+  };
+  const initialized = await initializeNativeProof(h.environment, { requestId: nextIds(), timeoutMs: 200 });
+  assert.equal(initialized.kind, 'ready');
+  if (initialized.kind !== 'ready') return;
+  const port = initialized.runtime.firstRun as FirstRunPort;
+  const [later, next] = await Promise.all([port.laterNext(), port.interviewNext({ launch: true })]);
+  assert.equal(later.on, true);
+  assert.equal(next.openNow, true);
+});
+
 // The engine's own shared cases (docs/engine-helper-v2.json): every ok reply to
 // a screen request must pass the page's checks unchanged.
 test("every ok reply in the engine's shared cases passes the page's checks", async () => {

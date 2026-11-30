@@ -71,7 +71,17 @@ export class NativeFirstRunEngine implements FirstRunPort {
     requestId: () => string;
   }) {}
 
-  private async ask<T>(request: FirstRunRequest, body: Obj, read: (reply: Obj) => T | undefined): Promise<T> {
+  // The app takes one request at a time and refuses an overlapping one
+  // (`first-run-busy`), so the screens' requests wait their turn here.
+  private queue: Promise<unknown> = Promise.resolve();
+
+  private ask<T>(request: FirstRunRequest, body: Obj, read: (reply: Obj) => T | undefined): Promise<T> {
+    const next = this.queue.then(() => this.send(request, body, read));
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  private async send<T>(request: FirstRunRequest, body: Obj, read: (reply: Obj) => T | undefined): Promise<T> {
     let outcome: NativeRequestOutcome<NativeProofResult>;
     try {
       outcome = await this.options.client.request({ requestId: this.options.requestId(), operation: FIRST_RUN_OPERATION, payload: { request, body } });
