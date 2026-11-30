@@ -1,6 +1,6 @@
 # Self-Update and Sharing the Mac App
 
-Status: Draft (2026-11-30): proposed by a Claude building session; merges on the owner's yes. Host chosen by the owner on November 30: his own website.
+Status: Approved on the owner's yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by the owner on November 30: his own website.
 
 Builder: Claude building sessions. Reviewer: Codex, plus an independent review, per OPEN-CONVO's AGENTS.md. Finish line: under "Finish Line" below.
 
@@ -17,7 +17,8 @@ Nothing here happens on its own. You approve each release, every time.
 ## What Exists Today
 
 - `apps/mac/scripts/package_app.sh` builds and signs "True Convo.app": ad hoc by default, or with a Developer ID chosen by fingerprint. It refuses a dirty checkout and records `TCSourceCommit`. It never notarizes, uploads or publishes.
-- The `ParticipantSupervisor` helper is signed separately with its own identifier, and the app is signed without `--deep`.
+- Every signature uses `--timestamp=none`. The test copy signs `ParticipantSupervisor` separately with its own identifier and then the app, without `--deep`. The Developer ID path still signs the whole app with `--deep`.
+- The script copies only the main executable, `ParticipantSupervisor` and resources into the bundle. Its bundle check allows no other program file (Mach-O).
 - The Desk's `preview-updates.ts` reloads the Desk's web page when a newer build is put up. That covers only the page, not the app.
 - There is no app updater, no update feed, no notarization step and no release script. PLAN.md says the old alpha app's release scripts (`cloudwork_systems/true_convo/tca_desktop/scripts`) get rewritten for `apps/mac` at the first release, without signing details.
 
@@ -26,10 +27,14 @@ Nothing here happens on its own. You approve each release, every time.
 **Part 1: notarize (Apple's stamp).**
 - Turn on the hardened runtime (`--options runtime`) for the app and every program inside it: the app, `ParticipantSupervisor`, and later the engine helper. Write an entitlements file that lists only what the app uses: microphone, speech, Apple Events if they're used, and nothing broader.
 - New script `apps/mac/scripts/notarize_app.sh`, beside `package_app.sh`. It zips the signed app, sends it with `xcrun notarytool submit --keychain-profile <name> --wait`, staples the ticket (`xcrun stapler staple`), then checks with `spctl -a -vv`. The keychain profile holds the Apple credentials. The script never reads, prints or stores them.
-- Signing order is inside out: helpers first, then the app. Never `--deep`, matching today's rule.
+- Every release (Developer ID) signature uses a secure timestamp (`--timestamp`): the app, `ParticipantSupervisor`, Sparkle's framework and its helpers, and later the engine helper. Notarization rejects a signature made with `--timestamp=none`. Ad hoc and test-copy builds may keep `--timestamp=none`.
+- Signing order is inside out: helpers first, then frameworks, then the app. Never `--deep`. This replaces the `--deep` signing the Developer ID path uses today.
 
 **Part 2: updater (the doorbell).**
 - Add Sparkle 2, the standard Mac update library, as a Swift package dependency of `VoiceCursorMac` only, pinned to an exact version.
+- `package_app.sh` embeds `Sparkle.framework` in `Contents/Frameworks`, whole: its XPC services (`Installer.xpc`, `Downloader.xpc`), `Autoupdate` and `Updater.app`. The app's executable gets the rpath `@executable_path/../Frameworks` so it finds the framework at launch.
+- All of Sparkle's nested code joins the inside-out signing order: the XPC services, `Autoupdate` and `Updater.app` first, then `Sparkle.framework`, then the app. Each is signed with the hardened runtime and a secure timestamp on the release path.
+- The bundle checks that today allow no other Mach-O allow exactly Sparkle's listed programs in `Contents/Frameworks/Sparkle.framework`, and still refuse any other program file or link.
 - Updates are signed with an EdDSA key (Sparkle's `generate_keys`). The private half stays in the owner's Keychain. Only the public half goes in `Info.plist` (`SUPublicEDKey`). Sparkle refuses an update whose seal doesn't match, and also one that isn't signed by the same Developer ID.
 - `SUFeedURL` points at the appcast, an XML list of versions. There are no automatic downloads: the app asks before it installs. The user can turn checking off.
 - The test copy ("True Convo Test") gets its own feed, or none, so it can never update itself into the real app.
@@ -57,13 +62,15 @@ Nothing here happens on its own. You approve each release, every time.
 ## Finish Line
 
 1. The owner builds, notarizes and staples version N on his Mac. A second Mac account, or a fresh Mac, opens it with no warning (`spctl` says "accepted, source=Notarized Developer ID").
-2. Version N+1 is put on the shelf by hand. Version N finds it, asks, installs it, and relaunches with settings and Desk data intact.
-3. A tampered N+1 (one byte changed) is refused, with the message above.
-4. True Convo Test never offers the real app's update.
-5. With the network off, version N checks for updates, shows nothing and keeps working; with it back on, the next check finds N+1.
-6. Quitting or cutting the network partway through installing N+1 leaves version N opening normally.
-7. On a fresh install, the app asks once whether to check for updates, with yes as the default, and doesn't ask again.
-8. The refusal message in check 3 is in plain words, and its "Copy details" button copies the log.
+2. `codesign -dvv` shows a Timestamp line (a secure timestamp, not "Signed Time") on every nested program: the app, `ParticipantSupervisor`, `Sparkle.framework`, its XPC services, `Autoupdate` and `Updater.app`.
+3. The packaged app launches from its bundle, and its updater runs "Check for Updates" against a test feed without error.
+4. Version N+1 is put on the shelf by hand. Version N finds it, asks, installs it, and relaunches with settings and Desk data intact.
+5. A tampered N+1 (one byte changed) is refused, with the message above.
+6. True Convo Test never offers the real app's update.
+7. With the network off, version N checks for updates, shows nothing and keeps working; with it back on, the next check finds N+1.
+8. Quitting or cutting the network partway through installing N+1 leaves version N opening normally.
+9. On a fresh install, the app asks once whether to check for updates, with yes as the default, and doesn't ask again.
+10. The refusal message in check 5 is in plain words, and its "Copy details" button copies the log.
 
 ## Needs the Owner
 
