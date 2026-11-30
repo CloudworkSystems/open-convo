@@ -86,9 +86,10 @@ chats only). Scope:
   screen follow; nothing is linked into the app yet.
 - First-run screens ([docs/plans/first-run-screens.md](docs/plans/first-run-screens.md),
   owner's yes to D1 to D3 on November 30): the Desk's Setup page runs the
-  five screens. The connection to the engine's first-run helper is being
-  built, in True Convo Test only; without it the screens run on a pretend
-  engine with invented data.
+  five screens. In True Convo Test they reach the engine's first-run helper
+  (contract v2, `firstRun.ask`); everywhere else they run on a pretend engine
+  with invented data. Built on local branches, waiting for the owner's trial
+  and pull requests.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
