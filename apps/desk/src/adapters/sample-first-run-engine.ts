@@ -78,6 +78,7 @@ export class SampleFirstRunEngine implements FirstRunPort {
         mac: { summary: 'Sample Mac: this Mac can run a small local model.', checks: [] },
         macProblem: null,
         localOffer: null,
+        prime: null,
       };
     }
     const claude: ToolStatus = this.expired
@@ -101,17 +102,20 @@ export class SampleFirstRunEngine implements FirstRunPort {
         ],
       },
       macProblem: null,
+      prime: this.expired ? 'gemini' : 'claude',
       localOffer: 'Optional: a free backup AI that runs on this Mac (a 5.2 GB download). Nothing is downloaded now.',
     };
   }
 
-  async interviewNext() {
+  async interviewNext(_options?: { launch: boolean }) {
     await this.wait();
     const open = QUESTIONS.filter((q) => !this.answered.has(q.id) && !this.skipped.has(q.id));
     const next = open[0];
     return {
       intro: 'Four quick questions, about 3 minutes. Skip any of them, or stop at any time.',
       question: next ? { ...next, number: QUESTIONS.indexOf(next) + 1, total: QUESTIONS.length } : null,
+      // The pretend engine never opens the questions by itself.
+      openNow: false,
     };
   }
 

@@ -1,5 +1,5 @@
 import type { NativeParticipantConfirmation } from '../adapters/native-participant-codec';
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { DeskRoute, DeskState, GoalDraftField, MemoryCommand, NexusView, ThemePreference } from '../domain/types';
 import { snapWidth, type LayoutPreferences } from '../adapters/browser-layout';
 import { Icon } from '../ui/Icon';
@@ -21,7 +21,7 @@ import { NexusPrimitives } from './NexusPrimitives';
 import { Data, Setup, Work, type SaveStatus } from './Modules';
 import { HistoryReader } from './HistoryReader';
 import { MemoryPage } from './MemoryPage';
-import { LaterQuestionCard } from './FirstRun';
+import { FirstRunOpener, LaterQuestionCard } from './FirstRun';
 import './workspace-layout.css';
 import { useDeskRuntime } from '../app/runtime';
 import { shownMessageText } from '../domain/side-chat';
@@ -89,6 +89,8 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const [initialLayout] = useState(() => runtime.layout.load());
   const [layout, setLayout] = useState(initialLayout.preferences);
   const [layoutWarning, setLayoutWarning] = useState(initialLayout.warning);
+  const onRouteChange = props.onRouteChange;
+  const openSetup = useCallback(() => onRouteChange('setup'), [onRouteChange]);
   const [railRevealed, setRailRevealed] = useState(false);
   const railMenuOpen = useRef(false);
   const rail = useRef<HTMLElement>(null);
@@ -408,6 +410,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
           </div>
           {layoutWarning && <p role="status" className="layout-warning">{layoutWarning}</p>}
           {state.selection.route !== 'setup' && <LaterQuestionCard />}
+          <FirstRunOpener onOpen={openSetup} />
           <main id="desk-main" tabIndex={-1} className={`desk-main route-${state.selection.route}`}>
             {state.selection.route === 'sessions' && nexusView === 'navigator' && <div className="conversation-layout">
               <Conversation goal={goal} session={session} messages={messages} draft={session ? state.drafts[session.id] ?? '' : ''}

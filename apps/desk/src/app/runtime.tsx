@@ -15,6 +15,7 @@ import type { ParticipantIdentity } from '../domain/conversation-run-types';
 import type { NativeParticipantConnection } from '../adapters/native-participant-port';
 import type { NativeParticipantConfirmation } from '../adapters/native-participant-codec';
 import type { NativeDictationLane } from '../adapters/native-dictation';
+import type { FirstRunPort } from '../domain/first-run';
 import { localEntryMessage, localRouteMessage, ollamaResidency, type LocalCatalogView } from '../domain/local-participant';
 import { CLAUDE_DESTINATION, isOffMacClaude } from '../domain/claude-participant';
 
@@ -63,6 +64,8 @@ export interface DeskRuntime extends RuntimeLifecycle {
   readonly workspace: WorkspaceRepository;
   /** Native only: keeps the focused draft bound for Mac dictation. */
   readonly dictation?: NativeDictationLane;
+  /** The engine's first-run helper, through the Mac app (True Convo Test only). */
+  readonly firstRun?: FirstRunPort;
   readonly tabView: Pick<BrowserTabView, 'load' | 'save'>;
   /**
    * True when this page has never shown the Desk before, so it opens on a
@@ -145,7 +148,7 @@ function captureParticipantCatalog(value: readonly ParticipantChoice[] | undefin
   } catch { throw new Error('Invalid participant catalog.'); }
 }
 
-function createRuntime(mode: DeskRuntime['mode'], workspace: WorkspaceRepository, host?: RuntimeLifecycle, createId?: () => string, participant?: ParticipantPort, participantChoices?: readonly ParticipantChoice[], nativeParticipants?: NativeParticipantConnection, dictation?: NativeDictationLane, offerClaude = false, keepSavedScreen = false, viewCarry?: StorageLike): DeskRuntime {
+function createRuntime(mode: DeskRuntime['mode'], workspace: WorkspaceRepository, host?: RuntimeLifecycle, createId?: () => string, participant?: ParticipantPort, participantChoices?: readonly ParticipantChoice[], nativeParticipants?: NativeParticipantConnection, dictation?: NativeDictationLane, offerClaude = false, keepSavedScreen = false, viewCarry?: StorageLike, firstRun?: FirstRunPort): DeskRuntime {
   const choices = captureParticipantCatalog(participantChoices)?.map((choice) => {
     const connected = !!participant && sameParticipantIdentity(participant.identity, choice.identity);
     return Object.freeze({ ...choice, identity: Object.freeze({ ...choice.identity }),
@@ -203,6 +206,7 @@ function createRuntime(mode: DeskRuntime['mode'], workspace: WorkspaceRepository
   let detachHost: (() => void) | undefined;
   const runtime: DeskRuntime = {
     mode, workspace, isActive, canvasVisit, roadmapVisit, createId, dictation,
+    get firstRun() { return firstRun && isActive() ? firstRun : undefined; },
     // A browser tab remembers it has opened (a mark of "1", nothing else). A
     // native visit keeps nothing in the browser, so each one opens fresh unless
     // its host says it is reopening a screen it already showed.
@@ -324,12 +328,12 @@ export function createBrowserRuntime(): DeskRuntime { return createRuntime('brow
  * globals/URLs. Workspace writes go solely to the supplied native authority;
  * auxiliary identity, geometry, placement and preferences last for this visit.
  */
-export function createNativeProofRuntime(workspace: WorkspaceRepository, lifecycle: RuntimeLifecycle, options: { createId?: () => string; participant?: ParticipantPort; participantChoices?: readonly ParticipantChoice[]; nativeParticipants?: NativeParticipantConnection; dictation?: NativeDictationLane;
+export function createNativeProofRuntime(workspace: WorkspaceRepository, lifecycle: RuntimeLifecycle, options: { createId?: () => string; participant?: ParticipantPort; participantChoices?: readonly ParticipantChoice[]; nativeParticipants?: NativeParticipantConnection; dictation?: NativeDictationLane; firstRun?: FirstRunPort;
   /** Lists the host's Claude entry beside its local models. No integration passes it before the adapter's PR 4b. */
   offerClaude?: boolean;
   /** The host is reopening a screen it already showed, so keep the saved selection instead of a blank session. */
   keepSavedScreen?: boolean; viewCarry?: StorageLike } = {}): DeskRuntime {
-  return createRuntime('native-proof', workspace, lifecycle, options.createId, options.participant, options.participantChoices, options.nativeParticipants, options.dictation, options.offerClaude, options.keepSavedScreen, options.viewCarry);
+  return createRuntime('native-proof', workspace, lifecycle, options.createId, options.participant, options.participantChoices, options.nativeParticipants, options.dictation, options.offerClaude, options.keepSavedScreen, options.viewCarry, options.firstRun);
 }
 
 const availabilityCheckFailed = 'The Mac app could not confirm participant availability. Your draft is kept. Check availability again in the participant picker.';

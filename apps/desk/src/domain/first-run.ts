@@ -1,6 +1,5 @@
 // First-run screens: what the Desk asks the engine, and what it gets back.
-// These mirror the proposed contract version 2 in
-// docs/plans/first-run-screens.md. The engine (CONVO-CORE) decides
+// These mirror contract version 2 (docs/engine-helper-contract-v2.md). The engine (CONVO-CORE) decides
 // everything: which tools are ready, which question comes next, when a later
 // question is due. The Desk only shows what it is sent.
 
@@ -22,6 +21,8 @@ export interface MacCheck { id: string; state: 'pass' | 'info' | 'warn' | 'stop'
 
 export interface SetupReport {
   tools: ToolStatus[];
+  /** The tool the questions use, or null when none is ready. */
+  prime: string | null;
   mac: { summary: string; checks: MacCheck[] } | null;
   /** Why the Mac facts could not be read, if they could not. */
   macProblem: string | null;
@@ -50,7 +51,8 @@ export interface FirstRunPort {
   readonly sample: boolean;
   /** `again`: the person pressed Check again, so look fresh (for example after signing in). */
   setupCheck(options?: { again: boolean }): Promise<SetupReport>;
-  interviewNext(): Promise<{ intro: string; question: FirstQuestion | null }>;
+  /** `launch`: sent once when the app opens. `openNow` is true at most once, ever (the owner's D3). */
+  interviewNext(options?: { launch: boolean }): Promise<{ intro: string; question: FirstQuestion | null; openNow: boolean }>;
   interviewAnswer(questionId: string, answer: string): Promise<AnswerResult>;
   interviewSkip(questionId: string): Promise<void>;
   interviewStop(): Promise<{ nudge: string | null }>;
@@ -76,6 +78,14 @@ const SIGN_IN_WORDS: Record<SignIn, string> = {
 export function toolLine(tool: ToolStatus): string {
   if (!tool.installed) return 'Not installed';
   return `${SIGN_IN_WORDS[tool.signIn]}${tool.version ? ` (${tool.version})` : ''}`;
+}
+
+/** Where an answer goes, said before it is sent. Billing stays as the person set it up. */
+export function answerDestination(report: SetupReport | null): string {
+  const tool = report?.prime ? report.tools.find((item) => item.id === report.prime) : undefined;
+  if (!tool) return "No AI tool is ready, so your own words are suggested as the fact. Your answer stays on this Mac.";
+  const key = tool.signIn === 'api-key' || tool.signIn === 'both' ? ' An API key is set for it, so that account may be charged.' : '';
+  return `Your answer goes to ${tool.name} (${toolLine(tool).toLowerCase()}), so it can suggest what to remember. You decide what's kept.${key}`;
 }
 
 /** What the setup check means for the first room. */

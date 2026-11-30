@@ -1,6 +1,6 @@
 # First-Run Screens And The Engine's First-Run Requests
 
-Status: Draft (Nov 30, 2026): written for the owner's yes; the screens are built against a pretend engine on a local branch, nothing connected.
+Status: Approved (Nov 30, 2026), on the owner's yes in the first-run screens thread: "Yes to D1, D2 and D3. The Nov 29 hold is lifted. Go ahead with the real connection." Parts 1 to 3 are being built on local branches, nothing pushed.
 
 **Builder:** Claude (Mac session, first-run screens task). **Reviewers:**
 Codex, plus the usual independent review. **Finish line:** see below.
@@ -50,15 +50,16 @@ engine saves nothing and asks no AI.
    decides when one is due), with Skip and "Stop asking". An on/off switch
    sits in Help and application options.
 
-## The Requests (Contract Version 2, Proposed)
+## The Requests (Contract Version 2)
 
-Same envelope, limits and refusal rules as version 1. Version 2 adds these.
-The app never sends a sign-in token or key, and no reply carries one.
+The exact wire is [docs/engine-helper-contract-v2.md](../engine-helper-contract-v2.md),
+with its shared cases. The table below is the summary. The app never sends a
+sign-in token or key, and no reply carries one.
 
 | Request | Payload | Reply adds |
 | --- | --- | --- |
-| `setup.check` | `{again?}`: true when the person pressed Check again, so nothing cached is used | `tools` (each: `id`, `name`, `installed`, `version`, `signIn` one of `subscription`, `api-key`, `both`, `none`, `unknown`, `expired`, `ready`, `fix` or null), `mac` (`summary`, `checks`) or null, `macProblem` or null, `localOffer` or null |
-| `interview.next` | `{}` | `intro`, `question` (`id`, `ask`, `number`, `total`) or null when finished |
+| `setup.check` | `{again?}`: true when the person pressed Check again, so nothing cached is used | `prime` (the tool the questions use), `tools` (each: `id`, `name`, `installed`, `version`, `signIn` one of `subscription`, `api-key`, `both`, `none`, `unknown`, `expired`, `ready`, `fix` or null), `mac` (`summary`, `checks`) or null, `macProblem` or null, `localOffer` or null |
+| `interview.next` | `{launch?}` | `intro`, `question` (`id`, `ask`, `number`, `total`) or null when finished, `openNow` (true at most once, ever: D3) |
 | `interview.answer` | `{questionId, answer}` | `facts` (each: `factId`, `text`, `quote`), `note` (why the AI didn't help, or null) |
 | `interview.skip` | `{questionId}` | none |
 | `interview.stop` | `{}` | `nudge` or null (said at most once, ever) |
@@ -78,7 +79,12 @@ question is `later.set {on:false}`.
 - **Billing.** The helper runs each AI tool exactly as the person set it up.
   The app passes the person's own environment through unchanged. It never
   removes an API key variable and never picks subscription or key.
-  `setup.check` reports only what the person is signed in with.
+  `setup.check` reports only what the person is signed in with. The first
+  room's seats keep the person's API key variables too (the engine's room
+  seats remove them today, which would push a person onto their
+  subscription). Before the first answer is sent, the question screen names
+  the tool that gets it and how it is set up, and says the account may be
+  charged when an API key is set for it.
 - **Sign-in.** Sign-in happens in the tool's own screen or command. The app
   shows the command (`claude auth login`) and never runs it, reads a token or
   shows its own sign-in button.
@@ -87,10 +93,17 @@ question is `later.set {on:false}`.
   only after Yes to the sharing question. The screens say both in one line.
 - **A second helper.** Version 2 needs the network and writes memory, so it
   can't run under version 1's network block. It runs as a separate helper
-  process (decision D1), so the read-only Runs helper keeps its block.
+  process (D1, approved), so the read-only Runs helper keeps its block. The
+  supervisor accepts exactly one more pinned command line for it.
+- **Its own lane to the Desk.** The Desk reaches it through one host
+  operation, `firstRun.ask`, on its own client, so a long room never waits
+  behind a save. The app lists it last in `host.capabilities`, and only in
+  True Convo Test with the helper set. Without it the screens run on the
+  pretend engine, marked as a sample.
 - **Test first.** Like the Runs screen, it runs in True Convo Test only, with
-  a test memory folder the owner sets (the engine's `TCA_FIRST_RUN_DIR` and a
-  test memory file), never the real `~/.tca`.
+  a test first-run folder and a test memory folder the owner sets, never the
+  real `~/.tca`. The test memory's key has its own Keychain entry. Both the
+  app and the helper refuse the real folders.
 
 ## Engine Work This Needs (In CONVO-CORE, Not Here)
 
@@ -100,6 +113,9 @@ question is `later.set {on:false}`.
   Claude sign-in. Only the first room notices, from the tool's own error.
 - `later.next` returns no question until the first four are answered,
   skipped or stopped. Today `nextQuestion()` doesn't check that.
+- `openNow` on `interview.next`, remembered in the test folder, so the
+  questions open by themselves once (D3). The Mac window keeps nothing
+  between launches, so the engine is the one that remembers.
 - The version 2 shared test cases, which both sides pass, as in version 1.
 
 None of the engine's logic is copied into this repo. The Desk shows what the
@@ -136,15 +152,12 @@ engine sends.
    Test only, after the November 29 hold lifts. `main.swift` wiring waits for
    the owner's approval on GitHub.
 
-## Decisions For The Owner
+## Decisions (Answered November 30, 2026)
 
-- **D1.** Run the first-run requests in a second helper with network access,
-  and keep the Runs helper read-only? Recommended: yes.
-- **D2.** Where the screens live: the Desk's Setup page (this build), or native
-  Mac windows. Recommended: the Desk, since the Mac app already shows the Desk
-  and the Runs screen goes there too.
-- **D3.** Whether the first questions also open by themselves on first launch,
-  or only from the Setup page. Recommended: by themselves, once.
+- **D1.** A second helper with network access, and the Runs helper stays
+  read-only: yes.
+- **D2.** The screens live in the Desk's Setup page: yes.
+- **D3.** The first questions open by themselves on first launch, once: yes.
 
 ## Finish Line
 

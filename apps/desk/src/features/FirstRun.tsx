@@ -4,14 +4,16 @@
 // FirstRunPort; the engine decides every rule.
 import { createContext, useCallback, useContext, useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
 import { SampleFirstRunEngine } from '../adapters/sample-first-run-engine';
+import { DeskRuntimeContext } from '../app/runtime';
 import {
-  nextFlow, plainFailure, setupSummary, startFlow, toolLine,
+  answerDestination, nextFlow, plainFailure, setupSummary, startFlow, toolLine,
   type AnswerResult, type FirstQuestion, type FirstRunPort, type LaterQuestion, type RoomResult, type SetupReport, type SuggestedFact, type ToolFix,
 } from '../domain/first-run';
 import { Icon } from '../ui/Icon';
 import './first-run.css';
 
-// One pretend engine per page until the real one is connected (plan, part 3).
+// The real engine when the Mac app offers one (True Convo Test, through
+// `firstRun.ask`). Otherwise one pretend engine per page, marked as a sample.
 const FirstRunContext = createContext<FirstRunPort | null>(null);
 let pageEngine: FirstRunPort | null = null;
 const defaultEngine = () => (pageEngine ??= new SampleFirstRunEngine({ expiredClaude: true, delayMs: 250 }));
@@ -19,7 +21,23 @@ const defaultEngine = () => (pageEngine ??= new SampleFirstRunEngine({ expiredCl
 export function FirstRunProvider({ port, children }: { port: FirstRunPort; children: ReactNode }) {
   return <FirstRunContext.Provider value={port}>{children}</FirstRunContext.Provider>;
 }
-export const useFirstRun = () => useContext(FirstRunContext) ?? defaultEngine();
+export function useFirstRun(): FirstRunPort {
+  const given = useContext(FirstRunContext);
+  const runtime = useContext(DeskRuntimeContext);
+  return given ?? runtime?.firstRun ?? defaultEngine();
+}
+
+let launchAsked = false;
+/** The owner's D3: on the app's first launch, the questions open by themselves, once. The engine decides when. */
+export function FirstRunOpener({ onOpen }: { onOpen: () => void }) {
+  const port = useFirstRun();
+  useEffect(() => {
+    if (port.sample || launchAsked) return;
+    launchAsked = true;
+    port.interviewNext({ launch: true }).then((value) => { if (value.openNow) onOpen(); }, () => { /* the Setup page still offers it */ });
+  }, [port, onOpen]);
+  return null;
+}
 
 // The settings switch and the card share one "on" value on this page.
 const laterListeners = new Set<() => void>();
@@ -54,7 +72,7 @@ function SampleNote() {
 
 // ------------------------------------------------------------ 1. setup check
 
-function SetupCheck({ onDone }: { onDone: () => void }) {
+function SetupCheck({ onDone }: { onDone: (report: SetupReport) => void }) {
   const port = useFirstRun();
   const { busy, problem, run } = useRequest();
   const [report, setReport] = useState<SetupReport | null>(null);
@@ -82,7 +100,7 @@ function SetupCheck({ onDone }: { onDone: () => void }) {
       {report.localOffer && <p className="first-run-offer">{report.localOffer}</p>}
       <div className="first-run-actions">
         <button type="button" className="text-button" disabled={busy} onClick={() => check(true)}>Check again</button>
-        <button type="button" className="primary-button" disabled={busy} onClick={onDone}>Continue <Icon name="arrow" size={16} /></button>
+        <button type="button" className="primary-button" disabled={busy} onClick={() => onDone(report)}>Continue <Icon name="arrow" size={16} /></button>
       </div>
     </>}
   </section>;
@@ -129,7 +147,7 @@ function FactReview({ facts, note, decide, onDone }: {
 
 // ------------------------------------------------- 2. the four questions
 
-function FirstQuestions({ onKept, onDone }: { onKept: (memoryId: string, text: string) => void; onDone: () => void }) {
+function FirstQuestions({ destination, onKept, onDone }: { destination: string; onKept: (memoryId: string, text: string) => void; onDone: () => void }) {
   const port = useFirstRun();
   const { busy, problem, run } = useRequest();
   const [intro, setIntro] = useState('');
@@ -164,7 +182,7 @@ function FirstQuestions({ onKept, onDone }: { onKept: (memoryId: string, text: s
   return <section className="first-run-step" aria-labelledby="first-run-question-title">
     <h3 id="first-run-question-title">A few questions</h3>
     {intro && <p>{intro}</p>}
-    <p className="first-run-privacy">Your answer goes to the AI tool you use, so it can suggest what to remember. You decide what's kept.</p>
+    <p className="first-run-privacy">{destination}</p>
     <Problem text={problem} onRetry={question === undefined ? load : undefined} />
     {question && !suggested && <form onSubmit={(event) => {
       event.preventDefault();
@@ -240,6 +258,7 @@ const STEP_NAMES = ['Setup check', 'Questions', 'Sharing', 'First room'] as cons
 
 export function FirstRunFlowView({ onFinish }: { onFinish: () => void }) {
   const [flow, dispatch] = useReducer(nextFlow, undefined, startFlow);
+  const [report, setReport] = useState<SetupReport | null>(null);
   const onKept = useCallback((memoryId: string, text: string) => dispatch({ type: 'kept', memoryId, text }), []);
   const questionsDone = useCallback(() => dispatch({ type: 'questions-done' }), []);
   const current = flow.step === 'setup' ? 0 : flow.step === 'questions' ? 1 : flow.step === 'share' ? 2 : 3;
@@ -248,8 +267,8 @@ export function FirstRunFlowView({ onFinish }: { onFinish: () => void }) {
     {flow.step !== 'done' && <ol className="first-run-progress" aria-label="Setup steps">
       {STEP_NAMES.map((name, index) => <li key={name} aria-current={index === current ? 'step' : undefined} className={index < current ? 'done' : index === current ? 'current' : ''}>{name}</li>)}
     </ol>}
-    {flow.step === 'setup' && <SetupCheck onDone={() => dispatch({ type: 'setup-done' })} />}
-    {flow.step === 'questions' && <FirstQuestions onKept={onKept} onDone={questionsDone} />}
+    {flow.step === 'setup' && <SetupCheck onDone={(value) => { setReport(value); dispatch({ type: 'setup-done' }); }} />}
+    {flow.step === 'questions' && <FirstQuestions destination={answerDestination(report)} onKept={onKept} onDone={questionsDone} />}
     {flow.step === 'share' && <ShareQuestion kept={flow.kept} onDone={(allow) => dispatch({ type: 'shared', allow })} />}
     {flow.step === 'room' && <FirstRoom shared={flow.shared} onDone={() => dispatch({ type: 'room-done' })} />}
     {flow.step === 'done' && <section className="first-run-step"><h3>You're set up</h3>
@@ -290,6 +309,7 @@ export function LaterQuestionCard() {
   if (!question || notNow) return null;
   return <aside className="later-question" aria-labelledby="later-question-title">
     <h3 id="later-question-title">One quick question, if you have a moment</h3>
+    <p className="first-run-privacy">Your answer goes to the AI tool you use, so it can suggest what to remember. You decide what's kept.</p>
     {!suggested ? <form onSubmit={(event) => {
       event.preventDefault();
       if (!answer.trim() || busy) return;

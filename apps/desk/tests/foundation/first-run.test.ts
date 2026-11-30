@@ -14,9 +14,9 @@ test('tool lines report the sign-in the person has, never a choice', () => {
 });
 
 test('the setup summary recommends free Gemini when nothing is ready', () => {
-  assert.match(setupSummary({ tools: [tool({ ready: false, signIn: 'none' })], mac: null, macProblem: null, localOffer: null }).message, /free Gemini/);
-  assert.match(setupSummary({ tools: [tool({})], mac: null, macProblem: null, localOffer: null }).message, /play both agents/);
-  assert.equal(setupSummary({ tools: [tool({}), tool({ id: 'gemini', name: 'Gemini' })], mac: null, macProblem: null, localOffer: null }).ready, 2);
+  assert.match(setupSummary({ tools: [tool({ ready: false, signIn: 'none' })], mac: null, macProblem: null, localOffer: null, prime: null }).message, /free Gemini/);
+  assert.match(setupSummary({ tools: [tool({})], mac: null, macProblem: null, localOffer: null, prime: null }).message, /play both agents/);
+  assert.equal(setupSummary({ tools: [tool({}), tool({ id: 'gemini', name: 'Gemini' })], mac: null, macProblem: null, localOffer: null, prime: null }).ready, 2);
 });
 
 test('the screens go in order, and the sharing question only comes after a kept fact', () => {
