@@ -101,8 +101,9 @@ Every reply is bounded, however long the job:
   above, so 200 of the widest summaries stay well under 1 MiB. A run whose id
   is longer than 200 characters is left out (`runs.get` could not open it).
   As a last guard, a list whose reply line would still pass 1 MiB loses its
-  oldest runs until it fits. `truncated` is `true` when any run was left out
-  for either reason, else `false`; the Runs screen then says "Some jobs
+  oldest runs until it fits. `truncated` is `true` whenever any run in the
+  logbook is not in the list (older runs beyond `limit`, an unopenable id,
+  or the byte guard), else `false`; the Runs screen then says "Some jobs
   aren't shown."
 - `runs.get`: at most 200 steps, 10 checks per step, 20 items per check and
   500 events. After that, no reply line passes 1 MiB (1,048,576 UTF-8 bytes,
@@ -135,10 +136,10 @@ after JSON parsing.
 - The engine replays every case through its helper, byte for byte, and pins
   the file's SHA-256, so a change on one side fails the other's tests until
   both change together. The 20-case file's SHA-256 is
-  `3d05839ad88b34e8898e097f030f879600233c7f8ef9b773e7e5d30335a73c93`, and the
-  engine's copy pins that value (CONVO-CORE commit `cd3937e`,
+  `955abe5153593eabb3c2587493335ed1c2d2c69b957afef1e52b3d84f9b72853`, and the
+  engine's copy pins that value (CONVO-CORE commit `92953e8`,
   `tca/bridge/scripts/helper-vectors.mts`). This pull request's description
-  quotes the earlier 19-case hash; this line is the current one.
+  quotes an earlier hash; this line is the current one.
 - The Swift side (pull request 3) parses every reply into its own types,
   refuses the ones its types don't allow, and uses the cases as the replies
   of its fake helper.
