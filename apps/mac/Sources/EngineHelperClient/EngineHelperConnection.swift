@@ -100,6 +100,8 @@ public actor EngineHelperConnection {
     private var groupCleared = false
     /// A start is between its first line and its return.
     private var startInFlight = false
+    /// Counts Stops, so a start that was waiting when one arrived gives up.
+    private var stopEpoch = 0
     /// After `bye`: its reply and the process's end are expected.
     private var stopping = false
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
@@ -134,7 +136,13 @@ public actor EngineHelperConnection {
         startInFlight = true
         defer { startInFlight = false }
         status = .starting
+        // A Stop that arrives while this start waits cancels it.
+        let epoch = stopEpoch
         await endProcess()
+        guard epoch == stopEpoch else {
+            status = .stopped
+            return status
+        }
         if let refusal = settings.refusal(realLogbook: realLogbook) {
             status = refusal
             return status
@@ -201,6 +209,11 @@ public actor EngineHelperConnection {
                 status = .versionMismatch(seen: hello.contractVersion)
                 return status
             }
+            guard epoch == stopEpoch else {
+                await endProcess()
+                status = .stopped
+                return status
+            }
             status = .running(version: hello.helperVersion)
         } catch {
             // Whatever ended the handshake (a refusal included), the helper
@@ -229,6 +242,7 @@ public actor EngineHelperConnection {
     public func stop() async {
         // From here no new request is taken, and a waiting one fails.
         stopping = true
+        stopEpoch += 1
         fail(.stopped)
         if let process,
            let line = EngineHelperCodec.requestLine(id: UUID().uuidString.lowercased(), operation: "bye", payload: [:]) {

@@ -282,6 +282,24 @@ struct EngineHelperLiveTests {
         }
     }
 
+    @Test("A Stop while a Retry waits cancels the Retry: nothing runs after Stop")
+    func stopCancelsWaitingRetry() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        for _ in 0..<5 {
+            let connection = setup.connection("invented-sample.db", timeout: .seconds(1), stopAnswering: true)
+            #expect(await connection.start() == .stopped)
+            let retry = Task { await connection.start() }
+            try await Task.sleep(for: .milliseconds(20))
+            await connection.stop()
+            let retried = await retry.value
+            if case .running = retried { Issue.record("the retry ran after Stop") }
+            await connection.stop()
+            #expect(await waitUntil(seconds: 20) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+            #expect(await connection.status == .stopped)
+        }
+    }
+
     @Test("Overlapping retries start one helper, and stop leaves none")
     func overlappingRetries() async throws {
         let setup = try FakeHelper.setUp()
