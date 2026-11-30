@@ -1,6 +1,6 @@
 # Self-Update and Sharing the Mac App
 
-Status: Approved on the owner's yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by the owner on November 30: his own website. Fresh yes on November 30, 12:11 AM Eastern, covering Codex rounds 1 and 2. The independent review's two P1 fixes (the key backup's vault and the test copy's Sparkle), Codex's round 3 P1 (hardened runtime on the release path only) round 5 P1 (either credential alone can push an update) and round 6 P1s (a DMG download with a move to Applications, and the split install-failure checks) change requirements and wait for his new yes.
+Status: Draft (November 30, 2026): waiting for the owner's fresh yes. Record of earlier yeses: approved on his yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by him on November 30: his own website. Fresh yes on November 30, 12:11 AM Eastern (05:11 UTC), covering Codex rounds 1 and 2 (commits up to 8807a9e). Everything after that changes requirements and waits for his new yes: the independent review's two P1 fixes (025c863: the key backup's vault, the test copy's Sparkle), Codex round 3 (1f2e43e: hardened runtime on the release path only), round 4 (53eafee: no automatic install), round 5 (f465710: either credential alone can push an update), round 6 (bbcd69c: a DMG download with a move to Applications, and the split install-failure checks) and round 7 (the rejected-update and failed-install checks).
 
 Builder: Claude building sessions. Reviewer: Codex, plus an independent review, per OPEN-CONVO's AGENTS.md. Finish line: under "Finish Line" below.
 
@@ -58,6 +58,7 @@ Nothing here happens on its own. You approve each release, every time.
 
 - **No connection:** the check fails quietly and tries again next time. It never blocks the app.
 - **Interrupted download or install:** Sparkle keeps the old app until the new one is fully in place. A half-finished update leaves the old app running.
+- **Install fails at the last step (the new app can't replace the old one):** the install stops and the app isn't relaunched. The old app is untouched and opens normally when the user reopens it. It shows no notice about the failed install on that reopen. The next update check offers the new version again.
 - **First run:** the app asks once whether to check for updates, and the default is yes.
 - **Denied or stuck (neither the seal nor the signer matches, or the download is damaged):** the update is refused, and the app shows "This update couldn't be checked, so it wasn't installed." The old app keeps running.
 - **Error message:** plain words, plus a "Copy details" button for the log. The log never holds key material, seals or file paths.
@@ -80,8 +81,9 @@ Nothing here happens on its own. You approve each release, every time.
 13. The packaged app's `Info.plist` has an `https://` `SUFeedURL` and `SUEnableSystemProfiling` off, and a build with an `http://` feed address is refused.
 14. The packaged app's `Info.plist` sets `SUAllowsAutomaticUpdates` and `SUAutomaticallyUpdate` to NO, and neither the first-run prompt nor Sparkle's settings offer automatic install.
 15. An N+1 signed with both a wrong EdDSA key and a wrong Developer ID is refused, with the message in check 5, and version N keeps running.
-16. A forced installer failure (a corrupted N+1 archive, or one signed wrongly) leaves version N intact, and N reopens normally.
+16. **Rejected update:** a corrupted N+1 archive, or one signed wrongly, fails Sparkle's validation before anything is replaced. Version N stays installed, and the update is refused with the message in check 5.
 17. The DMG, downloaded through a web browser so the file is quarantined, opens without a warning (`spctl` accepts it). Installed the way a user would, by dragging the app to Applications, version N then finds, installs and relaunches as N+1. Opened straight from the DMG or from Downloads, the app offers to move itself to Applications before it checks for updates.
+18. **Failed install:** in a test build, the final step that replaces N with N+1 is made to fail, for example by locking the installed app or making its folder read-only, or with Sparkle's test hooks if it has them. The install stops, the app is not relaunched, the N bundle is intact and opens normally when the user reopens it, no notice about the failed install appears on that reopen, and the next check offers N+1 again.
 
 ## Carried To The Build
 
@@ -99,7 +101,10 @@ Findings from this plan's review after Codex round 2. These are requirements for
    - Finish-line check 17: download the DMG through a browser so it is quarantined, install it the way a user would, then confirm an update from N to N+1 works.
 5. **Install-failure checks** (Codex P1 on #336, round 6). Quitting during an install is Sparkle's normal handoff: its installer finishes replacing the app after the app exits, so ending on N+1 there is correct, not a failure. The old quit-during-install check is replaced by two:
    - Cut the network during the download: the app stays on N, and a later check retries cleanly (finish-line check 8).
-   - Force an installer failure with a corrupted or wrongly signed archive: N stays intact and reopens (finish-line check 16).
+   - Rejected update: a corrupted or wrongly signed archive fails validation before anything is replaced, so N stays installed and the update is refused with the "couldn't be checked" message (finish-line check 16, renamed in round 7).
+6. **A real final-stage install failure** (Codex P1 on #336, round 7). Check 16's archive never reaches the step that replaces the app, so it can't test that step failing. Sparkle's behavior when that step fails: the install stops, the app is not relaunched, and the old N bundle stays in place. So:
+   - Finish-line check 18 makes the replacement fail in a test build (a locked or read-only destination, or Sparkle's test hooks if they exist) and confirms: no relaunch, N intact and opening normally when reopened, and the next check offers N+1 again.
+   - The app adds no notice of its own about the failed install on the next launch. If Sparkle shows one by itself, the build records its exact words in the pull request and checks they are plain and hold no file path or key material.
 
 ## Needs the Owner
 
