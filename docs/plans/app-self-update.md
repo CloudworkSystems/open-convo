@@ -1,6 +1,6 @@
 # Self-Update and Sharing the Mac App
 
-Status: Approved on the owner's yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by the owner on November 30: his own website.
+Status: Approved on the owner's yes in the Claude thread, November 29, 2026, 10:31 PM Eastern (2026-11-30 03:31 UTC). Host chosen by the owner on November 30: his own website. Fresh yes on November 30, 12:11 AM Eastern, covering Codex rounds 1 and 2. The independent review's two P1 fixes (the key backup's vault and the test copy's Sparkle) change requirements and wait for his new yes.
 
 Builder: Claude building sessions. Reviewer: Codex, plus an independent review, per OPEN-CONVO's AGENTS.md. Finish line: under "Finish Line" below.
 
@@ -34,16 +34,18 @@ Nothing here happens on its own. You approve each release, every time.
 - Add Sparkle 2, the standard Mac update library, as a Swift package dependency of `VoiceCursorMac` only, pinned to an exact version.
 - `package_app.sh` embeds `Sparkle.framework` in `Contents/Frameworks`, whole: its XPC services (`Installer.xpc`, `Downloader.xpc`), `Autoupdate` and `Updater.app`. It copies the framework with its symbolic links intact (for example `ditto`, never `cp -L` or anything else that follows links). The app's executable gets the rpath `@executable_path/../Frameworks` so it finds the framework at launch.
 - All of Sparkle's nested code joins the inside-out signing order: the XPC services, `Autoupdate` and `Updater.app` first, then `Sparkle.framework`, then the app. Each is signed with the hardened runtime and a secure timestamp on the release path.
-- The bundle checks that today allow no other Mach-O allow exactly Sparkle's listed programs in `Contents/Frameworks/Sparkle.framework`, and still refuse any other program file.
+- The bundle checks that today allow no other Mach-O allow exactly Sparkle's listed programs in `Contents/Frameworks/Sparkle.framework`, and still refuse any other program file. This covers both the real app's check and the test copy's check.
 - Links: the check allows only Sparkle's own versioned-framework links (`Versions/Current` and the top-level aliases for the binary, `Resources`, `XPCServices`, `Autoupdate` and `Updater.app`). Each must be a relative link that resolves to a path inside `Contents/Frameworks/Sparkle.framework`. Every other link anywhere in the bundle is refused, and so is a Sparkle link that is absolute or resolves outside the framework.
-- Updates are signed with an EdDSA key (Sparkle's `generate_keys`). The private half stays in the owner's Keychain. Only the public half goes in `Info.plist` (`SUPublicEDKey`). Sparkle refuses an update whose seal doesn't match, and also one that isn't signed by the same Developer ID.
-- `SUFeedURL` points at the appcast, an XML list of versions. There are no automatic downloads: the app asks before it installs. The user can turn checking off.
-- The test copy ("True Convo Test") gets its own feed, or none, so it can never update itself into the real app.
+- Updates are signed with an EdDSA key (Sparkle's `generate_keys`). The private half stays in the owner's login Keychain. Only the public half goes in `Info.plist` (`SUPublicEDKey`). Sparkle refuses an update whose seal doesn't match, and also one that isn't signed by the same Developer ID.
+- `SUFeedURL` points at the appcast, an XML list of versions, and must be an `https://` address. The app refuses to start its updater with any other feed address. There are no automatic downloads: the app asks before it installs. The user can turn checking off.
+- Sparkle's system profile stays off (`SUEnableSystemProfiling` false, its default), so a check sends nothing beyond what any web request does.
+- The test copy ("True Convo Test") runs the same program, so it embeds and signs `Sparkle.framework` the same way as the real app, ad hoc, so it builds and opens. Its updater is off: its `Info.plist` has no `SUFeedURL`, `SUEnableAutomaticChecks` is false, and it shows no "Check for Updates" item. It can never check for or install any update, the real app's included.
 - New script `apps/mac/scripts/make_release.sh`. It takes a notarized app, makes the zip, signs it with `sign_update`, and writes the appcast entry. It stops there. Uploading is the owner's step.
 
 **Part 3: the shelf.**
 - Host: the owner's own website (his pick, November 30). Which domain and service is still open. The suggestion is a static host such as Cloudflare, holding the zip and the appcast. It works while the repo is private. Later options are GitHub Releases (needs a public repo) and a Homebrew cask that points at either one. The Mac App Store is ruled out, because its sandbox blocks typing at the cursor and running the Claude CLI. Uploads are by hand; no bot account touches them.
-- The EdDSA private key gets a 1Password backup. Losing it strands every installed copy.
+- The EdDSA private key gets a backup in one of the owner's personal 1Password vaults, never the agents' vault "True Convo AI". No script, agent or service account ever reads the key or its backup. Losing it strands every installed copy, and anyone who holds it plus the Developer ID could push code to every copy.
+- The Developer ID signing identity stays in the owner's login keychain. No agent reads it. Release signing runs only as a command the owner starts on his Mac.
 - Version numbers: `CFBundleShortVersionString` for people, plus a `CFBundleVersion` that always goes up, which Sparkle compares.
 
 ## What It Leaves Alone
@@ -58,7 +60,7 @@ Nothing here happens on its own. You approve each release, every time.
 - **Interrupted download or install:** Sparkle keeps the old app until the new one is fully in place. A half-finished update leaves the old app running.
 - **First run:** the app asks once whether to check for updates, and the default is yes.
 - **Denied or stuck (bad seal or wrong signer):** the update is refused, and the app shows "This update couldn't be checked, so it wasn't installed." The old app keeps running.
-- **Error message:** plain words, plus a "Copy details" button for the log.
+- **Error message:** plain words, plus a "Copy details" button for the log. The log never holds key material, seals or file paths.
 
 ## Finish Line
 
@@ -71,12 +73,15 @@ Nothing here happens on its own. You approve each release, every time.
 7. With the network off, version N checks for updates, shows nothing and keeps working; with it back on, the next check finds N+1.
 8. Quitting or cutting the network partway through installing N+1 leaves version N opening normally.
 9. On a fresh install, the app asks once whether to check for updates, with yes as the default, and doesn't ask again.
-10. The refusal message in check 5 is in plain words, and its "Copy details" button copies the log.
+10. The refusal message in check 5 is in plain words, and its "Copy details" button copies the log, which holds no key material, seal or file path.
 11. Packaging keeps Sparkle's framework links (the bundle passes `codesign --verify --strict`), and refuses the bundle when a link planted inside `Sparkle.framework` points outside it, or is absolute.
+12. True Convo Test builds with `Sparkle.framework` inside, passes its bundle check, opens, and never checks for updates: no request goes to any feed address, and it has no "Check for Updates" item.
+13. The packaged app's `Info.plist` has an `https://` `SUFeedURL` and `SUEnableSystemProfiling` off, and a build with an `http://` feed address is refused.
 
 ## Needs the Owner
 
 - A `notarytool` keychain profile he makes himself. (He already has the Apple Developer account, confirmed 2026-11-30.)
-- Making the EdDSA key on his Mac. Only he holds it.
+- Making the EdDSA key on his Mac and backing it up in one of his personal 1Password vaults, never "True Convo AI". Only he holds it.
+- Keeping the Developer ID signing identity in his login keychain, where no agent reads it.
 - Picking which domain the download page lives on.
 - His yes on each release.
