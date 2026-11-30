@@ -75,6 +75,47 @@ public struct EngineHelperProcessLaunch: Sendable {
     }
 }
 
+/// The first-run helper's process, before it starts
+/// (docs/engine-helper-contract-v2.md; the owner's D1 of November 30, 2026).
+/// The supervisor runs `<node> <helper> --dir <folder> --vault <folder>`
+/// directly, **not** under the network block, with the app's environment
+/// passed through unchanged (`FirstRunHelperCommandLineRule`). Standard input
+/// stays open, as for the engine helper.
+public struct FirstRunHelperProcessLaunch: Sendable {
+    /// The bundled supervisor (`ParticipantSupervisorLocation`).
+    public var supervisorPath: String
+    /// Node, at the absolute path the owner set. Nothing here resolves it.
+    public var nodePath: String
+    /// The helper's entry file, at the absolute path the owner set.
+    public var helperPath: String
+    /// The test first-run folder, always passed.
+    public var dirPath: String
+    /// The test memory folder, always passed.
+    public var vaultPath: String
+    /// `NAME=value` entries, passed to the supervisor and the helper as they are.
+    public var environment: [String]
+    /// An empty 0700 folder.
+    public var workingFolder: ParticipantWorkingFolder
+
+    public init(supervisorPath: String, nodePath: String, helperPath: String, dirPath: String, vaultPath: String,
+                environment: [String], workingFolder: ParticipantWorkingFolder) {
+        self.supervisorPath = supervisorPath
+        self.nodePath = nodePath
+        self.helperPath = helperPath
+        self.dirPath = dirPath
+        self.vaultPath = vaultPath
+        self.environment = environment
+        self.workingFolder = workingFolder
+    }
+
+    /// The binary the supervisor spawns: Node itself.
+    public var binary: String { nodePath }
+    /// Exactly what the supervisor is asked to run after the binary path.
+    public var arguments: [String] {
+        FirstRunHelperCommandLineRule.arguments(helperPath: helperPath, dirPath: dirPath, vaultPath: vaultPath)
+    }
+}
+
 /// What the spawner does with the process's standard input.
 enum ParticipantInput: Sendable {
     /// Write these bytes, then close it (every participant run).
@@ -212,8 +253,20 @@ public struct ParticipantProcessSpawner: Sendable {
                                environment: launch.environment, workingFolder: launch.workingFolder, input: .open)
     }
 
+    /// The first-run helper, under the same supervisor and the same checks,
+    /// with standard input left open and the environment passed unchanged.
+    public func spawn(_ launch: FirstRunHelperProcessLaunch) throws -> SpawnedParticipant {
+        guard FirstRunHelperCommandLineRule.isPinned(binary: launch.binary, arguments: launch.arguments) else {
+            throw ParticipantSpawnError.invalidLaunch
+        }
+        return try spawnPinned(supervisorPath: launch.supervisorPath, binary: launch.binary, arguments: launch.arguments,
+                               environment: launch.environment, workingFolder: launch.workingFolder, input: .open,
+                               keepsEnvironment: true)
+    }
+
     private func spawnPinned(supervisorPath: String, binary: String, arguments: [String], environment: [String],
-                             workingFolder: ParticipantWorkingFolder, input: ParticipantInput) throws -> SpawnedParticipant {
+                             workingFolder: ParticipantWorkingFolder, input: ParticipantInput,
+                             keepsEnvironment: Bool = false) throws -> SpawnedParticipant {
         guard supervisorPath.hasPrefix("/"), binary.hasPrefix("/"),
               !([supervisorPath, binary, workingFolder.path] + arguments + environment)
                 .contains(where: { $0.utf8.contains(0) }) else {
@@ -263,8 +316,10 @@ public struct ParticipantProcessSpawner: Sendable {
             // not only when the supervisor later spawns the CLI: a loader or
             // runtime variable in `launch.environment` would otherwise reach
             // the supervisor process itself (Codex review of ec294dc, P2).
+            // The first-run helper alone takes the app's environment as it
+            // is (contract v2's billing rule).
             pid = try spawnSupervisor(path: supervisorPath, arguments: supervisorArguments,
-                                      environment: CLIEnvironmentRule.apply(to: environment),
+                                      environment: keepsEnvironment ? environment : CLIEnvironmentRule.apply(to: environment),
                                       workingFolder: folder, descriptors: childEnds)
         } catch {
             closeAll()
