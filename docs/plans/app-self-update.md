@@ -32,9 +32,10 @@ Nothing here happens on its own. You approve each release, every time.
 
 **Part 2: updater (the doorbell).**
 - Add Sparkle 2, the standard Mac update library, as a Swift package dependency of `VoiceCursorMac` only, pinned to an exact version.
-- `package_app.sh` embeds `Sparkle.framework` in `Contents/Frameworks`, whole: its XPC services (`Installer.xpc`, `Downloader.xpc`), `Autoupdate` and `Updater.app`. The app's executable gets the rpath `@executable_path/../Frameworks` so it finds the framework at launch.
+- `package_app.sh` embeds `Sparkle.framework` in `Contents/Frameworks`, whole: its XPC services (`Installer.xpc`, `Downloader.xpc`), `Autoupdate` and `Updater.app`. It copies the framework with its symbolic links intact (for example `ditto`, never `cp -L` or anything else that follows links). The app's executable gets the rpath `@executable_path/../Frameworks` so it finds the framework at launch.
 - All of Sparkle's nested code joins the inside-out signing order: the XPC services, `Autoupdate` and `Updater.app` first, then `Sparkle.framework`, then the app. Each is signed with the hardened runtime and a secure timestamp on the release path.
-- The bundle checks that today allow no other Mach-O allow exactly Sparkle's listed programs in `Contents/Frameworks/Sparkle.framework`, and still refuse any other program file or link.
+- The bundle checks that today allow no other Mach-O allow exactly Sparkle's listed programs in `Contents/Frameworks/Sparkle.framework`, and still refuse any other program file.
+- Links: the check allows only Sparkle's own versioned-framework links (`Versions/Current` and the top-level aliases for the binary, `Resources`, `XPCServices`, `Autoupdate` and `Updater.app`). Each must be a relative link that resolves to a path inside `Contents/Frameworks/Sparkle.framework`. Every other link anywhere in the bundle is refused, and so is a Sparkle link that is absolute or resolves outside the framework.
 - Updates are signed with an EdDSA key (Sparkle's `generate_keys`). The private half stays in the owner's Keychain. Only the public half goes in `Info.plist` (`SUPublicEDKey`). Sparkle refuses an update whose seal doesn't match, and also one that isn't signed by the same Developer ID.
 - `SUFeedURL` points at the appcast, an XML list of versions. There are no automatic downloads: the app asks before it installs. The user can turn checking off.
 - The test copy ("True Convo Test") gets its own feed, or none, so it can never update itself into the real app.
@@ -71,6 +72,7 @@ Nothing here happens on its own. You approve each release, every time.
 8. Quitting or cutting the network partway through installing N+1 leaves version N opening normally.
 9. On a fresh install, the app asks once whether to check for updates, with yes as the default, and doesn't ask again.
 10. The refusal message in check 5 is in plain words, and its "Copy details" button copies the log.
+11. Packaging keeps Sparkle's framework links (the bundle passes `codesign --verify --strict`), and refuses the bundle when a link planted inside `Sparkle.framework` points outside it, or is absolute.
 
 ## Needs the Owner
 
