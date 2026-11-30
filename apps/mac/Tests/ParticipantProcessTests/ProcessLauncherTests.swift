@@ -404,7 +404,9 @@ struct ProcessLauncherGateTests {
         // launcher against the fake CLI. The engine helper's client
         // (docs/plans/engine-join-runs.md, "Revision, November 29") spawns
         // its helper through the participant spawner; its tests use it too.
-        #expect(dependents == ["ClaudeConversationProofHost", "EngineHelperClient", "EngineHelperClientTests", "LocalModelRoute", "LocalModelRouteTests", "ParticipantAppWiring", "ParticipantAvailabilityProbe",
+        // So does the first-run helper's client (docs/engine-helper-contract-v2.md).
+        #expect(dependents == ["ClaudeConversationProofHost", "EngineHelperClient", "EngineHelperClientTests", "FirstRunHelperClient",
+                               "FirstRunHelperClientTests", "LocalModelRoute", "LocalModelRouteTests", "ParticipantAppWiring", "ParticipantAvailabilityProbe",
                                "ParticipantCoordinator", "ParticipantDeskControls", "ParticipantProcessTests", "ParticipantTestHost"],
                 "\(dependents)")
         // The local route (contract section 20) sits on ParticipantProcess,
