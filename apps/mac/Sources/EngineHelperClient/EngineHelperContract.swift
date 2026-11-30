@@ -48,6 +48,11 @@ public struct EngineHelperRunList: Equatable, Sendable, Decodable {
     /// `ready` or `missing` (no logbook yet: the list is empty).
     public let logbook: String
     public let runs: [EngineHelperRunSummary]
+    /// True when the helper's limits left runs out.
+    public let truncated: Bool
+
+    /// The Runs screen's line for a cut list.
+    public static let truncatedNote = "Some jobs aren't shown."
 }
 
 public struct EngineHelperCheckItem: Equatable, Sendable, Decodable {

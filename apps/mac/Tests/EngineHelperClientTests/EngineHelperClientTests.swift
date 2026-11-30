@@ -163,6 +163,10 @@ struct EngineHelperContractTests {
         let list = try check("runs.list, sample logbook", EngineHelperRunList.self, "runs.list")
         #expect(list.runs.map(\.runId) == ["invented-run-2", "invented-run-1", "invented-run-big"])
         #expect(list.runs[1].steps == EngineHelperStepCount(total: 2, passed: 1, failed: 1))
+        #expect(!list.truncated)
+        let wide = try check("runs.list, long lanes clipped and an unopenable run left out", EngineHelperRunList.self, "runs.list")
+        #expect(wide.truncated && wide.runs.count == 4 && wide.runs[0].lanes.count == 8)
+        #expect(wide.runs[0].lanes.values.allSatisfy { $0.count <= 80 })
         #expect(try check("runs.list, no logbook yet", EngineHelperRunList.self, "runs.list").runs.isEmpty)
         let failed = try check("runs.get, a failed run", EngineHelperRunDetail.self, "runs.get")
         #expect(failed.steps.map { $0.status } == ["pass", "fail"])
@@ -260,6 +264,22 @@ struct EngineHelperLiveTests {
         await #expect(throws: EngineHelperError.badReply) { try await connection.listRuns() }
         #expect(await connection.status == .stopped)
         #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+    }
+
+    @Test("Retries fired while the old helper is still being cleaned up start one helper, and stop leaves none")
+    func retriesDuringCleanup() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        for _ in 0..<5 {
+            let connection = setup.connection("invented-crash.db")
+            #expect(await connection.start() == .running(version: "0.1.0"))
+            // The helper exits right after hello; its exit events race these retries.
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<6 { group.addTask { _ = await connection.start() } }
+            }
+            await connection.stop()
+            #expect(await waitUntil(seconds: 20) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+        }
     }
 
     @Test("Overlapping retries start one helper, and stop leaves none")

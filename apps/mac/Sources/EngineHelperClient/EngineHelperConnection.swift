@@ -98,6 +98,8 @@ public actor EngineHelperConnection {
     private var generation = 0
     private var pending: (id: String, continuation: CheckedContinuation<Data, any Error>)?
     private var groupCleared = false
+    /// A start is between its first line and its return.
+    private var startInFlight = false
     /// After `bye`: its reply and the process's end are expected.
     private var stopping = false
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
@@ -126,14 +128,18 @@ public actor EngineHelperConnection {
     @discardableResult
     public func start() async -> EngineHelperStatus {
         if case .running = status { return status }
-        if case .starting = status { return status }
-        // Reserved before any wait, so an overlapping start returns at once.
+        // One start at a time, whatever the status does meanwhile: the old
+        // helper's last events can flip it while this start waits for cleanup.
+        if startInFlight { return status }
+        startInFlight = true
+        defer { startInFlight = false }
         status = .starting
         await endProcess()
         if let refusal = settings.refusal(realLogbook: realLogbook) {
             status = refusal
             return status
         }
+        status = .starting
         let spawned: SpawnedParticipant
         do {
             let made = try ParticipantWorkingFolder.create(under: workParent)
