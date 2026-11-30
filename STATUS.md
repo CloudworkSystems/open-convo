@@ -88,8 +88,10 @@ chats only). Scope:
   owner's yes to D1 to D3 on November 30): the Desk's Setup page runs the
   five screens. In True Convo Test they reach the engine's first-run helper
   (contract v2, `firstRun.ask`); everywhere else they run on a pretend engine
-  with invented data. Built on local branches, waiting for the owner's trial
-  and pull requests.
+  with invented data. The owner's trial on November 30 passed: the
+  questions opened by themselves once, the setup check read his real tools,
+  and all four questions were answered through Gemini into the test memory.
+  Built on local branches; pull requests follow the Runs helper's.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
