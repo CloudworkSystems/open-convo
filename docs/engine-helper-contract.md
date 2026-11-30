@@ -64,7 +64,7 @@ as a plain "the engine refused that" and doesn't retry.
 | Operation | Payload | Fields added to an `ok` reply |
 | --- | --- | --- |
 | `hello` | `{}` | `name`, `helperVersion`, `contractVersion:1`, `operations` (the four names), `logbook`: `ready`, `missing` or `unreadable` |
-| `runs.list` | `{limit?}`: a safe integer from 1 to 200, default 50 | `logbook` (`ready` or `missing`), `runs`: newest first |
+| `runs.list` | `{limit?}`: a safe integer from 1 to 200, default 50 | `logbook` (`ready` or `missing`), `runs`: newest first, `truncated` |
 | `runs.get` | `{runId}`: a string of 1 to 200 characters | `run`, `steps`, `events`, `truncated` |
 | `bye` | `{}` | none; the helper then exits |
 
@@ -77,9 +77,9 @@ A run summary (each item of `runs`, and `run` in `runs.get`):
 
 | Field | Type |
 | --- | --- |
-| `runId` | string |
-| `kind`, `task`, `status`, `failure` | string or null. `task` is the job's short title, at most 200 characters; `failure` at most 300 |
-| `lanes` | object of string to string: which worker did which part |
+| `runId` | string, at most 200 characters |
+| `kind`, `task`, `status`, `failure` | string or null. `kind` at most 80 characters, `status` at most 40, `task` (the job's short title) at most 200, `failure` at most 300 |
+| `lanes` | object of string to string: which worker did which part. At most 8 entries; names and values at most 80 characters |
 | `startedAt`, `endedAt` | ISO 8601 string or null |
 | `steps` | `{total, passed, failed}` counts |
 
@@ -97,7 +97,13 @@ prompt, reply and command output in plain text.
 
 Every reply is bounded, however long the job:
 
-- `runs.list`: at most 200 runs.
+- `runs.list`: at most 200 runs, each summary bounded field by field as
+  above, so 200 of the widest summaries stay well under 1 MiB. A run whose id
+  is longer than 200 characters is left out (`runs.get` could not open it).
+  As a last guard, a list whose reply line would still pass 1 MiB loses its
+  oldest runs until it fits. `truncated` is `true` when any run was left out
+  for either reason, else `false`; the Runs screen then says "Some jobs
+  aren't shown."
 - `runs.get`: at most 200 steps, 10 checks per step, 20 items per check and
   500 events. After that, no reply line passes 1 MiB (1,048,576 UTF-8 bytes,
   newline excluded): events, then steps, are cut from the end until it fits.
@@ -117,11 +123,12 @@ Every reply is bounded, however long the job:
 
 ## The Shared Cases
 
-[engine-helper-v1.json](engine-helper-v1.json) holds 19 invented cases: the
+[engine-helper-v1.json](engine-helper-v1.json) holds 20 invented cases: the
 four operations against a sample logbook and with no logbook, and one case
 per refusal the app is likely to meet, and one job past every limit. Each case says which logbook it runs
 against: `sample` is built from the file's own `sampleLogbookSql` with fixed
-times, `missing` is a path with no file. Each request is sent as one line
+times, `wide` from that plus `wideLogbookSql` (a run with long lanes and a
+run whose id is too long), `missing` is a path with no file. Each request is sent as one line
 (`requestLine` when the case is deliberately not JSON); replies are compared
 after JSON parsing.
 

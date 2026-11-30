@@ -1,5 +1,5 @@
 {
-  "description": "Invented shared test cases for the engine helper wire, contract v1. Each request is sent as one line; the reply is the helper's one line, compared after JSON parsing. 'logbook' says which logbook the case runs against: 'sample' is built from sampleLogbookSql (fixed times), 'missing' is a path with no file. Strings containing MUST-NOT-APPEAR are prompt, reply and output text that no reply may contain.",
+  "description": "Invented shared test cases for the engine helper wire, contract v1. Each request is sent as one line; the reply is the helper's one line, compared after JSON parsing. 'logbook' says which logbook the case runs against: 'sample' is built from sampleLogbookSql (fixed times), 'wide' from sampleLogbookSql then wideLogbookSql, 'missing' is a path with no file. Strings containing MUST-NOT-APPEAR are prompt, reply and output text that no reply may contain.",
   "contractVersion": 1,
   "sampleLogbookSql": [
     "CREATE TABLE runs (run_id TEXT PRIMARY KEY, kind TEXT, task TEXT, workdir TEXT, lanes_json TEXT, status TEXT, failure TEXT, started_at TEXT, ended_at TEXT)",
@@ -21,6 +21,10 @@
     "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 209) INSERT INTO phases SELECT 'invented-run-big:s' || i, 'invented-run-big', i, 's' || i, 'code', NULL, 'pass', 1, NULL, '2025-12-31T08:00:00.000Z', '2025-12-31T08:00:01.000Z' FROM n",
     "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 24) INSERT INTO gate_results (run_id, phase_id, attempt, gate, passed, checks_json, created_at) SELECT 'invented-run-big', 'invented-run-big:s0', g.i, 'gate', 1, (SELECT json_group_array(json_object('item', 'x' || i, 'ok', json('true'), 'note', 'ok')) FROM n), '2025-12-31T08:00:00.500Z' FROM (WITH RECURSIVE m(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM m WHERE i < 12) SELECT i FROM m) g",
     "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 519) INSERT INTO events SELECT 'big-' || i, 'invented-run-big', 'invented-run-big:s0', 'command', 'step ' || i, '{\"tail\":\"INVENTED-OUTPUT-MUST-NOT-APPEAR\"}', 1, printf('2025-12-31T08:%02d:%02d.000Z', i / 60, i % 60) FROM n"
+  ],
+  "wideLogbookSql": [
+    "INSERT INTO runs VALUES ('invented-run-wide', 'plan-build', 'An invented run with many long lanes', '/invented/workdir', (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12) SELECT json_group_object('lane-' || i, printf('%.*c', 120, 'w')) FROM n), 'shipped', NULL, '2026-01-03T09:00:00.000Z', '2026-01-03T09:01:00.000Z')",
+    "INSERT INTO runs VALUES (printf('%.*c', 201, 'i'), 'plan-build', 'An invented run whose id is too long', '/invented/workdir', '{}', 'shipped', NULL, '2026-01-04T09:00:00.000Z', '2026-01-04T09:01:00.000Z')"
   ],
   "cases": [
     {
@@ -143,7 +147,8 @@
               "failed": 0
             }
           }
-        ]
+        ],
+        "truncated": false
       }
     },
     {
@@ -181,7 +186,102 @@
               "failed": 0
             }
           }
-        ]
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "runs.list, long lanes clipped and an unopenable run left out",
+      "logbook": "wide",
+      "request": {
+        "v": 1,
+        "requestId": "00000000-0000-4000-8000-000000000020",
+        "operation": "runs.list",
+        "payload": {}
+      },
+      "reply": {
+        "v": 1,
+        "requestId": "00000000-0000-4000-8000-000000000020",
+        "operation": "runs.list",
+        "outcome": "ok",
+        "logbook": "ready",
+        "runs": [
+          {
+            "runId": "invented-run-wide",
+            "kind": "plan-build",
+            "task": "An invented run with many long lanes",
+            "status": "shipped",
+            "failure": null,
+            "lanes": {
+              "lane-1": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-2": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-3": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-4": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-5": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-6": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-7": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…",
+              "lane-8": "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww…"
+            },
+            "startedAt": "2026-01-03T09:00:00.000Z",
+            "endedAt": "2026-01-03T09:01:00.000Z",
+            "steps": {
+              "total": 0,
+              "passed": 0,
+              "failed": 0
+            }
+          },
+          {
+            "runId": "invented-run-2",
+            "kind": "fix-test",
+            "task": "Make the invented test pass",
+            "status": "shipped",
+            "failure": null,
+            "lanes": {
+              "build": "invented-lane-c"
+            },
+            "startedAt": "2026-01-02T09:00:00.000Z",
+            "endedAt": "2026-01-02T09:02:00.000Z",
+            "steps": {
+              "total": 1,
+              "passed": 1,
+              "failed": 0
+            }
+          },
+          {
+            "runId": "invented-run-1",
+            "kind": "plan-build",
+            "task": "Write an invented greeting file",
+            "status": "failed",
+            "failure": "build gate failed",
+            "lanes": {
+              "plan": "invented-lane-a",
+              "build": "invented-lane-b"
+            },
+            "startedAt": "2026-01-01T10:00:00.000Z",
+            "endedAt": "2026-01-01T10:05:00.000Z",
+            "steps": {
+              "total": 2,
+              "passed": 1,
+              "failed": 1
+            }
+          },
+          {
+            "runId": "invented-run-big",
+            "kind": "plan-build",
+            "task": "An invented run past the limits",
+            "status": "shipped",
+            "failure": null,
+            "lanes": {},
+            "startedAt": "2025-12-31T08:00:00.000Z",
+            "endedAt": "2025-12-31T09:00:00.000Z",
+            "steps": {
+              "total": 210,
+              "passed": 210,
+              "failed": 0
+            }
+          }
+        ],
+        "truncated": true
       }
     },
     {
@@ -199,7 +299,8 @@
         "operation": "runs.list",
         "outcome": "ok",
         "logbook": "missing",
-        "runs": []
+        "runs": [],
+        "truncated": false
       }
     },
     {
