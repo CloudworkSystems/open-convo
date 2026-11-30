@@ -164,6 +164,8 @@ struct EngineHelperContractTests {
         #expect(list.runs.map(\.runId) == ["invented-run-2", "invented-run-1", "invented-run-big"])
         #expect(list.runs[1].steps == EngineHelperStepCount(total: 2, passed: 1, failed: 1))
         #expect(!list.truncated)
+        let limited = try check("runs.list, limit 1", EngineHelperRunList.self, "runs.list")
+        #expect(limited.runs.count == 1 && limited.truncated, "older runs beyond the limit are reported")
         let wide = try check("runs.list, long lanes clipped and an unopenable run left out", EngineHelperRunList.self, "runs.list")
         #expect(wide.truncated && wide.runs.count == 4 && wide.runs[0].lanes.count == 8)
         #expect(wide.runs[0].lanes.values.allSatisfy { $0.count <= 80 })
