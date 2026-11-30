@@ -78,12 +78,14 @@ Nothing here happens on its own. You approve each release, every time.
 12. True Convo Test, signed ad hoc without the hardened runtime, builds with `Sparkle.framework` inside, passes its bundle check, opens, and never checks for updates: no request goes to any feed address, and it has no "Check for Updates" item.
     This check doesn't prove Sparkle loads under the hardened runtime. Checks 1 and 3 do: the release build passes `spctl` and launches with Sparkle loaded.
 13. The packaged app's `Info.plist` has an `https://` `SUFeedURL` and `SUEnableSystemProfiling` off, and a build with an `http://` feed address is refused.
+14. The packaged app's `Info.plist` sets `SUAllowsAutomaticUpdates` and `SUAutomaticallyUpdate` to NO, and neither the first-run prompt nor Sparkle's settings offer automatic install.
 
 ## Carried To The Build
 
 Findings from this plan's review after Codex round 2. These are requirements for the code pull requests.
 
 1. **Hardened runtime on the release path only** (Codex P1 on #336, round 3). An ad hoc-signed app with the hardened runtime can't load an ad hoc-signed `Sparkle.framework`, because library validation needs a matching team ID. So `package_app.sh` passes `--options runtime` (and `--timestamp`) only when signing with a Developer ID. Ad hoc builds, including True Convo Test, sign every program without `--options runtime`. No build adds `com.apple.security.cs.disable-library-validation`, and the release entitlements stay limited to what the app uses. A test checks that the ad hoc signing commands have no `--options runtime` and the Developer ID ones do. Finish-line check 12 runs on the ad hoc build. Checks 1 and 3 (`spctl` plus the launch test on the release build) prove Sparkle loads under the hardened runtime.
+2. **No automatic install** (Codex P1 on #336, round 4). Sparkle 2.4 and later let the user opt into installing updates without asking unless `SUAllowsAutomaticUpdates` is NO, which would break "the app asks before it installs". So the app's `Info.plist` sets `SUAllowsAutomaticUpdates` = NO and `SUAutomaticallyUpdate` = NO, and the first-run permission prompt offers no automatic-install option. A test reads the packaged `Info.plist` and fails if either key is missing or YES. Finish-line check 14 covers it.
 
 ## Needs the Owner
 
