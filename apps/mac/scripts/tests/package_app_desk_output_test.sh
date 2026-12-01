@@ -165,13 +165,39 @@ printf 'invented icns\n' > "${out}"
 STUB
 # Only --install uses these; the Keychain lookup is security. Each only logs:
 # nothing real is ever looked up, signaled or opened.
-for tool in pgrep pkill security open; do
+for tool in pgrep pkill open; do
   cat > "${BIN}/${tool}" <<'STUB'
 #!/bin/bash
 echo "$(basename "$0") $*" >> "${STUB_LOG}"
 [[ "$(basename "$0")" == "open" ]]
 STUB
 done
+# The Keychain lookup only logs. STUB_SECURITY_IDENTITY makes it list one
+# invented Developer ID certificate with that fingerprint, so the Developer ID
+# signing path can be followed (nothing is ever signed).
+cat > "${BIN}/security" <<'STUB'
+#!/bin/bash
+echo "security $*" >> "${STUB_LOG}"
+if [[ -n "${STUB_SECURITY_IDENTITY:-}" ]]; then
+  echo "  1) ${STUB_SECURITY_IDENTITY} \"Developer ID Application: Invented Person (INVENTED01)\""
+fi
+exit 0
+STUB
+# otool -l lists the program's search paths: none, unless STUB_OTOOL_RPATH
+# names one (as SwiftPM's own build folder). install_name_tool only logs.
+cat > "${BIN}/otool" <<'STUB'
+#!/bin/bash
+echo "otool $*" >> "${STUB_LOG}"
+if [[ -n "${STUB_OTOOL_RPATH:-}" ]]; then
+  printf 'Load command 20\n          cmd LC_RPATH\n      cmdsize 32\n         path %s (offset 12)\n' "${STUB_OTOOL_RPATH}"
+fi
+exit 0
+STUB
+cat > "${BIN}/install_name_tool" <<'STUB'
+#!/bin/bash
+echo "install_name_tool $*" >> "${STUB_LOG}"
+exit 0
+STUB
 cat > "${BIN}/ditto" <<'STUB'
 #!/bin/bash
 echo "ditto $*" >> "${STUB_LOG}"
@@ -242,6 +268,9 @@ if [[ "$1" == "write" ]]; then printf '{"invented":true}\n' > "$3"; else [[ -f "
 TOOL
     chmod 755 "${mac}/.build/${build}/"*
   done
+  for build in release test-identity/release; do
+    make_sparkle "${mac}/.build/${build}/Sparkle.framework"
+  done
   # Never bundled in a release app; the test copy takes it from its own build.
   printf '#!/bin/sh\n# invented linker-signed supervisor from .build/test-identity/release\nexit 0\n' > "${mac}/.build/test-identity/release/ParticipantSupervisor"
   printf '#!/bin/sh\n# invented linker-signed supervisor from .build/release\nexit 0\n' > "${mac}/.build/release/ParticipantSupervisor"
@@ -254,6 +283,35 @@ TOOL
   # is the same and outputs can be compared byte for byte.
   GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
     git -C "${dir}/repo" -c user.name=Invented -c user.email=invented@example.invalid commit -qm "invented"
+}
+
+# An invented stand-in for Sparkle.framework as SwiftPM leaves it in the build
+# folder: its five programs (copies of /usr/bin/true, never run), its
+# Info.plists, resources, the build-only headers and module map, and its
+# versioned-framework links.
+make_sparkle() {
+  local fw="$1" v="$1/Versions/B" part
+  mkdir -p "${v}/Resources" "${v}/Headers" "${v}/PrivateHeaders" "${v}/Modules" \
+    "${v}/Updater.app/Contents/MacOS" "${v}/XPCServices/Installer.xpc/Contents/MacOS" "${v}/XPCServices/Downloader.xpc/Contents/MacOS"
+  cp /usr/bin/true "${v}/Sparkle"
+  cp /usr/bin/true "${v}/Autoupdate"
+  cp /usr/bin/true "${v}/Updater.app/Contents/MacOS/Updater"
+  cp /usr/bin/true "${v}/XPCServices/Installer.xpc/Contents/MacOS/Installer"
+  cp /usr/bin/true "${v}/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>%s</string></dict></plist>\n' \
+    Updater org.invented.Updater > "${v}/Updater.app/Contents/Info.plist"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>%s</string></dict></plist>\n' \
+    Installer org.invented.Installer > "${v}/XPCServices/Installer.xpc/Contents/Info.plist"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>%s</string></dict></plist>\n' \
+    Downloader org.invented.Downloader > "${v}/XPCServices/Downloader.xpc/Contents/Info.plist"
+  printf 'invented resource\n' > "${v}/Resources/Info.plist"
+  printf 'invented header\n' > "${v}/Headers/Sparkle.h"
+  printf 'invented private header\n' > "${v}/PrivateHeaders/Private.h"
+  printf 'invented module map\n' > "${v}/Modules/module.modulemap"
+  ln -s B "${fw}/Versions/Current"
+  for part in Sparkle Resources XPCServices Autoupdate Updater.app Headers PrivateHeaders Modules; do
+    ln -s "Versions/Current/${part}" "${fw}/${part}"
+  done
 }
 
 # An invented folder to point links at: a file (0640) and a folder (0750)
@@ -449,9 +507,53 @@ check "plain dist: the unrelated file is kept" grep -qF 'INVENTED UNRELATED CANA
 
 # --- the release (default) output, pinned -----------------------------------
 
+# The signing commands for Sparkle inside the app at $1, inside out, with the
+# codesign options that follow.
+sparkle_signing_sequence() {
+  local app="$1" v
+  shift
+  v="${app}/Contents/Frameworks/Sparkle.framework/Versions/B"
+  printf '%s\n' \
+    "codesign $* ${v}/XPCServices/Installer.xpc" \
+    "codesign $* --preserve-metadata=entitlements ${v}/XPCServices/Downloader.xpc" \
+    "codesign $* ${v}/Autoupdate" \
+    "codesign $* ${v}/Updater.app" \
+    "codesign $* ${app}/Contents/Frameworks/Sparkle.framework"
+}
+
 APP_LAYOUT_RELEASE="$(printf '%s\n' \
   ". Directory drwxr-xr-x" \
   "./Contents Directory drwxr-xr-x" \
+  "./Contents/Frameworks Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Autoupdate Symbolic Link lrwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Resources Symbolic Link lrwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Sparkle Symbolic Link lrwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Updater.app Symbolic Link lrwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate Regular File -rwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Resources Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Resources/Info.plist Regular File -rw-r--r--" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle Regular File -rwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/Info.plist Regular File -rw-r--r--" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater Regular File -rwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents/Info.plist Regular File -rw-r--r--" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader Regular File -rwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/Info.plist Regular File -rw-r--r--" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS Directory drwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer Regular File -rwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/Versions/Current Symbolic Link lrwxr-xr-x" \
+  "./Contents/Frameworks/Sparkle.framework/XPCServices Symbolic Link lrwxr-xr-x" \
   "./Contents/Info.plist Regular File -rw-r--r--" \
   "./Contents/MacOS Directory drwxr-xr-x" \
   "./Contents/MacOS/True Convo Regular File -rwxr-xr-x" \
@@ -469,12 +571,19 @@ run_package release-plain TRUE_CONVO_WITH_DESK=0
 RELEASE_APP="${RELEASE_MAC}/dist/True Convo.app"
 check "release build: packaged (exit 0)" [ "${STATUS}" -eq 0 ]
 check "release build: Info.plist is a byte copy of Packaging/Info.plist" cmp -s "${RELEASE_APP}/Contents/Info.plist" "${INFO_PLIST_SRC}"
-check "release build: exactly the same files and modes as before" [ "$(layout "${RELEASE_APP}")" == "${APP_LAYOUT_RELEASE}" ]
+check "release build: exactly the expected files and modes (before, plus Sparkle without its headers)" [ "$(layout "${RELEASE_APP}")" == "${APP_LAYOUT_RELEASE}" ]
 check "release build: bundle id is the real one" [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${RELEASE_APP}/Contents/Info.plist")" == "com.trueconvo.voice-cursor" ]
 check "release build: no test copy is made" [ ! -e "${WORK}/release-plain/repo/apps/true-convo-mac/dist/True Convo Test.app" ]
-check "release build: signed ad hoc, as before" grep -qxF "codesign --force --deep --timestamp=none --sign - ${RELEASE_APP}" "${WORK}/release-plain/stub.log"
-check "release build: exactly the two codesign commands as before" \
-  [ "$(grep '^codesign ' "${WORK}/release-plain/stub.log")" == "$(printf '%s\n' "codesign --force --deep --timestamp=none --sign - ${RELEASE_APP}" "codesign --verify --deep --strict ${RELEASE_APP}")" ]
+check "release build: signed ad hoc inside out, never with --deep: Sparkle's parts, the framework, the app" \
+  [ "$(grep '^codesign ' "${WORK}/release-plain/stub.log")" == "$(sparkle_signing_sequence "${RELEASE_APP}" --force --timestamp=none --sign -; printf '%s\n' "codesign --force --timestamp=none --sign - ${RELEASE_APP}" "codesign --verify --deep --strict ${RELEASE_APP}")" ]
+check "release build (ad hoc): no hardened runtime and no secure timestamp on any signature" \
+  eval '! grep "^codesign --force" "${WORK}/release-plain/stub.log" | grep -q -- "--options runtime" && ! grep "^codesign --force" "${WORK}/release-plain/stub.log" | grep -q -- "--timestamp "'
+check "release build: Sparkle copied once, with ditto (links intact)" \
+  [ "$(grep '^ditto ' "${WORK}/release-plain/stub.log")" == "ditto --noqtn ${RELEASE_MAC}/.build/release/Sparkle.framework ${RELEASE_APP}/Contents/Frameworks/Sparkle.framework" ]
+check "release build: the program gets the @executable_path/../Frameworks search path" \
+  grep -qxF "install_name_tool -add_rpath @executable_path/../Frameworks ${RELEASE_APP}/Contents/MacOS/True Convo" "${WORK}/release-plain/stub.log"
+check "release build: Sparkle's links point where Sparkle put them" eval '[ "$(readlink "${RELEASE_APP}/Contents/Frameworks/Sparkle.framework/Versions/Current")" == B ] && [ "$(readlink "${RELEASE_APP}/Contents/Frameworks/Sparkle.framework/Sparkle")" == Versions/Current/Sparkle ]'
+check "release build: says the updater is off without a feed" said release-plain "Updater: off (no TRUE_CONVO_FEED_URL)"
 check "release build: built in the release .build as before (no --scratch-path)" \
   [ "$(grep '^swift build' "${WORK}/release-plain/stub.log")" == "swift build -c release -j 2 --package-path ${RELEASE_MAC}" ]
 check "release build: its program is the one from .build/release" cmp -s "${RELEASE_APP}/Contents/MacOS/True Convo" "${RELEASE_MAC}/.build/release/VoiceCursorMac"
@@ -482,6 +591,7 @@ check "release build: no ParticipantSupervisor and no TCSourceCommit" \
   eval '[ ! -e "${RELEASE_APP}/Contents/MacOS/ParticipantSupervisor" ] && ! /usr/bin/plutil -extract TCSourceCommit raw -o - "${RELEASE_APP}/Contents/Info.plist" >/dev/null 2>&1'
 check "release build: .build/test-identity is untouched" [ "$(tree_state "${RELEASE_MAC}/.build/test-identity")" == "${TEST_BUILD_BEFORE}" ]
 check "release build: no install command ran" eval '! ran release-plain pgrep && ! ran release-plain pkill && ! ran release-plain open && ! ran release-plain security'
+
 
 # 13. A release Desk build: the source plist plus TCDeskSourceCommit only.
 make_case release-desk
@@ -582,6 +692,7 @@ codesign_commands() { grep '^codesign ' "${WORK}/$1/stub.log"; }
 # identifier, then the app without --deep, both verified, both identifiers
 # read back.
 test_signing_sequence() {
+  sparkle_signing_sequence "$1" --force --timestamp=none --sign -
   printf '%s\n' \
     "codesign --force --timestamp=none --sign - --identifier ${SUPERVISOR_IDENTIFIER} $1/Contents/MacOS/ParticipantSupervisor" \
     "codesign --force --timestamp=none --sign - $1" \
@@ -641,6 +752,7 @@ only_the_test_names_differ() {
     /usr/bin/plutil -replace "${key}" -string "$(plist_value "${INFO_PLIST_SRC}" "${key}")" "${copy}" || return 1
   done
   /usr/bin/plutil -remove TCSourceCommit "${copy}" >/dev/null 2>&1 || return 1
+  /usr/bin/plutil -remove SUEnableAutomaticChecks "${copy}" >/dev/null 2>&1 || return 1
   [ "$(/usr/bin/plutil -convert xml1 -o - "${copy}")" == "$(/usr/bin/plutil -convert xml1 -o - "${INFO_PLIST_SRC}")" ]
 }
 check "test copy: no other Info.plist key differs from the source" only_the_test_names_differ "${TEST_PLIST}"
@@ -656,7 +768,7 @@ check "test copy: its program is the one from .build/test-identity" cmp -s "${TE
 check "test copy: its ParticipantSupervisor is the one from .build/test-identity (0755)" \
   eval 'cmp -s "${TEST_APP}/Contents/MacOS/ParticipantSupervisor" "${TEST_MAC}/.build/test-identity/release/ParticipantSupervisor" && [ "$(stat -f %Lp "${TEST_APP}/Contents/MacOS/ParticipantSupervisor")" == 755 ]'
 check "test copy: the release .build is untouched" [ "$(tree_state "${TEST_MAC}/.build/release")" == "${RELEASE_BUILD_BEFORE}" ]
-check "test copy: helper signed first with its identifier, then the app without --deep; both verified; both identifiers read back" \
+check "test copy: Sparkle signed inside out, then the helper with its identifier, then the app without --deep; both verified; both identifiers read back" \
   [ "$(codesign_commands test-plain)" == "$(test_signing_sequence "${TEST_APP}")" ]
 check "test copy: no signing command uses --deep (it would re-sign the helper)" eval '! codesign_commands test-plain | grep -- "--force" | grep -q -- "--deep"'
 check "test copy: the helper keeps its identifier after the app is signed" [ "$(recorded_identifier test-plain "${TEST_APP}/Contents/MacOS/ParticipantSupervisor")" == "${SUPERVISOR_IDENTIFIER}" ]
@@ -664,7 +776,12 @@ check "test copy: the app is signed as com.trueconvo.voice-cursor.test" [ "$(rec
 check "test copy: says the helper is signed with its identifier and inactive" said test-plain "Test copy: ParticipantSupervisor signed ad hoc as ${SUPERVISOR_IDENTIFIER} (bundled, still inactive)."
 check "test copy: TCSourceCommit is the checkout's HEAD" [ "$(plist_value "${TEST_PLIST}" TCSourceCommit)" == "$(git -C "${WORK}/test-plain/repo" rev-parse HEAD)" ]
 check "test copy: says which source commit it recorded" said test-plain "Test copy: source commit $(git -C "${WORK}/test-plain/repo" rev-parse HEAD) (TCSourceCommit)."
-check "test copy: never looked for, quit or opened an app, or read the Keychain" eval '! ran test-plain pgrep && ! ran test-plain pkill && ! ran test-plain open && ! ran test-plain security && ! ran test-plain ditto'
+check "test copy: never looked for, quit or opened an app, or read the Keychain" eval '! ran test-plain pgrep && ! ran test-plain pkill && ! ran test-plain open && ! ran test-plain security'
+check "test copy: ditto ran only to copy its own build's Sparkle.framework" \
+  [ "$(grep '^ditto ' "${WORK}/test-plain/stub.log")" == "ditto --noqtn ${TEST_MAC}/.build/test-identity/release/Sparkle.framework ${TEST_APP}/Contents/Frameworks/Sparkle.framework" ]
+check "test copy: its updater is off (no SUFeedURL or SUPublicEDKey, SUEnableAutomaticChecks false)" \
+  eval '! plist_value "${TEST_PLIST}" SUFeedURL >/dev/null && ! plist_value "${TEST_PLIST}" SUPublicEDKey >/dev/null && [ "$(plist_value "${TEST_PLIST}" SUEnableAutomaticChecks)" == false ]'
+check "test copy: no hardened runtime on any signature" eval '! grep "^codesign --force" "${WORK}/test-plain/stub.log" | grep -q -- "--options runtime"'
 
 # 16. --test-identity with --install, in either order and in a Desk build:
 #     refused before anything is built, quit, moved or opened.
@@ -1044,7 +1161,7 @@ for name in ParticipantFakeCLI ParticipantTestHost ParticipantPausingSupervisor 
   run_package "${case_name}" STUB_NPM_AFTER=macho STUB_MACHO="${macho}" STUB_MACHO_NAME="${bundled_name}"
   SCRIPT_ARGS=()
   check "program file ${name} in the Desk output: refused (exit 1)" [ "${STATUS}" -eq 1 ]
-  check "program file ${name} in the Desk output: plain message" said "${case_name}" "Test copy: Contents/Resources/Desk/assets/${bundled_name} is a program file (Mach-O); the test copy may hold only Contents/MacOS/True Convo Test and Contents/MacOS/ParticipantSupervisor. Removed dist/True Convo Test.app; nothing was signed."
+  check "program file ${name} in the Desk output: plain message" said "${case_name}" "Test copy: Contents/Resources/Desk/assets/${bundled_name} is a program file (Mach-O); the test copy may hold only Contents/MacOS/True Convo Test, Contents/MacOS/ParticipantSupervisor and Sparkle's programs. Removed dist/True Convo Test.app; nothing was signed."
   check "program file ${name} in the Desk output: the half-made app was removed, nothing signed, temporary folder removed" \
     eval "[ ! -e '${WORK}/${case_name}/repo/apps/true-convo-mac/dist/True Convo Test.app' ] && ! ran ${case_name} codesign && [ -z \"\$(find '${WORK}/${case_name}/tmp' -mindepth 1 -print)\" ]"
 done
@@ -1269,6 +1386,115 @@ make_case desk-plain-no-commit
 run_package desk-plain-no-commit
 check "Desk build without --install or signing: unchanged, no TCSourceCommit" \
   eval '[ "${STATUS}" -eq 0 ] && ! /usr/bin/plutil -extract TCSourceCommit raw -o - "${WORK}/desk-plain-no-commit/repo/apps/true-convo-mac/dist/True Convo.app/Contents/Info.plist" >/dev/null 2>&1'
+
+# 33. The updater (docs/plans/app-self-update.md). Invented feed addresses
+#     (example.com) and an invented 44-character public key only.
+INVENTED_FEED="https://updates.example.com/true-convo/appcast.xml"
+INVENTED_KEY="SW52ZW50ZWQgcHVibGljIGtleSwgbm90IGEgcmVhbCBvbmU="
+INVENTED_KEY="${INVENTED_KEY:0:43}="
+INVENTED_FINGERPRINT="0123456789abcdef0123456789abcdef01234567"
+
+# A Developer ID build: every signature has a secure timestamp and the
+# hardened runtime, inside out, the app with the release entitlements.
+make_case release-devid
+run_package release-devid TRUE_CONVO_WITH_DESK=0 TRUE_CONVO_SIGN_IDENTITY="${INVENTED_FINGERPRINT}" STUB_SECURITY_IDENTITY="${INVENTED_FINGERPRINT}"
+DEVID_MAC="${WORK}/release-devid/repo/apps/true-convo-mac"
+DEVID_APP="${DEVID_MAC}/dist/True Convo.app"
+check "Developer ID build: packaged (exit 0)" [ "${STATUS}" -eq 0 ]
+check "Developer ID build: Sparkle inside out, then the app, each with --timestamp and --options runtime; the app with the entitlements" \
+  [ "$(grep '^codesign ' "${WORK}/release-devid/stub.log")" == "$(sparkle_signing_sequence "${DEVID_APP}" --force --timestamp --options runtime --sign "${INVENTED_FINGERPRINT}"; printf '%s\n' "codesign --force --timestamp --options runtime --entitlements ${DEVID_MAC}/Packaging/TrueConvo.entitlements --sign ${INVENTED_FINGERPRINT} ${DEVID_APP}" "codesign --verify --deep --strict ${DEVID_APP}")" ]
+check "Developer ID build: no signature uses --timestamp=none or --deep" \
+  eval '! grep "^codesign --force" "${WORK}/release-devid/stub.log" | grep -q -e "--timestamp=none" -e "--deep"'
+
+# The entitlements file lists only what the app uses, and no exception that
+# switches off library validation.
+check "release entitlements: exactly the microphone and calendars" \
+  [ "$(/usr/bin/plutil -convert xml1 -o - "${HERE}/../../Packaging/TrueConvo.entitlements" | grep -E '<key>|<true/>|<false/>|<string>' | tr -d '\t' | tr '\n' ' ')" == '<key>com.apple.security.device.audio-input</key> <true/> <key>com.apple.security.personal-information.calendars</key> <true/> ' ]
+
+# A feed address and key: both land in the copied Info.plist.
+make_case feed-on
+run_package feed-on TRUE_CONVO_WITH_DESK=0 TRUE_CONVO_FEED_URL="${INVENTED_FEED}" TRUE_CONVO_UPDATE_PUBLIC_KEY="${INVENTED_KEY}"
+FEED_PLIST="${WORK}/feed-on/repo/apps/true-convo-mac/dist/True Convo.app/Contents/Info.plist"
+check "feed: packaged (exit 0)" [ "${STATUS}" -eq 0 ]
+check "feed: SUFeedURL and SUPublicEDKey are set" \
+  eval '[ "$(plist_value "${FEED_PLIST}" SUFeedURL)" == "${INVENTED_FEED}" ] && [ "$(plist_value "${FEED_PLIST}" SUPublicEDKey)" == "${INVENTED_KEY}" ]'
+check "feed: automatic install and the system profile stay off" \
+  eval '[ "$(plist_value "${FEED_PLIST}" SUAllowsAutomaticUpdates)" == false ] && [ "$(plist_value "${FEED_PLIST}" SUAutomaticallyUpdate)" == false ] && [ "$(plist_value "${FEED_PLIST}" SUEnableSystemProfiling)" == false ]'
+check "feed: says the updater is on" said feed-on "Updater: on, feed ${INVENTED_FEED}"
+
+# Refused before anything is built: an http:// (or other) feed, a feed
+# without a key, a key without a feed, a malformed key, and either one on the
+# test copy.
+for variant in http ftp userinfo no-key no-feed bad-key test-copy; do
+  name="feed-refused-${variant}"
+  make_case "${name}"
+  feed="${INVENTED_FEED}"
+  key="${INVENTED_KEY}"
+  message="Updater: TRUE_CONVO_FEED_URL must be an https:// address"
+  case "${variant}" in
+    http) feed="http://updates.example.com/appcast.xml" ;;
+    ftp) feed="ftp://updates.example.com/appcast.xml" ;;
+    userinfo) feed="https://invented@updates.example.com/appcast.xml" ;;
+    no-key) key=""; message="Updater: set both TRUE_CONVO_FEED_URL and TRUE_CONVO_UPDATE_PUBLIC_KEY, or neither." ;;
+    no-feed) feed=""; message="Updater: set both TRUE_CONVO_FEED_URL and TRUE_CONVO_UPDATE_PUBLIC_KEY, or neither." ;;
+    bad-key) key="not-a-key"; message="Updater: TRUE_CONVO_UPDATE_PUBLIC_KEY must be the public update key" ;;
+    test-copy) SCRIPT_ARGS=(--test-identity); message="Test copy: --test-identity never checks for updates" ;;
+  esac
+  run_package "${name}" TRUE_CONVO_WITH_DESK=0 TRUE_CONVO_FEED_URL="${feed}" TRUE_CONVO_UPDATE_PUBLIC_KEY="${key}"
+  SCRIPT_ARGS=()
+  check "feed refused (${variant}): exit 2" [ "${STATUS}" -eq 2 ]
+  check "feed refused (${variant}): plain message" said "${name}" "${message}"
+  check "feed refused (${variant}): nothing was built or signed" eval "! swift_ran ${name} && ! ran ${name} codesign && [ ! -e '${WORK}/${name}/repo/apps/true-convo-mac/dist' ]"
+done
+
+# Sparkle's links and programs: a link planted inside the framework that is
+# absolute or points outside it, a Sparkle link with a different target, an
+# extra program inside the framework, a missing Sparkle program and a
+# missing framework are each refused before anything is signed, and the
+# unsigned app is removed. Checked for the real app and the test copy.
+for variant in absolute outside retargeted extra-program missing-program missing-framework; do
+  for kind in release test; do
+    name="sparkle-${variant}-${kind}"
+    make_case "${name}"
+    MAC="${WORK}/${name}/repo/apps/true-convo-mac"
+    build="release"
+    app="True Convo.app"
+    prefix=""
+    if [[ "${kind}" == test ]]; then build="test-identity/release"; app="True Convo Test.app"; prefix="Test copy: "; SCRIPT_ARGS=(--test-identity); fi
+    FW="${MAC}/.build/${build}/Sparkle.framework"
+    case "${variant}" in
+      absolute) ln -s /usr/bin "${FW}/Versions/B/Resources/planted"
+        message="${prefix}Contents/Frameworks/Sparkle.framework/Versions/B/Resources/planted is a link to \"/usr/bin\", not one of Sparkle's own relative links inside Sparkle.framework." ;;
+      outside) ln -s ../../../../../../outside "${FW}/Versions/B/Resources/planted"
+        message="${prefix}Contents/Frameworks/Sparkle.framework/Versions/B/Resources/planted is a link to \"../../../../../../outside\", not one of Sparkle's own relative links inside Sparkle.framework." ;;
+      retargeted) rm "${FW}/Resources" && ln -s ../../Resources "${FW}/Resources"
+        message="${prefix}Contents/Frameworks/Sparkle.framework/Resources is a link to \"../../Resources\", not one of Sparkle's own relative links inside Sparkle.framework." ;;
+      extra-program) cp /usr/bin/true "${FW}/Versions/B/Resources/extra"
+        message="Contents/Frameworks/Sparkle.framework/Versions/B/Resources/extra is a program file (Mach-O);" ;;
+      missing-program) rm "${FW}/Versions/B/Autoupdate"
+        message="${prefix}Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate is missing; Sparkle.framework must be whole." ;;
+      missing-framework) rm -rf "${FW}"
+        message="${prefix}Sparkle.framework is missing from the build folder (or is a link)." ;;
+    esac
+    run_package "${name}" TRUE_CONVO_WITH_DESK=0
+    SCRIPT_ARGS=()
+    check "Sparkle ${variant} (${kind}): refused (exit 1)" [ "${STATUS}" -eq 1 ]
+    check "Sparkle ${variant} (${kind}): plain message" said "${name}" "${message}"
+    check "Sparkle ${variant} (${kind}): nothing signed, the unsigned app removed" \
+      eval "! grep -q '^codesign --force' '${WORK}/${name}/stub.log' && [ ! -e '${MAC}/dist/${app}' ]"
+  done
+done
+
+# SwiftPM's own build folder as a search path is removed from the program;
+# the Frameworks search path is added once.
+make_case rpath
+RPATH_MAC="${WORK}/rpath/repo/apps/true-convo-mac"
+run_package rpath TRUE_CONVO_WITH_DESK=0 STUB_OTOOL_RPATH="${RPATH_MAC}/.build/out/Products/Release/PackageFrameworks"
+check "rpath: packaged (exit 0)" [ "${STATUS}" -eq 0 ]
+check "rpath: the build folder search path is deleted" \
+  grep -qxF "install_name_tool -delete_rpath ${RPATH_MAC}/.build/out/Products/Release/PackageFrameworks ${RPATH_MAC}/dist/True Convo.app/Contents/MacOS/True Convo" "${WORK}/rpath/stub.log"
+check "rpath: the Frameworks search path is added" \
+  grep -qxF "install_name_tool -add_rpath @executable_path/../Frameworks ${RPATH_MAC}/dist/True Convo.app/Contents/MacOS/True Convo" "${WORK}/rpath/stub.log"
 
 # 21. Unknown options are still refused.
 make_case unknown-option

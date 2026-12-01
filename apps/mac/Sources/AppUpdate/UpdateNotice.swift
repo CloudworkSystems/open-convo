@@ -1,0 +1,97 @@
+import Foundation
+
+/// What the app shows when an update check or install ends without an
+/// update (docs/plans/app-self-update.md, "When It Goes Wrong").
+///
+/// - A refused update (its seal or signer doesn't match, or the download is
+///   damaged) always gets the plain refusal, with "Copy details".
+/// - No connection, or any other failed check, is quiet unless the person
+///   chose Check for Updates themselves; then a short plain note says so.
+/// - A failed final install step shows nothing (the next check offers the
+///   update again).
+public enum UpdateNotice: Equatable, Sendable {
+    case none
+    case refused
+    case upToDate
+    case couldNotCheck
+
+    /// Sparkle's error domain (`SUSparkleErrorDomain`).
+    public static let sparkleDomain = "SUSparkleErrorDomain"
+
+    public static func classify(domain: String, code: Int, userInitiated: Bool) -> UpdateNotice {
+        if domain == sparkleDomain {
+            switch code {
+            // Unarchiving, signature and validation errors, a bundle that is
+            // not a valid update, and too little signing to trust it.
+            case 3000, 3001, 3002, 4009, 2:
+                return .refused
+            case 1001:
+                return userInitiated ? .upToDate : .none
+            // The install steps: no notice, the old app stays (plan: install
+            // fails at the last step).
+            case 4000...4012:
+                return .none
+            default:
+                return userInitiated ? .couldNotCheck : .none
+            }
+        }
+        return userInitiated ? .couldNotCheck : .none
+    }
+
+    public var title: String? {
+        switch self {
+        case .none: return nil
+        case .refused: return "This update couldn't be checked, so it wasn't installed."
+        case .upToDate: return "True Convo is up to date."
+        case .couldNotCheck: return "True Convo couldn't check for updates right now."
+        }
+    }
+
+    public var message: String? {
+        switch self {
+        case .none: return nil
+        case .refused: return "True Convo keeps running the version you have."
+        case .upToDate: return "You have the newest version."
+        case .couldNotCheck: return "It will try again later."
+        }
+    }
+
+    /// Only the refusal offers "Copy details".
+    public var offersDetails: Bool { self == .refused }
+}
+
+/// The text "Copy details" puts on the clipboard: the error's domain and
+/// code and its scrubbed description, for each error in its chain. It never
+/// holds a file path, key material or a seal: paths and long encoded tokens
+/// are replaced before anything is copied or logged.
+public enum UpdateDetails {
+    public static func text(for error: NSError) -> String {
+        var lines: [String] = []
+        var current: NSError? = error
+        var depth = 0
+        while let item = current, depth < 4 {
+            lines.append("\(depth == 0 ? "Error" : "Caused by"): \(item.domain) \(item.code)")
+            lines.append(scrub(item.localizedDescription))
+            current = item.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static let rules: [(NSRegularExpression, String)] = [
+        // file:// addresses and anything that looks like a path.
+        (try! NSRegularExpression(pattern: #"file://\S+"#), "<path>"),
+        (try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9:])~?/[^\s"'”“,;)]*"#), "<path>"),
+        // Long encoded runs: keys, signatures, seals, hashes.
+        (try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{24,}"#), "<removed>"),
+    ]
+
+    public static func scrub(_ text: String) -> String {
+        var result = text
+        for (pattern, replacement) in rules {
+            result = pattern.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result), withTemplate: replacement)
+        }
+        return result
+    }
+}

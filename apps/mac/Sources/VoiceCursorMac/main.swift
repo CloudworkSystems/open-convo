@@ -9,6 +9,7 @@ import Darwin
 import Security
 import ServiceManagement
 import Speech
+import AppUpdateSparkle
 import ArchiveProtection
 import CalendarReader
 import CorrectionMemory
@@ -8991,6 +8992,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let personalCorrectionsSubmenu = NSMenu(title: "Saved Fixes")
     private var isComparingProviders = false
     private var workspaceActivationObserver: NSObjectProtocol?
+    /// The real app's updater (docs/plans/app-self-update.md); nil in True
+    /// Convo Test and in any build without an https feed address.
+    private var appUpdater: AppUpdater?
     /// True Convo Test only: watches the running-app list for the real app.
     private var runningApplicationsObservation: NSKeyValueObservation?
     /// True Convo Test only: the bundle ids seen in the running-app list at
@@ -9111,6 +9115,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         buildMenu()
         buildAppMenu()
+        // "Check for Updates…" goes above the separator before Quit.
+        let updateMenu = statusItem?.menu
+        appUpdater = AppUpdater.start(identity: AppIdentity.current, menu: updateMenu,
+                                      at: updateMenu.map { max($0.numberOfItems - 2, 0) }, log: { RunLog.write($0, $1) })
         DispatchQueue.main.async { [weak self] in self?.refreshArchiveMenuItems() }
         controller.onStatus = { [weak self] text in
             DispatchQueue.main.async {
