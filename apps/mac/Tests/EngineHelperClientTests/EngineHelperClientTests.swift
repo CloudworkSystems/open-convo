@@ -66,6 +66,14 @@ enum FakeHelper {
         return;
       }
       if (db.includes("garbage") && req.operation !== "hello") { process.stdout.write("not json\n"); return; }
+      if (db.includes("flood") && req.operation === "runs.list") {
+        // 64 MiB of short, newline-terminated lines nobody asked for.
+        const block = ("x".repeat(63) + "\n").repeat(16384);
+        let sent = 0;
+        const more = () => { while (sent < 64) { sent += 1; if (!process.stdout.write(block)) return process.stdout.once("drain", more); } };
+        more();
+        return;
+      }
       if (db.includes("endless") && req.operation === "runs.list") {
         // 64 MiB with no newline: far past the per-line allowance.
         const block = "x".repeat(1048576);
@@ -143,13 +151,13 @@ enum FakeHelper {
     }
 }
 
-func waitUntil(seconds: Double, _ condition: () -> Bool) async -> Bool {
+func waitUntil(seconds: Double, _ condition: () async -> Bool) async -> Bool {
     let end = Date().addingTimeInterval(seconds)
     while Date() < end {
-        if condition() { return true }
+        if await condition() { return true }
         try? await Task.sleep(for: .milliseconds(50))
     }
-    return condition()
+    return await condition()
 }
 
 @Suite("Engine helper client: contract types and the shared cases")
@@ -284,7 +292,7 @@ struct EngineHelperLiveTests {
         defer { setup.remove() }
         for _ in 0..<5 {
             let connection = setup.connection("invented-crash.db")
-            #expect(await connection.start() == .running(version: "0.1.0"))
+            _ = await connection.start()
             // The helper exits right after hello; its exit events race these retries.
             await withTaskGroup(of: Void.self) { group in
                 for _ in 0..<6 { group.addTask { _ = await connection.start() } }
@@ -378,6 +386,20 @@ struct EngineHelperLiveTests {
         await connection.stop()
     }
 
+    @Test("A flood of short lines is cut off at the reader too: the helper is ended, and memory stays bounded")
+    func flood() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        let connection = setup.connection("invented-flood.db")
+        #expect(await connection.start() == .running(version: "0.1.0"))
+        let before = residentBytes()
+        await #expect(throws: EngineHelperError.badReply) { try await connection.listRuns() }
+        #expect(await waitUntil(seconds: 10) { await connection.status == .stopped })
+        #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+        let grown = residentBytes() - before
+        #expect(grown < 16 * 1_048_576, "memory grew by \(grown) bytes for a 64 MiB flood of lines")
+    }
+
     @Test("Overlapping retries start one helper, and stop leaves none")
     func overlappingRetries() async throws {
         let setup = try FakeHelper.setUp()
@@ -430,7 +452,7 @@ struct EngineHelperLiveTests {
 
     @Test("Many replies over a long life don't use up an output allowance: the limit is per line")
     func longLife() async throws {
-        #expect(EngineHelperConnection.limits.stdoutBytesPerLine)
+        #expect(EngineHelperConnection.limits.stdoutBytesPerInput)
         #expect(EngineHelperConnection.limits.stdoutBytes == EngineHelperContract.maxReplyBytes + 1)
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
@@ -479,7 +501,9 @@ struct EngineHelperLiveTests {
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
         let connection = setup.connection("invented-crash.db")
-        #expect(await connection.start() == .running(version: "0.1.0"))
+        // The helper dies right after hello: the start may see it running, or already gone.
+        let first = await connection.start()
+        #expect(first == .running(version: "0.1.0") || first == .stopped)
         _ = await waitUntil(seconds: 5) { setup.processes().isEmpty }
         do {
             _ = try await connection.listRuns()
@@ -488,8 +512,25 @@ struct EngineHelperLiveTests {
             #expect(error == .stopped || error == .notRunning)
         }
         #expect(await connection.status == .stopped)
-        #expect(await connection.start() == .running(version: "0.1.0"), "Retry starts a fresh helper")
+        let retried = await connection.start()
+        #expect(retried == .running(version: "0.1.0") || retried == .stopped, "Retry starts a fresh helper, which dies again")
         await connection.stop()
+    }
+
+    @Test("A helper that dies right after hello never leaves the status at running with nothing running")
+    func deadHelperIsNeverRunning() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        for _ in 0..<25 {
+            let connection = setup.connection("invented-crash.db")
+            _ = await connection.start()
+            #expect(await waitUntil(seconds: 10) { setup.processes().isEmpty })
+            let settled = await waitUntil(seconds: 5) { await connection.status == .stopped }
+            #expect(settled, "the status didn't settle at stopped with no helper")
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(await connection.status == .stopped, "the status went back to running after the helper was gone")
+            await connection.stop()
+        }
     }
 
     @Test("A reply that isn't JSON: a bad reply, the helper is ended")

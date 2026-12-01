@@ -88,10 +88,12 @@ enum ParticipantInput: Sendable {
 public struct ParticipantProcessLimits: Equatable, Sendable {
     public var stdoutBytes = 32 * 1_048_576
     /// False (every participant run): `stdoutBytes` counts the whole run.
-    /// True (the engine helper, which lives for many replies): it counts one
-    /// line, starting again after each newline, so a line that never ends is
-    /// cut off here, before anything is queued for the reader of `events`.
-    public var stdoutBytesPerLine = false
+    /// True (the engine helper, which lives for many replies): it counts the
+    /// output since the last `writeInput`, so each request buys room for one
+    /// reply and no more. Output past it, one endless line or endless short
+    /// ones, is cut off in the reader, before anything is queued for the
+    /// reader of `events`.
+    public var stdoutBytesPerInput = false
     public var stderrBytes = 65_536
     public var readChunk = 65_536
 
@@ -434,6 +436,8 @@ public final class SpawnedParticipant: @unchecked Sendable {
     private let lifeline: GuardedDescriptor
     /// Standard input, for a launch that keeps it open; nil otherwise.
     private let openInput: OpenInput?
+    /// Counts stdout since the last `writeInput` (`stdoutBytesPerInput`).
+    private let outputAllowance = OutputAllowance()
     private let continuation: AsyncStream<ParticipantProcessEvent>.Continuation
     private let remainingSources = SourceCounter(count: 5)
 
@@ -455,12 +459,12 @@ public final class SpawnedParticipant: @unchecked Sendable {
         }
 
         Self.startReader(.stdout, name: "participant-stdout", descriptor: stdoutRead, keep: limits.stdoutBytes,
-                         perLine: limits.stdoutBytesPerLine, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
+                         allowance: limits.stdoutBytesPerInput ? outputAllowance : nil, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
                          data: { .stdout($0) }, limit: .stdoutLimitReached,
                          closed: { .stdoutClosed(totalBytes: $0) },
                          failed: { .stdoutReadFailed(totalBytes: $0, failure: $1) })
         Self.startReader(.stderr, name: "participant-stderr", descriptor: stderrRead, keep: limits.stderrBytes,
-                         perLine: false, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
+                         allowance: nil, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
                          data: { .stderr($0) }, limit: nil,
                          closed: { .stderrClosed(totalBytes: $0) },
                          failed: { .stderrReadFailed(totalBytes: $0, failure: $1) })
@@ -482,7 +486,8 @@ public final class SpawnedParticipant: @unchecked Sendable {
     /// failed write closes the input. Blocks only while the pipe is full.
     @discardableResult
     public func writeInput(_ bytes: Data) -> Bool {
-        openInput?.write(bytes) ?? false
+        outputAllowance.startAgain()
+        return openInput?.write(bytes) ?? false
     }
 
     /// Closes standard input of a launch that keeps it open (the helper then
@@ -540,7 +545,7 @@ public final class SpawnedParticipant: @unchecked Sendable {
     /// Drains one output pipe until EOF (`closed`) or a failed read
     /// (`failed`, with the errno's fixed class); EINTR is retried.
     private static func startReader(_ pipe: ParticipantOutputPipe, name: String, descriptor: Int32, keep: Int,
-                                    perLine: Bool, chunk: Int, read: ParticipantPipeRead,
+                                    allowance: OutputAllowance?, chunk: Int, read: ParticipantPipeRead,
                                     yield: @escaping @Sendable (ParticipantProcessEvent) -> Void,
                                     done: @escaping @Sendable () -> Void,
                                     data: @escaping @Sendable (Data) -> ParticipantProcessEvent,
@@ -558,29 +563,17 @@ public final class SpawnedParticipant: @unchecked Sendable {
                 if result.count > 0 {
                     let count = min(result.count, buffer.count)
                     total += count
-                    if perLine, !limitReported {
-                        // The allowance is per line: walk the chunk a line at
-                        // a time, and stop for good at the first line over it.
-                        var start = 0
-                        var taken = 0
-                        while start < count {
-                            let newline = buffer[start..<count].firstIndex(of: 0x0A)
-                            let end = newline.map { $0 + 1 } ?? count
-                            let length = end - start
-                            if kept + length > keep {
-                                taken = start + max(0, keep - kept)
-                                limitReported = true
-                                break
-                            }
-                            kept = newline == nil ? kept + length : 0
-                            start = end
-                            taken = end
-                        }
+                    if let allowance {
+                        // The allowance is per request: `writeInput` starts it
+                        // again. Past it, reading goes on and the bytes are dropped.
+                        let taken = limitReported ? 0 : allowance.take(count, of: keep)
                         if taken > 0 { yield(data(Data(buffer[0..<taken]))) }
-                        if limitReported, let limit { yield(limit) }
+                        if taken < count, !limitReported, let limit {
+                            limitReported = true
+                            yield(limit)
+                        }
                         continue
                     }
-                    if perLine { continue }   // past the limit: read and drop
                     let room = max(0, keep - kept)
                     if room > 0 {
                         let taken = min(room, count)
@@ -690,6 +683,27 @@ public final class SpawnedParticipant: @unchecked Sendable {
         }
         thread.name = "participant-reaper"
         thread.start()
+    }
+}
+
+/// How much stdout has been passed on since the last request was written.
+final class OutputAllowance: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = 0
+
+    func startAgain() {
+        lock.lock()
+        used = 0
+        lock.unlock()
+    }
+
+    /// How many of `count` bytes still fit under `limit`; counts them as used.
+    func take(_ count: Int, of limit: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let taken = min(max(0, limit - used), count)
+        used += taken
+        return taken
     }
 }
 
