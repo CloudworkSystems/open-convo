@@ -84,12 +84,13 @@ enum FakeHelper {
         ?? doc.cases.find((c) => c.logbook === logbook && c.request && c.request.operation === req.operation);
       const reply = { ...found.reply, requestId: req.requestId };
       if (req.operation === "hello" && db.includes("wrong-version")) reply.contractVersion = 2;
+      if (req.operation === "hello" && db.includes("short-operations")) reply.operations = ["hello", "runs.list", "bye"];
       process.stdout.write(JSON.stringify(reply) + "\n");
       if (req.operation === "hello") hellos += 1;
       if (req.operation === "hello" && db.includes("crash")) process.exit(3);
-      if (req.operation === "bye") { if (slowBye) setTimeout(() => process.exit(0), 1000); else process.exit(0); }
+      if (req.operation === "bye") { if (slowBye) setTimeout(() => process.exit(0), 30000); else process.exit(0); }
     });
-    rl.on("close", () => { if (slowBye) setTimeout(() => process.exit(0), 1000); else process.exit(0); });
+    rl.on("close", () => { if (slowBye) setTimeout(() => process.exit(0), 30000); else process.exit(0); });
     """#
 
     /// A folder with the fake helper and the cases beside it, plus a private
@@ -354,17 +355,20 @@ struct EngineHelperLiveTests {
     func noStartDuringStop() async throws {
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
-        // This helper takes a second to leave after bye, so Stop is in progress for about that long.
+        // This helper won't leave by itself after bye, so Stop is in progress for at least the two
+        // seconds it waits before ending the group.
         let connection = setup.connection("invented-slow-bye.db")
         #expect(await connection.start() == .running(version: "0.1.0"))
         let began = Date()
         async let stopped: Void = connection.stop()
+        // Starts are made only inside Stop's first 1.5 seconds; on a slow machine fewer are made.
         try await Task.sleep(for: .milliseconds(100))
-        for _ in 0..<20 {
+        var made = 0
+        while Date().timeIntervalSince(began) < 1.5, made < 20 {
             _ = await connection.start()
+            made += 1
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(Date().timeIntervalSince(began) < 0.9, "every start above was made while Stop was in progress")
         await stopped
         #expect(await connection.status == .stopped)
         #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
@@ -386,6 +390,16 @@ struct EngineHelperLiveTests {
         _ = await (a, b, c)
         await connection.stop()
         #expect(await waitUntil(seconds: 20) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+    }
+
+    @Test("A hello that leaves out a required operation: stopped, never running, and the helper doesn't stay behind")
+    func missingOperation() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        let connection = setup.connection("invented-short-operations.db")
+        #expect(await connection.start() == .stopped)
+        await #expect(throws: EngineHelperError.notRunning) { try await connection.listRuns() }
+        #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
     }
 
     @Test("A refused hello: stopped, and the helper doesn't stay behind")

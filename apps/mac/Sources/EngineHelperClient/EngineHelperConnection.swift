@@ -243,6 +243,11 @@ public actor EngineHelperConnection {
                 status = .stopped
                 return status
             }
+            // Version 1 means all four operations; a helper that says
+            // otherwise can't be asked what the app needs.
+            guard Set(EngineHelperContract.operations).isSubset(of: Set(hello.operations)) else {
+                throw EngineHelperError.badReply
+            }
             status = .running(version: hello.helperVersion)
         } catch {
             // Whatever ended the handshake (a refusal included), the helper
