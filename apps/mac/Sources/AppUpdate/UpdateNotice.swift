@@ -5,8 +5,9 @@ import Foundation
 ///
 /// - A refused update (its seal or signer doesn't match, or the download is
 ///   damaged) always gets the plain refusal, with "Copy details".
-/// - No connection, or any other failed check, is quiet unless the person
-///   chose Check for Updates themselves; then a short plain note says so.
+/// - No connection is always quiet. Any other failed check is quiet unless
+///   the person chose Check for Updates themselves; then a short plain note
+///   says so.
 /// - A failed final install step shows nothing (the next check offers the
 ///   update again).
 public enum UpdateNotice: Equatable, Sendable {
@@ -18,15 +19,43 @@ public enum UpdateNotice: Equatable, Sendable {
     /// Sparkle's error domain (`SUSparkleErrorDomain`).
     public static let sparkleDomain = "SUSparkleErrorDomain"
 
+    /// Classifies an error and every error under it (Sparkle wraps a failed
+    /// signature check in an installation error, and a lost connection in a
+    /// download or appcast error). A refusal anywhere in the chain wins; a
+    /// lost connection anywhere in the chain is always quiet, even when the
+    /// person asked (finish-line check 7: offline, the app shows nothing).
+    public static func classify(_ error: NSError, userInitiated: Bool) -> UpdateNotice {
+        let chain = errorChain(error)
+        if chain.contains(where: { refusalCodes.contains($0.code) && $0.domain == sparkleDomain }) { return .refused }
+        if chain.contains(where: { $0.domain == NSURLErrorDomain || ($0.domain == sparkleDomain && $0.code == 2001) }) {
+            return .none
+        }
+        return classify(domain: error.domain, code: error.code, userInitiated: userInitiated)
+    }
+
+    /// Unarchiving, signature and validation errors, a bundle that is not a
+    /// valid update, and too little signing to trust it.
+    static let refusalCodes: Set<Int> = [3000, 3001, 3002, 4009, 2]
+
+    static func errorChain(_ error: NSError) -> [NSError] {
+        var chain: [NSError] = []
+        var current: NSError? = error
+        while let item = current, chain.count < 8 {
+            chain.append(item)
+            current = item.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return chain
+    }
+
     public static func classify(domain: String, code: Int, userInitiated: Bool) -> UpdateNotice {
         if domain == sparkleDomain {
+            if refusalCodes.contains(code) { return .refused }
             switch code {
-            // Unarchiving, signature and validation errors, a bundle that is
-            // not a valid update, and too little signing to trust it.
-            case 3000, 3001, 3002, 4009, 2:
-                return .refused
             case 1001:
                 return userInitiated ? .upToDate : .none
+            // A lost connection while downloading: always quiet.
+            case 2001:
+                return .none
             // The install steps: no notice, the old app stays (plan: install
             // fails at the last step).
             case 4000...4012:
@@ -35,6 +64,7 @@ public enum UpdateNotice: Equatable, Sendable {
                 return userInitiated ? .couldNotCheck : .none
             }
         }
+        if domain == NSURLErrorDomain { return .none }
         return userInitiated ? .couldNotCheck : .none
     }
 

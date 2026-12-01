@@ -12,9 +12,11 @@ public enum UpdateQuestion {
     public static func needsAsking(storedChoice: Any?) -> Bool { storedChoice == nil }
 
     public static let title = "Check for updates automatically?"
-    public static let message = "True Convo can look for a newer version now and then. It always asks before installing one. You can change this later with Check for Updates in the menu."
+    public static let message = "True Convo can look for a newer version now and then. It always asks before installing one. You can change this later with Check for Updates Automatically in the menu."
     public static let yesButton = "Check Automatically"
     public static let noButton = "Don't Check"
+    /// The menu item that turns automatic checks on or off at any time.
+    public static let menuToggle = "Check for Updates Automatically"
 }
 
 /// The offer to move the app into Applications.

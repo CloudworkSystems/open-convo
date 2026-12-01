@@ -85,7 +85,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
         let nsError = error as NSError
-        show(UpdateNotice.classify(domain: nsError.domain, code: nsError.code, userInitiated: true), error: nsError)
+        show(UpdateNotice.classify(nsError, userInitiated: true), error: nsError)
         userInitiated = false
         acknowledgement()
     }
@@ -93,7 +93,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
     func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         let nsError = error as NSError
         progress.close()
-        let notice = UpdateNotice.classify(domain: nsError.domain, code: nsError.code, userInitiated: userInitiated)
+        let notice = UpdateNotice.classify(nsError, userInitiated: userInitiated)
         log("update.error", "notice=\(notice) " + UpdateDetails.text(for: nsError).replacingOccurrences(of: "\n", with: " | "))
         show(notice, error: nsError)
         userInitiated = false

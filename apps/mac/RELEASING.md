@@ -51,12 +51,13 @@ each is guarded as if it were the only lock.
 Use the Developer ID to bring in a new key. Never change both locks in one
 release.
 
-1. Make a new key with `generate_keys` under a new account name, and back it
-   up the same way.
+1. Make a new key with `generate_keys --account <new name>`, and back it up
+   the same way (`generate_keys --account <new name> -x <file>`).
 2. Package the next version with the new public key in
    `TRUE_CONVO_UPDATE_PUBLIC_KEY`, signed with the current Developer ID.
-3. Sign its update archive with the new key (`make_release.sh` uses the key
-   in the login Keychain). The installed copies can't check that seal, but
+3. Sign its update archive with the new key: run `make_release.sh` with
+   `TRUE_CONVO_UPDATE_KEY_ACCOUNT=<the new account name>`, and keep setting
+   it for every later release. The installed copies can't check that seal, but
    they accept the update because the app inside is signed by the same
    Developer ID, and from then on they expect the new key.
 4. From the version after that, sign updates with the new key only.

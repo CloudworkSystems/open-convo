@@ -128,6 +128,7 @@ final class UpdateQuestionTests: XCTestCase {
             XCTAssertFalse(text.lowercased().contains("download and install"), text)
         }
         XCTAssertTrue(UpdateQuestion.message.contains("always asks before installing"))
+        XCTAssertTrue(UpdateQuestion.message.contains(UpdateQuestion.menuToggle), "the question names the menu item that changes it")
     }
 }
 
@@ -143,12 +144,32 @@ final class UpdateNoticeTests: XCTestCase {
         XCTAssertTrue(UpdateNotice.refused.offersDetails)
     }
 
-    func testNoConnectionIsQuietUnlessAsked() {
-        XCTAssertEqual(UpdateNotice.classify(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInitiated: false), .none)
-        XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 2001, userInitiated: false), .none)
+    func testNoConnectionIsAlwaysQuiet() {
+        for asked in [false, true] {
+            XCTAssertEqual(UpdateNotice.classify(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInitiated: asked), .none)
+            XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 2001, userInitiated: asked), .none)
+            let offline = NSError(domain: sparkle, code: 1002, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet),
+            ])
+            XCTAssertEqual(UpdateNotice.classify(offline, userInitiated: asked), .none)
+        }
         XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 1002, userInitiated: false), .none)
-        XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 2001, userInitiated: true), .couldNotCheck)
+        XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 1000, userInitiated: true), .couldNotCheck)
         XCTAssertFalse(UpdateNotice.couldNotCheck.offersDetails)
+    }
+
+    /// Sparkle 2.10.1 wraps a failed signature check in an installation
+    /// error (4005); the refusal must still show.
+    func testWrappedRefusalStillShows() {
+        let wrapped = NSError(domain: sparkle, code: 4005, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: sparkle, code: 3001),
+        ])
+        XCTAssertEqual(UpdateNotice.classify(wrapped, userInitiated: false), .refused)
+        let deeper = NSError(domain: sparkle, code: 4005, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: "Other", code: 1, userInfo: [NSUnderlyingErrorKey: NSError(domain: sparkle, code: 3002)]),
+        ])
+        XCTAssertEqual(UpdateNotice.classify(deeper, userInitiated: true), .refused)
+        XCTAssertEqual(UpdateNotice.classify(NSError(domain: sparkle, code: 4005), userInitiated: true), .none)
     }
 
     func testFailedInstallShowsNothing() {

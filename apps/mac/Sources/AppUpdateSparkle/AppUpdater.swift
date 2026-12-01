@@ -20,7 +20,7 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
     private let log: Log
     private let driver: UpdateUserDriver
     private var updater: SPUUpdater?
-    private var menuItem: NSMenuItem?
+    private var toggleItem: NSMenuItem?
 
     /// Starts the updater if the policy allows it, and puts "Check for
     /// Updates…" in `menu` at `index` (or at the end).
@@ -37,10 +37,15 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
         }
         let updater = AppUpdater(bundle: bundle, log: log)
         if let menu {
+            let at = min(max(index ?? menu.numberOfItems, 0), menu.numberOfItems)
             let item = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
             item.target = updater
-            menu.insertItem(item, at: min(max(index ?? menu.numberOfItems, 0), menu.numberOfItems))
-            updater.menuItem = item
+            menu.insertItem(item, at: at)
+            let toggle = NSMenuItem(title: UpdateQuestion.menuToggle, action: #selector(toggleAutomaticChecks), keyEquivalent: "")
+            toggle.target = updater
+            menu.insertItem(toggle, at: at + 1)
+            updater.toggleItem = toggle
+            updater.refreshToggle()
         }
         DispatchQueue.main.async { updater.begin(userInitiated: false) }
         return updater
@@ -71,6 +76,7 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
             let yes = askFirstRunQuestion()
             defaults.set(yes, forKey: UpdateQuestion.automaticChecksKey)
             log("update.first-run-choice", "automatic-checks=\(yes)")
+            refreshToggle()
         }
         if updater == nil {
             let made = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: self)
@@ -94,6 +100,24 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
         alert.addButton(withTitle: UpdateQuestion.noButton)
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Turns automatic checks on or off, any time after the first run (plan:
+    /// "The user can turn checking off"). Stored where Sparkle reads it.
+    @objc private func toggleAutomaticChecks() {
+        let on = !(UserDefaults.standard.object(forKey: UpdateQuestion.automaticChecksKey) as? Bool ?? false)
+        if let updater {
+            updater.automaticallyChecksForUpdates = on
+        } else {
+            UserDefaults.standard.set(on, forKey: UpdateQuestion.automaticChecksKey)
+        }
+        log("update.automatic-checks", "on=\(on)")
+        refreshToggle()
+    }
+
+    private func refreshToggle() {
+        let on = UserDefaults.standard.object(forKey: UpdateQuestion.automaticChecksKey) as? Bool ?? false
+        toggleItem?.state = on ? .on : .off
     }
 
     @objc private func checkForUpdates() {

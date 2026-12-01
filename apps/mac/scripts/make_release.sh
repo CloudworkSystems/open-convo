@@ -17,7 +17,10 @@
 #                             Applications shortcut, signed with the
 #                             Developer ID, notarized and stapled
 #
-# sign_update reads the private update key from the owner's login Keychain
+# TRUE_CONVO_UPDATE_KEY_ACCOUNT names the update key's Keychain account when
+# it isn't Sparkle's default ("ed25519"), as after a key replacement
+# (RELEASING.md). sign_update reads the private update key from the owner's
+# login Keychain
 # (macOS may ask him to allow it); this script never reads, prints or stores
 # the key, the Developer ID or the Apple credentials. It stops there:
 # uploading the three files is the owner's own step, by hand. Running it is
@@ -30,6 +33,7 @@ APP="${1:-}"
 IDENTITY="${TRUE_CONVO_SIGN_IDENTITY:-}"
 PROFILE="${TRUE_CONVO_NOTARY_PROFILE:-}"
 BASE_URL="${TRUE_CONVO_DOWNLOAD_BASE_URL:-}"
+KEY_ACCOUNT="${TRUE_CONVO_UPDATE_KEY_ACCOUNT:-}"
 
 if [[ $# -ne 1 || -z "${APP}" ]]; then
   echo "Usage: scripts/make_release.sh <path to the notarized True Convo.app> (see the top of this script)" >&2
@@ -45,6 +49,10 @@ if [[ -z "${PROFILE}" ]]; then
 fi
 if [[ ! "${BASE_URL}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/([^[:space:]\"\<\>\&]*/)?$ ]]; then
   echo "TRUE_CONVO_DOWNLOAD_BASE_URL must be an https:// address ending in /, where the update archive will be put. Nothing was made." >&2
+  exit 2
+fi
+if [[ -n "${KEY_ACCOUNT}" && ! "${KEY_ACCOUNT}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "TRUE_CONVO_UPDATE_KEY_ACCOUNT must be a plain account name (letters, digits, dot, dash, underscore). Nothing was made." >&2
   exit 2
 fi
 if [[ -L "${APP}" || ! -d "${APP}" || "$(basename "${APP}")" != "True Convo.app" ]]; then
@@ -102,7 +110,9 @@ trap 'rm -rf "${WORK}"' EXIT
 # 1. The update archive, sealed with the update key.
 echo "Making the update archive..."
 ditto -c -k --sequesterRsrc --keepParent "${APP}" "${OUT}/${ZIP_NAME}"
-SIGNATURE_ATTRIBUTES="$("${SIGN_UPDATE}" "${OUT}/${ZIP_NAME}")"
+SIGN_ARGS=()
+[[ -n "${KEY_ACCOUNT}" ]] && SIGN_ARGS=(--account "${KEY_ACCOUNT}")
+SIGNATURE_ATTRIBUTES="$("${SIGN_UPDATE}" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} "${OUT}/${ZIP_NAME}")"
 if [[ ! "${SIGNATURE_ATTRIBUTES}" =~ ^sparkle:edSignature=\"[A-Za-z0-9+/=]+\"\ length=\"[0-9]+\"$ ]]; then
   echo "sign_update did not give a signature; is the update key in your login Keychain? Nothing was published." >&2
   exit 1
