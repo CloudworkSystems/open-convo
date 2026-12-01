@@ -118,14 +118,16 @@ public actor EngineHelperConnection {
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     /// A participant run's stdout allowance counts every byte over the
-    /// process's life; a helper lives for many replies, so here it counts one
-    /// line (the reply limit plus its newline). A line that never ends is cut
-    /// off in the spawner's reader, before anything is queued in memory, and
-    /// reported as the limit reached, which ends the helper as a bad reply.
+    /// process's life; a helper lives for many replies, so here it counts the
+    /// output since the last request was written: room for one reply (the
+    /// limit plus its newline) per request. Anything more, one endless line
+    /// or endless short ones, is cut off in the spawner's reader before it is
+    /// queued in memory, and reported as the limit reached, which ends the
+    /// helper as a bad reply.
     static var limits: ParticipantProcessLimits {
         var limits = ParticipantProcessLimits()
         limits.stdoutBytes = EngineHelperContract.maxReplyBytes + 1
-        limits.stdoutBytesPerLine = true
+        limits.stdoutBytesPerInput = true
         return limits
     }
 
@@ -240,6 +242,13 @@ public actor EngineHelperConnection {
             }
             guard epoch == stopEpoch else {
                 await endProcess()
+                status = .stopped
+                return status
+            }
+            // The helper may have died right after its hello: its end can be
+            // handled before this line runs, and a dead helper is never running.
+            guard process === spawned, case .starting = status else {
+                await endProcess(onlyGeneration: mine)
                 status = .stopped
                 return status
             }
