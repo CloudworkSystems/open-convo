@@ -401,8 +401,10 @@ struct ProcessLauncherGateTests {
         let dependents = dependencies.filter { $0.value.contains("ParticipantProcess") }.keys.sorted()
         // The Claude Code adapter's PR 4-proof: its kill proof's app
         // (test-only, debug builds only, never bundled) runs the production
-        // launcher against the fake CLI.
-        #expect(dependents == ["ClaudeConversationProofHost", "LocalModelRoute", "LocalModelRouteTests", "ParticipantAppWiring", "ParticipantAvailabilityProbe",
+        // launcher against the fake CLI. The engine helper's client
+        // (docs/plans/engine-join-runs.md, "Revision, November 29") spawns
+        // its helper through the participant spawner; its tests use it too.
+        #expect(dependents == ["ClaudeConversationProofHost", "EngineHelperClient", "EngineHelperClientTests", "LocalModelRoute", "LocalModelRouteTests", "ParticipantAppWiring", "ParticipantAvailabilityProbe",
                                "ParticipantCoordinator", "ParticipantDeskControls", "ParticipantProcessTests", "ParticipantTestHost"],
                 "\(dependents)")
         // The local route (contract section 20) sits on ParticipantProcess,

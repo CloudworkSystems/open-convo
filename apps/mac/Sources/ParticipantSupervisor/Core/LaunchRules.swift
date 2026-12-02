@@ -87,3 +87,51 @@ public enum WorkingFolderRule {
         return isPrivateEmptyDirectory(descriptor)
     }
 }
+
+/// The macOS network block (the owner's D1 decision of October 29, 2026):
+/// the system's `sandbox-exec` with a profile that allows everything, then
+/// denies every network operation and the lookup of the system services that
+/// would resolve a host name or fetch for a process. The Claude sign-in check
+/// (`ClaudeNetworkBlock`) and the engine helper use this same text; a test
+/// keeps the two equal.
+public enum NetworkBlockRule {
+    public static let toolPath = "/usr/bin/sandbox-exec"
+    public static let deniedServices = ["com.apple.dnssd.service", "com.apple.nsurlsessiond", "com.apple.coreservices.launchservicesd"]
+    public static let profile = "(version 1)(allow default)(deny network*)(deny mach-lookup "
+        + deniedServices.map { "(global-name \"\($0)\")" }.joined(separator: " ") + ")"
+}
+
+/// The engine helper's command line (docs/plans/engine-join-runs.md,
+/// "Revision, November 29"): the supervisor's second and only other launch.
+/// The binary is `NetworkBlockRule.toolPath`, and the arguments are exactly
+/// `-p <profile> <node> <helper> --db <logbook>`, optionally followed by
+/// `--test-stop-answering`. Every path is absolute; the helper ends in `.js`
+/// or `.mjs`.
+public enum EngineHelperCommandLineRule {
+    public static let testStopAnswering = "--test-stop-answering"
+
+    public static func arguments(nodePath: String, helperPath: String, logbookPath: String,
+                                 stopAnswering: Bool = false) -> [String] {
+        ["-p", NetworkBlockRule.profile, nodePath, helperPath, "--db", logbookPath]
+            + (stopAnswering ? [testStopAnswering] : [])
+    }
+
+    /// An absolute path the helper's command line can only read as a path:
+    /// starts with `/`, at most 1,024 UTF-8 bytes, no `..` component, and no
+    /// control characters.
+    public static func isValidPath(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), path.utf8.count <= 1_024 else { return false }
+        guard !path.split(separator: "/", omittingEmptySubsequences: false).contains("..") else { return false }
+        return !path.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }
+    }
+
+    /// True for exactly the pinned binary and argument list, with valid paths.
+    public static func isPinned(binary: String, arguments: [String]) -> Bool {
+        guard binary == NetworkBlockRule.toolPath, arguments.count == 6 || arguments.count == 7 else { return false }
+        guard arguments[0] == "-p", arguments[1] == NetworkBlockRule.profile, arguments[4] == "--db" else { return false }
+        let node = arguments[2], helper = arguments[3], logbook = arguments[5]
+        guard isValidPath(node), isValidPath(helper), isValidPath(logbook),
+              helper.hasSuffix(".js") || helper.hasSuffix(".mjs") else { return false }
+        return arguments.count == 6 || arguments[6] == testStopAnswering
+    }
+}
