@@ -57,6 +57,24 @@ struct EngineHelperDeskControlsTests {
         #expect(controls.state == .notFound(path: "/invented/no/node"))
     }
 
+    @Test("Retry reads the settings again: a corrected setting is used without rebuilding anything")
+    func retryReadsCorrectedSettings() async {
+        let box = SettingsBox(EngineHelperSettings(nodePath: "/bin/sh", helperPath: "/invented/helper.js", logbookPath: ""))
+        let live = EngineHelperConnection(currentSettings: { box.value }, supervisorPath: "/invented/supervisor",
+                                          workParent: FileManager.default.temporaryDirectory, timeout: .seconds(1),
+                                          realLogbook: "/invented/not-the-real/trace.db")
+        let controls = EngineHelperDeskControls(connection: live)
+        await controls.start()
+        #expect(controls.state == .notSet)
+        // The owner sets a test logbook; the helper path is still wrong.
+        box.value = EngineHelperSettings(nodePath: "/bin/sh", helperPath: "/invented/no/helper.js", logbookPath: "/invented/test/trace.db")
+        await controls.retry()
+        #expect(controls.state == .notFound(path: "/invented/no/helper.js"), "the corrected logbook was read; the next problem shows")
+        box.value = EngineHelperSettings(nodePath: "/invented/no/node", helperPath: "/invented/no/helper.js", logbookPath: "/invented/test/trace.db")
+        await controls.retry()
+        #expect(controls.state == .notFound(path: "/invented/no/node"))
+    }
+
     @Test("Shut down leaves the line at a settled state and starts nothing")
     func shutDown() async {
         let controls = EngineHelperDeskControls(connection: connection(node: "/invented/no/node", helper: "/invented/helper.js",
@@ -64,5 +82,15 @@ struct EngineHelperDeskControlsTests {
         await controls.start()
         await controls.shutDown()
         #expect(controls.state == .notFound(path: "/invented/no/node"))
+    }
+}
+
+final class SettingsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: EngineHelperSettings
+    init(_ value: EngineHelperSettings) { stored = value }
+    var value: EngineHelperSettings {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }

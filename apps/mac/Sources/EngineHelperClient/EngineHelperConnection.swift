@@ -94,7 +94,9 @@ public actor EngineHelperConnection {
     public nonisolated let statusChanges: AsyncStream<EngineHelperStatus>
     private nonisolated let statusContinuation: AsyncStream<EngineHelperStatus>.Continuation
 
-    private let settings: EngineHelperSettings
+    /// Read afresh at every start, so a setting the owner corrects is used
+    /// by the next Retry.
+    private let currentSettings: @Sendable () -> EngineHelperSettings
     private let supervisorPath: String
     private let workParent: URL
     private let timeout: Duration
@@ -141,7 +143,15 @@ public actor EngineHelperConnection {
     /// `timeout` is how long one reply may take (five seconds in the app).
     public init(settings: EngineHelperSettings, supervisorPath: String, workParent: URL,
                 timeout: Duration = .seconds(5), realLogbook: String = EngineHelperSettings.realLogbookPath) {
-        self.settings = settings
+        self.init(currentSettings: { settings }, supervisorPath: supervisorPath, workParent: workParent,
+                  timeout: timeout, realLogbook: realLogbook)
+    }
+
+    /// `currentSettings` is asked at every start (the app reads True Convo
+    /// Test's settings there); `timeout` is how long one reply may take.
+    public init(currentSettings: @escaping @Sendable () -> EngineHelperSettings, supervisorPath: String, workParent: URL,
+                timeout: Duration = .seconds(5), realLogbook: String = EngineHelperSettings.realLogbookPath) {
+        self.currentSettings = currentSettings
         self.supervisorPath = supervisorPath
         self.workParent = workParent
         self.timeout = timeout
@@ -182,6 +192,7 @@ public actor EngineHelperConnection {
             status = .stopped
             return status
         }
+        let settings = currentSettings()
         if let refusal = settings.refusal(realLogbook: realLogbook) {
             status = refusal
             return status
