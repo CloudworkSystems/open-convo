@@ -18,6 +18,9 @@ public enum HostOperation: String, Codable, CaseIterable, Sendable {
     case participantStop = "participant.stop"
     case participantStatus = "participant.status"
     case participantEvents = "participant.events"
+    /// The first-run screens' one operation (participant contract section
+    /// 22). Accepted only by a host given the first-run helper.
+    case firstRunAsk = "firstRun.ask"
 
     /// The list `host.capabilities` advertises: the five current page
     /// operations first, then the two read-only extensions. A host without
@@ -41,9 +44,16 @@ public enum HostOperation: String, Codable, CaseIterable, Sendable {
         case .participantAvailability, .participantStart, .participantStop, .participantStatus, .participantEvents:
             return true
         case .capabilities, .workspaceRead, .workspaceCommitProof, .dictationBindDraft, .dictationUnbindDraft,
-             .workspaceReconcile, .dictationReceipt:
+             .workspaceReconcile, .dictationReceipt, .firstRunAsk:
             return false
         }
+    }
+
+    /// The list a host advertises: the seven, the five participant
+    /// operations with a participant lane, and `firstRun.ask` last with the
+    /// first-run helper. So a page sees one of four lists.
+    public static func advertised(withParticipants hasLane: Bool, withFirstRun hasFirstRun: Bool) -> [HostOperation] {
+        (hasLane ? participantAdvertised : advertised) + (hasFirstRun ? [.firstRunAsk] : [])
     }
 }
 
@@ -189,8 +199,10 @@ public struct HostRequest: Equatable, Sendable {
     /// `acceptsParticipant` is true only for a participant host. While it is
     /// false a `participant.*` name is refused exactly as an unknown name is,
     /// at the same step (before the envelope-key check) and with the same
-    /// echo, so a v1 host answers byte for byte as before.
-    public init(validating value: JSONValue, acceptsParticipant: Bool = false) throws {
+    /// echo, so a v1 host answers byte for byte as before. `acceptsFirstRun`
+    /// does the same for `firstRun.ask`: true only for a host given the
+    /// first-run helper.
+    public init(validating value: JSONValue, acceptsParticipant: Bool = false, acceptsFirstRun: Bool = false) throws {
         guard case .object(let fields) = value else { throw HostRequestRejection(.malformedEnvelope) }
         var echo = HostEcho()
         if let requestId = fields["requestId"]?.stringValue, requestId.utf8.count <= Self.maxEchoedStringBytes {
@@ -218,7 +230,7 @@ public struct HostRequest: Equatable, Sendable {
             throw HostRequestRejection(.malformedEnvelope, echo: echo)
         }
         guard let operationName = fields["operation"]?.stringValue, let operation = HostOperation(rawValue: operationName),
-              acceptsParticipant || !operation.isParticipant else {
+              acceptsParticipant || !operation.isParticipant, acceptsFirstRun || operation != .firstRunAsk else {
             throw HostRequestRejection(.unknownOperation, echo: echo)
         }
         guard Set(fields.keys).isSubset(of: Self.envelopeKeys) else {
@@ -236,8 +248,8 @@ public struct HostRequest: Equatable, Sendable {
     /// the one that keeps the parser honest: ASCII in UTF-16 is valid UTF-8
     /// byte for byte, so `JSONValue.decode` refuses the NUL bytes such input
     /// carries before it scans or parses anything. `acceptsParticipant` is
-    /// as for `init(validating:acceptsParticipant:)`.
-    public static func decode(_ data: Data, acceptsParticipant: Bool = false) throws -> HostRequest {
+    /// and `acceptsFirstRun` are as for `init(validating:acceptsParticipant:acceptsFirstRun:)`.
+    public static func decode(_ data: Data, acceptsParticipant: Bool = false, acceptsFirstRun: Bool = false) throws -> HostRequest {
         guard data.count <= ProofLimits.envelopeBytes else { throw HostRequestRejection(.payloadTooLarge) }
         guard String(data: data, encoding: .utf8) != nil else { throw HostRequestRejection(.malformedEnvelope) }
         let value: JSONValue
@@ -246,7 +258,7 @@ public struct HostRequest: Equatable, Sendable {
         } catch {
             throw HostRequestRejection(.malformedEnvelope)
         }
-        return try HostRequest(validating: value, acceptsParticipant: acceptsParticipant)
+        return try HostRequest(validating: value, acceptsParticipant: acceptsParticipant, acceptsFirstRun: acceptsFirstRun)
     }
 
     public var jsonValue: JSONValue {

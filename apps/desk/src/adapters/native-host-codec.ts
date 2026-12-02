@@ -2,6 +2,7 @@ import {
   NATIVE_PARTICIPANT_OPERATIONS, isNativeParticipantOperation, participantRequestMetadata, validParticipantRunClaim,
   decodeNativeParticipantOk, type NativeParticipantMetadata, type NativeParticipantResult, type ParticipantRunClaim,
 } from './native-participant-codec';
+import { FIRST_RUN_OPERATION, FIRST_RUN_REASONS, decodeFirstRunOk, validFirstRunPayload, type FirstRunOk, type FirstRunRequest } from './native-first-run-codec';
 import type { ParticipantIdentity } from '../domain/conversation-run-types';
 import type { DeskState } from '../domain/types';
 import { validateState } from '../domain/validation';
@@ -19,7 +20,7 @@ export const NATIVE_PROOF_OPERATIONS: readonly NativeProofOperation[] = Object.f
 /** Reconcile and dictation receipts remain advertised-only; participant methods are issuable extensions. */
 export type NativeAdvertisedOperation = NativeProofOperation | 'workspace.reconcile' | 'dictation.receipt';
 const advertisedOperations: readonly NativeAdvertisedOperation[] = [
-  ...NATIVE_PROOF_OPERATIONS, 'workspace.reconcile', 'dictation.receipt', ...NATIVE_PARTICIPANT_OPERATIONS,
+  ...NATIVE_PROOF_OPERATIONS, 'workspace.reconcile', 'dictation.receipt', ...NATIVE_PARTICIPANT_OPERATIONS, FIRST_RUN_OPERATION,
 ];
 const reasons = [
   'unknown-connection', 'stale-generation', 'unknown-operation', 'malformed-envelope', 'unknown-field',
@@ -29,6 +30,7 @@ const reasons = [
   'unknown-delivery', 'unknown-request',
   'run-not-found', 'run-not-prepared', 'run-mismatch', 'duplicate-run', 'unknown-run',
   'participant-unavailable', 'participant-busy', 'participant-changed',
+  ...FIRST_RUN_REASONS,
 ] as const;
 export type NativeProofRefusal = typeof reasons[number];
 
@@ -52,7 +54,8 @@ export type NativeProofRequest =
       readonly userMessageId: string; readonly assistantMessageId: string; readonly participant: Readonly<ParticipantIdentity>; readonly inputChunks: readonly string[] }>
   | RequestFor<'participant.stop', { readonly workspaceHandle: string; readonly runId: string; readonly sessionId: string }>
   | RequestFor<'participant.status', { readonly workspaceHandle: string; readonly runId: string; readonly sessionId: string }>
-  | RequestFor<'participant.events', { readonly workspaceHandle: string; readonly runId: string; readonly sessionId: string; readonly afterSequence: number; readonly maxEvents: number }>;
+  | RequestFor<'participant.events', { readonly workspaceHandle: string; readonly runId: string; readonly sessionId: string; readonly afterSequence: number; readonly maxEvents: number }>
+  | RequestFor<typeof FIRST_RUN_OPERATION, { readonly request: FirstRunRequest; readonly body: Readonly<Record<string, unknown>> }>;
 
 export interface NativeProofCapabilities {
   readonly contractVersion: 1;
@@ -66,6 +69,7 @@ export interface NativeProofCapabilities {
 }
 export type NativeProofResult =
   | NativeParticipantResult
+  | FirstRunOk
   | { readonly operation: NativeProofOperation; readonly outcome: 'refused'; readonly reason: NativeProofRefusal }
   | { readonly operation: NativeProofOperation; readonly outcome: 'conflict'; readonly revision: number; readonly reason: 'revision-mismatch' }
   | { readonly operation: 'host.capabilities'; readonly outcome: 'ok'; readonly capabilities: NativeProofCapabilities }
@@ -107,7 +111,7 @@ const text = (value: unknown): value is string => typeof value === 'string' && w
   && bytes(value) <= NATIVE_PROOF_LIMITS.textItemBytes;
 const opaque = (value: unknown): value is string => text(value) && value.length > 0;
 const operation = (value: unknown): value is NativeProofOperation => typeof value === 'string'
-  && (NATIVE_PROOF_OPERATIONS.includes(value as NativeProofOperation) || isNativeParticipantOperation(value));
+  && (NATIVE_PROOF_OPERATIONS.includes(value as NativeProofOperation) || isNativeParticipantOperation(value) || value === FIRST_RUN_OPERATION);
 const failure = () => new TypeError('The native proof request is invalid or unavailable.');
 
 /** The existing schema remains authoritative; the proof adds byte ceilings, never truncation. */
@@ -166,6 +170,9 @@ function metadata(request: NativeProofRequest): Metadata {
     }
     case 'dictation.unbindDraft':
       if (!exact(payload, ['bindingId']) || !uuid4(payload.bindingId)) throw failure();
+      break;
+    case FIRST_RUN_OPERATION:
+      if (!validFirstRunPayload(payload)) throw failure();
       break;
   }
   return { operation: request.operation };
@@ -303,6 +310,12 @@ export class NativeProofCodec implements NativeHostCodec<NativeProofRequest, Nat
             if (!exact(reply, replyBase)) return undefined;
             result = { operation: reply.operation, outcome: 'ok' };
             break;
+          case FIRST_RUN_OPERATION: {
+            const ok = decodeFirstRunOk(reply);
+            if (!ok) return undefined;
+            result = ok;
+            break;
+          }
         }
       } else return undefined;
       return { requestId: reply.requestId, connectionId: this.context.connectionId,

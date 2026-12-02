@@ -135,3 +135,28 @@ public enum EngineHelperCommandLineRule {
         return arguments.count == 6 || arguments[6] == testStopAnswering
     }
 }
+
+/// The first-run helper's command line (docs/engine-helper-contract-v2.md;
+/// the owner's D1 of November 30, 2026): the supervisor's third and only
+/// other launch. It is **not** under the network block, because it asks the
+/// person's own AI tools. The binary is Node at an absolute path, and the
+/// arguments are exactly `<helper> --dir <test first-run folder> --vault
+/// <test memory folder>`. Every path passes
+/// `EngineHelperCommandLineRule.isValidPath`, and the helper ends in `.js`
+/// or `.mjs`. Its environment is the app's own, passed through unchanged
+/// (the contract's billing rule), where every other launch gets
+/// `CLIEnvironmentRule`'s allow-list.
+public enum FirstRunHelperCommandLineRule {
+    public static func arguments(helperPath: String, dirPath: String, vaultPath: String) -> [String] {
+        [helperPath, "--dir", dirPath, "--vault", vaultPath]
+    }
+
+    /// True for exactly the pinned shape, with valid paths.
+    public static func isPinned(binary: String, arguments: [String]) -> Bool {
+        guard EngineHelperCommandLineRule.isValidPath(binary), arguments.count == 5,
+              arguments[1] == "--dir", arguments[3] == "--vault" else { return false }
+        let helper = arguments[0]
+        guard helper.hasSuffix(".js") || helper.hasSuffix(".mjs") else { return false }
+        return [helper, arguments[2], arguments[4]].allSatisfy(EngineHelperCommandLineRule.isValidPath)
+    }
+}

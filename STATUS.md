@@ -84,6 +84,15 @@ chats only). Scope:
   supervisor's helper launch and the helper's client, with its kill proof,
   are in review (pull request 3 of the plan). The status line and the Runs
   screen follow; nothing is linked into the app yet.
+- First-run screens ([docs/plans/first-run-screens.md](docs/plans/first-run-screens.md),
+  owner's yes to D1 to D3 on November 30): the Desk's Setup page runs the
+  five screens. In True Convo Test they reach the engine's first-run helper
+  (contract v2, `firstRun.ask`); everywhere else they run on a pretend engine
+  with invented data. The owner's trial on November 30 passed: the
+  questions opened by themselves once, the setup check read his real tools,
+  and all four questions were answered through Gemini into the test memory.
+  In review (#338); the Runs helper's client it builds on merged on
+  December 2 (#337).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 

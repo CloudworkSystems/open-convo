@@ -678,7 +678,7 @@ public actor ParticipantCoordinator: ParticipantLane, ParticipantStackAttaching 
         case .participantStart:
             return await start(request, stack: stack)
         case .capabilities, .workspaceRead, .workspaceCommitProof, .dictationBindDraft, .dictationUnbindDraft,
-             .workspaceReconcile, .dictationReceipt:
+             .workspaceReconcile, .dictationReceipt, .firstRunAsk:
             return .refused(.unknownOperation, echo: echo)
         }
     }

@@ -214,7 +214,7 @@ public struct HostRouter: Sendable {
         guard let lane else { return await hostProtocol.handle(data: data) }
         let request: HostRequest
         do {
-            request = try HostRequest.decode(data, acceptsParticipant: true)
+            request = try HostRequest.decode(data, acceptsParticipant: true, acceptsFirstRun: hostProtocol.acceptsFirstRun)
         } catch let rejection as HostRequestRejection {
             return .refused(rejection.refusal, echo: rejection.echo)
         } catch {
