@@ -200,25 +200,33 @@ public actor EngineHelperConnection {
         let mine = generation
         Task.detached { [weak self] in
             var buffer = Data()
+            // After the first line that breaks the contract, nothing more of
+            // this helper's output is parsed: the rest is read and dropped, so
+            // a flood of lines costs one failure, not one per line.
+            var reading = true
             for await event in spawned.events {
                 switch event {
                 case .stdout(let data):
+                    guard reading else { continue }
                     buffer.append(data)
-                    while let newline = buffer.firstIndex(of: 0x0A) {
+                    while reading, let newline = buffer.firstIndex(of: 0x0A) {
                         let line = Data(buffer[buffer.startIndex..<newline])
                         buffer.removeSubrange(buffer.startIndex...newline)
-                        guard line.count <= EngineHelperContract.maxReplyBytes else {
-                            buffer.removeAll()
+                        if line.count > EngineHelperContract.maxReplyBytes {
+                            reading = false
                             await self?.failed(.badReply, generation: mine)
-                            break
+                        } else if await self?.received(line, generation: mine) != true {
+                            reading = false
                         }
-                        await self?.received(line, generation: mine)
                     }
-                    if buffer.count > EngineHelperContract.maxReplyBytes {
-                        buffer.removeAll()
+                    if reading, buffer.count > EngineHelperContract.maxReplyBytes {
+                        reading = false
                         await self?.failed(.badReply, generation: mine)
                     }
+                    if !reading { buffer = Data() }
                 case .stdoutLimitReached:
+                    reading = false
+                    buffer = Data()
                     await self?.failed(.badReply, generation: mine)
                 case .control(.exit), .control(.spawnFailed), .stdoutClosed, .stdoutReadFailed:
                     await self?.failed(.stopped, generation: mine)
@@ -346,16 +354,21 @@ public actor EngineHelperConnection {
         }
     }
 
-    private func received(_ line: Data, generation: Int) {
-        guard generation == self.generation, !stopping else { return }
+    /// Hands a reply line to the request waiting for it. False when the
+    /// reader should stop parsing this helper's output: the line answered
+    /// nothing (which ends the helper), or the helper is already replaced or
+    /// being stopped.
+    private func received(_ line: Data, generation: Int) -> Bool {
+        guard generation == self.generation, !stopping else { return false }
         guard let (_, continuation) = pending else {
             // A line nobody asked for is not the contract.
             fail(.badReply)
             Task { await self.endProcess(onlyGeneration: generation) }
-            return
+            return false
         }
         pending = nil
         continuation.resume(returning: line)
+        return true
     }
 
     private func timedOut(id: String, generation: Int) async {

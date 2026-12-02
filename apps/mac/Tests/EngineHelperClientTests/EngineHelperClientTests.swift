@@ -66,6 +66,12 @@ enum FakeHelper {
         return;
       }
       if (db.includes("garbage") && req.operation !== "hello") { process.stdout.write("not json\n"); return; }
+      if (db.includes("tiny-lines") && req.operation === "runs.list") {
+        // A valid reply, then a million one-byte lines nobody asked for.
+        const found = doc.cases.find((c) => c.name === "runs.list, sample logbook");
+        process.stdout.write(JSON.stringify({ ...found.reply, requestId: req.requestId }) + "\n" + "x\n".repeat(500000));
+        return;
+      }
       if (db.includes("flood") && req.operation === "runs.list") {
         // 64 MiB of short, newline-terminated lines nobody asked for.
         const block = ("x".repeat(63) + "\n").repeat(16384);
@@ -398,6 +404,21 @@ struct EngineHelperLiveTests {
         #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
         let grown = residentBytes() - before
         #expect(grown < 16 * 1_048_576, "memory grew by \(grown) bytes for a 64 MiB flood of lines")
+    }
+
+    @Test("A valid reply followed by half a million one-byte lines: the reply is kept, the helper is ended once, and memory stays bounded")
+    func tinyLines() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        let connection = setup.connection("invented-tiny-lines.db")
+        #expect(await connection.start() == .running(version: "0.1.0"))
+        let before = residentBytes()
+        let list = try await connection.listRuns()
+        #expect(list.runs.count == 3)
+        #expect(await waitUntil(seconds: 10) { await connection.status == .stopped }, "the unasked-for lines end the helper")
+        #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+        let grown = residentBytes() - before
+        #expect(grown < 32 * 1_048_576, "memory grew by \(grown) bytes for 500,000 one-byte lines")
     }
 
     @Test("Overlapping retries start one helper, and stop leaves none")
