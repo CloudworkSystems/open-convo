@@ -111,7 +111,16 @@ final class AppLocationTests: XCTestCase {
     }
 
     func testDestinationIsTheMacsApplicationsFolder() {
-        XCTAssertEqual(AppLocation.destination(bundleName: "True Convo.app").path, "/Applications/True Convo.app")
+        let destination = AppLocation.destination(bundleName: "True Convo.app", home: home, canWriteToSystemFolder: true)
+        XCTAssertEqual(destination.path, "/Applications/True Convo.app")
+        XCTAssertEqual(AppLocation.classify(bundlePath: destination.path, home: home), .applications)
+    }
+
+    func testStandardAccountMovesToItsOwnApplicationsFolder() {
+        let destination = AppLocation.destination(bundleName: "True Convo.app", home: home, canWriteToSystemFolder: false)
+        XCTAssertEqual(destination.path, "/Users/invented/Applications/True Convo.app")
+        XCTAssertEqual(AppLocation.classify(bundlePath: destination.path, home: home), .applications,
+                       "the updater must start from where the offer puts the app")
     }
 }
 

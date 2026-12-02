@@ -3,7 +3,8 @@ import AppUpdate
 import Darwin
 import Foundation
 
-/// The offer to move the app into /Applications and open it from there
+/// The offer to move the app into an Applications folder (the person's own
+/// when their account can't write to the Mac's) and open it from there
 /// (docs/plans/app-self-update.md, "Carried To The Build" 4). It runs only
 /// in the real app with its updater on, and only when the app runs from
 /// outside an Applications folder: translocated, from the disk image, or
@@ -22,7 +23,9 @@ enum MoveToApplications {
             return
         }
         let source = bundle.bundleURL
-        let destination = AppLocation.destination(bundleName: source.lastPathComponent)
+        let destination = AppLocation.destination(
+            bundleName: source.lastPathComponent, home: NSHomeDirectory(),
+            canWriteToSystemFolder: FileManager.default.isWritableFile(atPath: "/Applications"))
         do {
             try move(from: source, to: destination, trashSource: location == .elsewhere)
         } catch {
@@ -46,6 +49,8 @@ enum MoveToApplications {
     /// left where it is.
     private static func move(from source: URL, to destination: URL, trashSource: Bool) throws {
         let files = FileManager.default
+        // A person's own Applications folder may not exist yet.
+        try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         if files.fileExists(atPath: destination.path) {
             try files.trashItem(at: destination, resultingItemURL: nil)
         }

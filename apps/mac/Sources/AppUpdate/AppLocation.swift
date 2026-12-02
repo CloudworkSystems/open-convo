@@ -25,9 +25,13 @@ public enum AppLocation: String, Equatable, Sendable {
         return .elsewhere
     }
 
-    /// Where the offer moves the app: the Mac's Applications folder, under
-    /// the bundle's own name.
-    public static func destination(bundleName: String) -> URL {
-        URL(fileURLWithPath: "/Applications", isDirectory: true).appendingPathComponent(bundleName, isDirectory: true)
+    /// Where the offer moves the app, under the bundle's own name: the Mac's
+    /// Applications folder, or the person's own `~/Applications` when their
+    /// account can't write to the Mac's (a standard, non-admin account).
+    public static func destination(bundleName: String, home: String, canWriteToSystemFolder: Bool) -> URL {
+        let folder = canWriteToSystemFolder
+            ? URL(fileURLWithPath: "/Applications", isDirectory: true)
+            : URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("Applications", isDirectory: true)
+        return folder.appendingPathComponent(bundleName, isDirectory: true)
     }
 }
