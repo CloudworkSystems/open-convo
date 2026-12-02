@@ -91,8 +91,8 @@ chats only). Scope:
   with invented data. The owner's trial on November 30 passed: the
   questions opened by themselves once, the setup check read his real tools,
   and all four questions were answered through Gemini into the test memory.
-  In review, based on the Runs helper's client (pull request 3 of the
-  engine-join plan), which merges first.
+  In review (#338); the Runs helper's client it builds on merged on
+  December 2 (#337).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
