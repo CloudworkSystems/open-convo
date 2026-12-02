@@ -33,10 +33,67 @@ public struct ParticipantProcessLaunch: Sendable {
     public var arguments: [String] { ParticipantCommandLine.arguments(model: model) }
 }
 
+/// The engine helper's process, before it starts (docs/plans/engine-join-runs.md,
+/// "Revision, November 29"). The supervisor runs the system's network block,
+/// which runs `node <helper> --db <logbook>`; nothing else varies. Unlike a
+/// participant launch, standard input stays open: the client writes one
+/// request line at a time (`SpawnedParticipant.writeInput`) and closes it
+/// with `closeInput`.
+public struct EngineHelperProcessLaunch: Sendable {
+    /// The bundled supervisor (`ParticipantSupervisorLocation`).
+    public var supervisorPath: String
+    /// Node, at the absolute path the owner set. Nothing here resolves it.
+    public var nodePath: String
+    /// The helper's entry file, at the absolute path the owner set.
+    public var helperPath: String
+    /// The test logbook, always passed: the helper's own default is never used.
+    public var logbookPath: String
+    /// Owner trial only: the helper reads and never answers.
+    public var stopAnswering: Bool
+    /// `NAME=value` entries; the supervisor's environment rule applies.
+    public var environment: [String]
+    /// An empty 0700 folder.
+    public var workingFolder: ParticipantWorkingFolder
+
+    public init(supervisorPath: String, nodePath: String, helperPath: String, logbookPath: String,
+                stopAnswering: Bool = false, environment: [String], workingFolder: ParticipantWorkingFolder) {
+        self.supervisorPath = supervisorPath
+        self.nodePath = nodePath
+        self.helperPath = helperPath
+        self.logbookPath = logbookPath
+        self.stopAnswering = stopAnswering
+        self.environment = environment
+        self.workingFolder = workingFolder
+    }
+
+    /// The binary the supervisor spawns.
+    public var binary: String { NetworkBlockRule.toolPath }
+    /// Exactly what the supervisor is asked to run after the binary path.
+    public var arguments: [String] {
+        EngineHelperCommandLineRule.arguments(nodePath: nodePath, helperPath: helperPath,
+                                              logbookPath: logbookPath, stopAnswering: stopAnswering)
+    }
+}
+
+/// What the spawner does with the process's standard input.
+enum ParticipantInput: Sendable {
+    /// Write these bytes, then close it (every participant run).
+    case once(Data)
+    /// Keep it open for `writeInput`, until `closeInput` or the supervisor exits.
+    case open
+}
+
 /// How much output is kept in memory. Bytes past a bound are read and
 /// dropped, so a runaway CLI can neither grow memory nor block on a full pipe.
 public struct ParticipantProcessLimits: Equatable, Sendable {
     public var stdoutBytes = 32 * 1_048_576
+    /// False (every participant run): `stdoutBytes` counts the whole run.
+    /// True (the engine helper, which lives for many replies): it counts the
+    /// output since the last `writeInput`, so each request buys room for one
+    /// reply and no more. Output past it, one endless line or endless short
+    /// ones, is cut off in the reader, before anything is queued for the
+    /// reader of `events`.
+    public var stdoutBytesPerInput = false
     public var stderrBytes = 65_536
     public var readChunk = 65_536
 
@@ -146,17 +203,33 @@ public struct ParticipantProcessSpawner: Sendable {
     }
 
     public func spawn(_ launch: ParticipantProcessLaunch) throws -> SpawnedParticipant {
-        let arguments = launch.arguments
-        guard launch.supervisorPath.hasPrefix("/"), launch.cliPath.hasPrefix("/"),
-              CLICommandLineRule.isPinned(arguments),
-              !([launch.supervisorPath, launch.cliPath, launch.workingFolder.path] + arguments + launch.environment)
+        guard CLICommandLineRule.isPinned(launch.arguments) else { throw ParticipantSpawnError.invalidLaunch }
+        return try spawnPinned(supervisorPath: launch.supervisorPath, binary: launch.cliPath, arguments: launch.arguments,
+                               environment: launch.environment, workingFolder: launch.workingFolder,
+                               input: .once(launch.input))
+    }
+
+    /// The engine helper, under the same supervisor and the same checks, with
+    /// standard input left open.
+    public func spawn(_ launch: EngineHelperProcessLaunch) throws -> SpawnedParticipant {
+        guard EngineHelperCommandLineRule.isPinned(binary: launch.binary, arguments: launch.arguments) else {
+            throw ParticipantSpawnError.invalidLaunch
+        }
+        return try spawnPinned(supervisorPath: launch.supervisorPath, binary: launch.binary, arguments: launch.arguments,
+                               environment: launch.environment, workingFolder: launch.workingFolder, input: .open)
+    }
+
+    private func spawnPinned(supervisorPath: String, binary: String, arguments: [String], environment: [String],
+                             workingFolder: ParticipantWorkingFolder, input: ParticipantInput) throws -> SpawnedParticipant {
+        guard supervisorPath.hasPrefix("/"), binary.hasPrefix("/"),
+              !([supervisorPath, binary, workingFolder.path] + arguments + environment)
                 .contains(where: { $0.utf8.contains(0) }) else {
             throw ParticipantSpawnError.invalidLaunch
         }
 
         // The folder is checked on the descriptor the supervisor will start
         // in, not by path, so nothing put at the path after the check counts.
-        let folder = open(launch.workingFolder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let folder = open(workingFolder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard folder >= 0 else { throw ParticipantSpawnError.workingFolderNotPrivate }
         defer { _ = close(folder) }
         guard WorkingFolderRule.isPrivateEmptyDirectory(folder) else {
@@ -190,15 +263,15 @@ public struct ParticipantProcessSpawner: Sendable {
             (lifeline.read, SupervisorDescriptor.lifeline),
             (control.supervisor, SupervisorDescriptor.control)
         ]
-        let supervisorArguments = [launch.supervisorPath, String(getpid()), launch.cliPath] + arguments
+        let supervisorArguments = [supervisorPath, String(getpid()), binary] + arguments
         let pid: pid_t
         do {
             // The allow-list applies here, at the supervisor's own spawn, and
             // not only when the supervisor later spawns the CLI: a loader or
             // runtime variable in `launch.environment` would otherwise reach
             // the supervisor process itself (Codex review of ec294dc, P2).
-            pid = try spawnSupervisor(path: launch.supervisorPath, arguments: supervisorArguments,
-                                      environment: CLIEnvironmentRule.apply(to: launch.environment),
+            pid = try spawnSupervisor(path: supervisorPath, arguments: supervisorArguments,
+                                      environment: CLIEnvironmentRule.apply(to: environment),
                                       workingFolder: folder, descriptors: childEnds)
         } catch {
             closeAll()
@@ -211,7 +284,7 @@ public struct ParticipantProcessSpawner: Sendable {
             supervisorProcessID: pid,
             stdinWrite: cliStdin.write, stdoutRead: cliStdout.read, stderrRead: cliStderr.read,
             lifelineWrite: lifeline.write, control: control.app,
-            input: launch.input, limits: limits, pipeRead: pipeRead)
+            input: input, limits: limits, pipeRead: pipeRead)
     }
 
     private func spawnSupervisor(path: String, arguments: [String], environment: [String],
@@ -361,11 +434,15 @@ public final class SpawnedParticipant: @unchecked Sendable {
 
     private let control: GuardedDescriptor
     private let lifeline: GuardedDescriptor
+    /// Standard input, for a launch that keeps it open; nil otherwise.
+    private let openInput: OpenInput?
+    /// Counts stdout since the last `writeInput` (`stdoutBytesPerInput`).
+    private let outputAllowance = OutputAllowance()
     private let continuation: AsyncStream<ParticipantProcessEvent>.Continuation
     private let remainingSources = SourceCounter(count: 5)
 
     init(supervisorProcessID: pid_t, stdinWrite: Int32, stdoutRead: Int32, stderrRead: Int32,
-         lifelineWrite: Int32, control controlDescriptor: Int32, input: Data, limits: ParticipantProcessLimits,
+         lifelineWrite: Int32, control controlDescriptor: Int32, input: ParticipantInput, limits: ParticipantProcessLimits,
          pipeRead: ParticipantPipeRead = .system) {
         self.supervisorProcessID = supervisorProcessID
         self.control = GuardedDescriptor(controlDescriptor)
@@ -382,18 +459,41 @@ public final class SpawnedParticipant: @unchecked Sendable {
         }
 
         Self.startReader(.stdout, name: "participant-stdout", descriptor: stdoutRead, keep: limits.stdoutBytes,
-                         chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
+                         allowance: limits.stdoutBytesPerInput ? outputAllowance : nil, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
                          data: { .stdout($0) }, limit: .stdoutLimitReached,
                          closed: { .stdoutClosed(totalBytes: $0) },
                          failed: { .stdoutReadFailed(totalBytes: $0, failure: $1) })
         Self.startReader(.stderr, name: "participant-stderr", descriptor: stderrRead, keep: limits.stderrBytes,
-                         chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
+                         allowance: nil, chunk: limits.readChunk, read: pipeRead, yield: yield, done: done,
                          data: { .stderr($0) }, limit: nil,
                          closed: { .stderrClosed(totalBytes: $0) },
                          failed: { .stderrReadFailed(totalBytes: $0, failure: $1) })
         Self.startControlReader(control: control, yield: yield, done: done)
-        Self.startStdinWriter(descriptor: stdinWrite, input: input, yield: yield, done: done)
-        Self.startReaper(pid: supervisorProcessID, lifeline: lifeline, yield: yield, done: done)
+        switch input {
+        case .once(let data):
+            openInput = nil
+            Self.startStdinWriter(descriptor: stdinWrite, input: data, yield: yield, done: done)
+        case .open:
+            let held = OpenInput(stdinWrite, yield: yield, done: done)
+            openInput = held
+        }
+        Self.startReaper(pid: supervisorProcessID, lifeline: lifeline, input: openInput, yield: yield, done: done)
+    }
+
+    /// Writes `bytes` to standard input of a launch that keeps it open, all
+    /// of them or none counted: false when the input is closed, the launch
+    /// never kept it open, or the write failed (the process is gone). A
+    /// failed write closes the input. Blocks only while the pipe is full.
+    @discardableResult
+    public func writeInput(_ bytes: Data) -> Bool {
+        outputAllowance.startAgain()
+        return openInput?.write(bytes) ?? false
+    }
+
+    /// Closes standard input of a launch that keeps it open (the helper then
+    /// ends by itself). Safe to call more than once.
+    public func closeInput() {
+        openInput?.close()
     }
 
     /// Writes `stop` to the supervisor. Memory only: no store access, no
@@ -445,7 +545,7 @@ public final class SpawnedParticipant: @unchecked Sendable {
     /// Drains one output pipe until EOF (`closed`) or a failed read
     /// (`failed`, with the errno's fixed class); EINTR is retried.
     private static func startReader(_ pipe: ParticipantOutputPipe, name: String, descriptor: Int32, keep: Int,
-                                    chunk: Int, read: ParticipantPipeRead,
+                                    allowance: OutputAllowance?, chunk: Int, read: ParticipantPipeRead,
                                     yield: @escaping @Sendable (ParticipantProcessEvent) -> Void,
                                     done: @escaping @Sendable () -> Void,
                                     data: @escaping @Sendable (Data) -> ParticipantProcessEvent,
@@ -463,6 +563,17 @@ public final class SpawnedParticipant: @unchecked Sendable {
                 if result.count > 0 {
                     let count = min(result.count, buffer.count)
                     total += count
+                    if let allowance {
+                        // The allowance is per request: `writeInput` starts it
+                        // again. Past it, reading goes on and the bytes are dropped.
+                        let taken = limitReported ? 0 : allowance.take(count, of: keep)
+                        if taken > 0 { yield(data(Data(buffer[0..<taken]))) }
+                        if taken < count, !limitReported, let limit {
+                            limitReported = true
+                            yield(limit)
+                        }
+                        continue
+                    }
                     let room = max(0, keep - kept)
                     if room > 0 {
                         let taken = min(room, count)
@@ -554,7 +665,7 @@ public final class SpawnedParticipant: @unchecked Sendable {
         }
     }
 
-    private static func startReaper(pid: pid_t, lifeline: GuardedDescriptor,
+    private static func startReaper(pid: pid_t, lifeline: GuardedDescriptor, input: OpenInput?,
                                     yield: @escaping @Sendable (ParticipantProcessEvent) -> Void,
                                     done: @escaping @Sendable () -> Void) {
         let thread = Thread {
@@ -563,13 +674,96 @@ public final class SpawnedParticipant: @unchecked Sendable {
             repeat {
                 result = waitpid(pid, &status, 0)
             } while result == -1 && errno == EINTR
-            // The supervisor is gone, so nothing reads the lifeline any more.
+            // The supervisor is gone, so nothing reads the lifeline any more,
+            // and an open standard input has no reader left either.
             lifeline.close()
+            input?.close()
             yield(.supervisorExited(status: result == pid ? status : -1))
             done()
         }
         thread.name = "participant-reaper"
         thread.start()
+    }
+}
+
+/// How much stdout has been passed on since the last request was written.
+final class OutputAllowance: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = 0
+
+    func startAgain() {
+        lock.lock()
+        used = 0
+        lock.unlock()
+    }
+
+    /// How many of `count` bytes still fit under `limit`; counts them as used.
+    func take(_ count: Int, of limit: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let taken = min(max(0, limit - used), count)
+        used += taken
+        return taken
+    }
+}
+
+/// Standard input kept open for line-at-a-time writes. Closing reports
+/// `stdinClosed` and finishes the stdin source exactly once, whoever closes it.
+final class OpenInput: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32
+    private var written = 0
+    private let yield: @Sendable (ParticipantProcessEvent) -> Void
+    private let done: @Sendable () -> Void
+
+    init(_ descriptor: Int32, yield: @escaping @Sendable (ParticipantProcessEvent) -> Void,
+         done: @escaping @Sendable () -> Void) {
+        // A process that exits early must give EPIPE here, not kill the app.
+        _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
+        self.descriptor = descriptor
+        self.yield = yield
+        self.done = done
+    }
+
+    func write(_ data: Data) -> Bool {
+        lock.lock()
+        guard descriptor >= 0 else {
+            lock.unlock()
+            return false
+        }
+        let bytes = [UInt8](data)
+        var sent = 0
+        while sent < bytes.count {
+            let result = bytes.withUnsafeBytes { buffer in
+                Darwin.write(descriptor, buffer.baseAddress! + sent, buffer.count - sent)
+            }
+            if result > 0 {
+                sent += result
+            } else if result < 0, errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        written += sent
+        let complete = sent == bytes.count
+        lock.unlock()
+        if !complete { close() }
+        return complete
+    }
+
+    func close() {
+        lock.lock()
+        guard descriptor >= 0 else {
+            lock.unlock()
+            return
+        }
+        _ = Darwin.close(descriptor)
+        descriptor = -1
+        let total = written
+        lock.unlock()
+        yield(.stdinClosed(writtenBytes: total, complete: true))
+        done()
     }
 }
 
