@@ -85,7 +85,14 @@ public enum EngineHelperStatus: Equatable, Sendable {
 /// One helper process: started, asked one request at a time, stopped. Every
 /// failure ends the process and reads as `stopped`; nothing restarts by itself.
 public actor EngineHelperConnection {
-    public private(set) var status: EngineHelperStatus = .notStarted
+    public private(set) var status: EngineHelperStatus = .notStarted {
+        didSet { if status != oldValue { statusContinuation.yield(status) } }
+    }
+
+    /// Every change of `status`, in order, for the one reader that shows it
+    /// (the Desk window's status line). Only the newest few are kept.
+    public nonisolated let statusChanges: AsyncStream<EngineHelperStatus>
+    private nonisolated let statusContinuation: AsyncStream<EngineHelperStatus>.Continuation
 
     private let settings: EngineHelperSettings
     private let supervisorPath: String
@@ -139,6 +146,7 @@ public actor EngineHelperConnection {
         self.workParent = workParent
         self.timeout = timeout
         self.realLogbook = realLogbook
+        (statusChanges, statusContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
     }
 
     /// Starts the helper and says hello. Returns the status it ends in.

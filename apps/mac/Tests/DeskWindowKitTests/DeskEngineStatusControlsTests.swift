@@ -1,0 +1,140 @@
+import AppKit
+@testable import DeskWindowKit
+import Foundation
+import XCTest
+
+/// The engine helper as a plain fake: a state, and a count of retries.
+@MainActor
+final class FakeEngineStatusControls: DeskEngineStatusControlling {
+    var state: DeskEngineState = .notStarted
+    var isRetrying = false
+    var onChange: (@MainActor () -> Void)?
+    var afterRetry: DeskEngineState = .running(version: "0.1.0")
+    private(set) var retries = 0
+
+    func retry() async {
+        retries += 1
+        isRetrying = true
+        onChange?()
+        await Task.yield()
+        isRetrying = false
+        state = afterRetry
+        onChange?()
+    }
+}
+
+/// The Desk window's engine status line (docs/plans/engine-join-runs.md, pull
+/// request 4), offscreen and never shown: nothing new without it; with it,
+/// its own row, one line per state in plain words, and Retry only where a
+/// new start could help and only when pressed. Invented data only.
+@MainActor
+final class DeskEngineStatusControlsTests: XCTestCase {
+    private var folder: DeskTestFolder!
+    private var controller: DeskWindowController?
+
+    override func setUp() async throws {
+        _ = NSApplication.shared
+        folder = try DeskTestFolder()
+    }
+
+    override func tearDown() async throws {
+        if let controller {
+            await controller.session.close()
+            controller.window?.delegate = nil
+        }
+        controller = nil
+        folder.clean()
+    }
+
+    private func make(_ engine: FakeEngineStatusControls?) throws -> DeskWindowController {
+        let session = makeSession(folder, bundle: try anyDeskBundle(folder))
+        session.unsavedWorkCheck = { nil }
+        let made = DeskWindowController(session: session, verifier: StubUnlockVerifier(.verified), prompt: FakePrompt(),
+                                        engineStatus: engine)
+        made.renderEngineStatus()
+        controller = made
+        return made
+    }
+
+    func testWithoutItTheWindowShowsNothingNew() throws {
+        let made = try make(nil)
+        XCTAssertNil(made.engineStatus)
+        XCTAssertNil(made.engineStatusRow)
+        XCTAssertNil(made.engineStatusLine.superview)
+        XCTAssertNil(made.engineRetryButton.superview)
+        let column = try XCTUnwrap(made.window?.contentView?.subviews.first as? NSStackView)
+        XCTAssertEqual(column.arrangedSubviews.count, 5)
+    }
+
+    func testItsOwnRowWithOneLinePerState() throws {
+        let engine = FakeEngineStatusControls()
+        let made = try make(engine)
+        let column = try XCTUnwrap(made.window?.contentView?.subviews.first as? NSStackView)
+        XCTAssertEqual(column.arrangedSubviews.count, 6)
+        XCTAssertTrue(try XCTUnwrap(made.engineStatusRow).superview === column)
+
+        let cases: [(DeskEngineState, String, retry: Bool, detail: Bool)] = [
+            (.notStarted, "Engine: not started", true, false),
+            (.notSet, "Engine: not started, set a test logbook", true, true),
+            (.notFound(path: "/invented/node"), "Engine: not found (tried /invented/node)", true, true),
+            (.starting, "Engine: starting", false, false),
+            (.running(version: "0.1.0"), "Engine: running (0.1.0)", false, false),
+            (.versionMismatch(seen: 2, expected: 1), "Engine: its version 2 doesn't match this app's version 1", true, true),
+            (.stopped, "Engine: stopped", true, true),
+        ]
+        for (state, line, retry, detail) in cases {
+            engine.state = state
+            engine.onChange?()
+            XCTAssertEqual(made.engineStatusLine.stringValue, line)
+            XCTAssertEqual(made.engineRetryButton.isHidden, !retry, line)
+            XCTAssertEqual(made.engineStatusDetail.isHidden, !detail, line)
+        }
+    }
+
+    func testTheLineShowsWhateverTheLockState() async throws {
+        let engine = FakeEngineStatusControls()
+        engine.state = .running(version: "0.1.0")
+        let made = try make(engine)
+        XCTAssertNotEqual(made.session.state, .open)
+        XCTAssertEqual(made.engineStatusLine.stringValue, "Engine: running (0.1.0)")
+        await made.session.unlock(verifier: StubUnlockVerifier(.verified))
+        XCTAssertEqual(made.engineStatusLine.stringValue, "Engine: running (0.1.0)")
+    }
+
+    func testRetryOnlyWhenPressedAndOnlyWhereItCanHelp() async throws {
+        let engine = FakeEngineStatusControls()
+        engine.state = .stopped
+        let made = try make(engine)
+        XCTAssertEqual(engine.retries, 0, "nothing restarts by itself")
+        XCTAssertFalse(made.engineRetryButton.isHidden)
+
+        let asked = await made.retryEngine()
+        XCTAssertTrue(asked)
+        XCTAssertEqual(engine.retries, 1)
+        XCTAssertEqual(made.engineStatusLine.stringValue, "Engine: running (0.1.0)")
+        XCTAssertTrue(made.engineRetryButton.isHidden)
+
+        let again = await made.retryEngine()
+        XCTAssertFalse(again, "a running engine isn't started again")
+        XCTAssertEqual(engine.retries, 1)
+
+        engine.state = .stopped
+        engine.isRetrying = true
+        engine.onChange?()
+        XCTAssertFalse(made.engineRetryButton.isEnabled, "one retry at a time")
+        let during = await made.retryEngine()
+        XCTAssertFalse(during)
+        XCTAssertEqual(engine.retries, 1)
+    }
+
+    func testTheWordsArePlain() {
+        let states: [DeskEngineState] = [.notStarted, .notSet, .notFound(path: "/invented/helper.js"), .starting,
+                                         .running(version: "0.1.0"), .versionMismatch(seen: 2, expected: 1), .stopped]
+        for state in states {
+            let text = DeskEngineStatusWording.line(state) + " " + (DeskEngineStatusWording.detail(state) ?? "")
+            for word in ["SQLite", "ENOENT", "errno", "stderr", "stdout", "exit code", "JSON", "supervisor", "process group", "nil"] {
+                XCTAssertFalse(text.localizedCaseInsensitiveContains(word), "\(word) in: \(text)")
+            }
+        }
+    }
+}

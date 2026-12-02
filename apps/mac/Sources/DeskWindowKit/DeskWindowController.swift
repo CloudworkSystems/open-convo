@@ -249,13 +249,23 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     /// The session state the window last showed: a change out of `open`
     /// abandons a pending confirmation.
     private var shownState: DeskSession.State?
+    /// The engine helper's status line (docs/plans/engine-join-runs.md), only
+    /// with `engineStatus` (nil otherwise: nothing is built or shown). It
+    /// shows whatever the Desk's lock state is: it holds no private text.
+    let engineStatus: DeskEngineStatusControlling?
+    private(set) var engineStatusRow: NSView?
+    let engineStatusLine = NSTextField(wrappingLabelWithString: "")
+    let engineStatusDetail = NSTextField(wrappingLabelWithString: "")
+    let engineRetryButton = NSButton(title: DeskEngineStatusWording.retryButton, target: nil, action: nil)
     /// Formats a confirmation's time for the state line (local, short).
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
 
     public init(session: DeskSession, verifier: DeskUnlockVerifier, prompt: DeskUnsavedWorkPrompting? = nil,
                 log: @escaping DeskSession.Log = { _, _ in }, paidUsage: DeskPaidUsageControlling? = nil,
                 statement: DeskPaidUsageStatementPrompting? = nil, recoveryPrompt: DeskRecoveryKeyPrompting? = nil,
-                hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil) {
+                hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil,
+                engineStatus: DeskEngineStatusControlling? = nil) {
+        self.engineStatus = engineStatus
         self.session = session
         self.recoveryPrompt = recoveryPrompt ?? SheetRecoveryKeyPrompt()
         self.verifier = verifier
@@ -295,6 +305,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         paidUsage?.onChange = { [weak self] in self?.paidUsageChanged() }
         if case .active? = paidUsage?.state { paidUsageWasActive = true }
         hostApproval?.onChange = { [weak self] in self?.renderHostApproval() }
+        engineStatus?.onChange = { [weak self] in self?.renderEngineStatus() }
         render()
     }
 
@@ -707,6 +718,11 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
             hostApprovalRow = row
             rows.append(row)
         }
+        if engineStatus != nil {
+            let row = buildEngineStatusRow()
+            engineStatusRow = row
+            rows.append(row)
+        }
         heldLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         for button in [heldCopyButton, heldDismissButton] {
             button.target = self
@@ -798,6 +814,53 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         row.alignment = .centerY
         row.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 6, right: 12)
         return row
+    }
+
+    private func buildEngineStatusRow() -> NSView {
+        engineStatusLine.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        engineStatusDetail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        engineStatusDetail.textColor = .secondaryLabelColor
+        engineRetryButton.target = self
+        engineRetryButton.action = #selector(engineRetryPressed(_:))
+        engineRetryButton.bezelStyle = .rounded
+        engineRetryButton.setContentHuggingPriority(.required, for: .horizontal)
+        let texts = NSStackView(views: [engineStatusLine, engineStatusDetail])
+        texts.orientation = .vertical
+        texts.alignment = .leading
+        texts.spacing = 2
+        texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [texts, engineRetryButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 6, right: 12)
+        return row
+    }
+
+    /// The engine status line as of now (nothing without `engineStatus`).
+    func renderEngineStatus() {
+        guard let engineStatus else { return }
+        let state = engineStatus.state
+        engineStatusLine.stringValue = DeskEngineStatusWording.line(state)
+        let detail = DeskEngineStatusWording.detail(state)
+        engineStatusDetail.stringValue = detail ?? ""
+        engineStatusDetail.isHidden = detail == nil
+        engineRetryButton.isHidden = !DeskEngineStatusWording.offersRetry(state)
+        engineRetryButton.isEnabled = !engineStatus.isRetrying
+    }
+
+    @objc func engineRetryPressed(_ sender: Any?) {
+        Task { await retryEngine() }
+    }
+
+    /// One start, only from the button. Returns false when nothing was asked.
+    @discardableResult
+    func retryEngine() async -> Bool {
+        guard let engineStatus, !engineStatus.isRetrying, DeskEngineStatusWording.offersRetry(engineStatus.state) else {
+            return false
+        }
+        await engineStatus.retry()
+        renderEngineStatus()
+        return true
     }
 
     /// The approval row as of now (nothing without `hostApproval`).
@@ -914,6 +977,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         }
         renderPaidUsage()
         renderHostApproval()
+        renderEngineStatus()
         renderHeld()
         renderRecovery()
         onStateChange?()
