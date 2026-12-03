@@ -103,6 +103,26 @@ struct EngineJoinTests {
                                 log: { _, _ in }) != nil)
     }
 
+    @Test("The helper's work folder is private: made 0700 under the Desk's folder, and a link in its place turns the join off")
+    func workFolder() throws {
+        let world = try World()
+        defer { world.clean() }
+        let base = try world.paths.prepareBase()
+        let made = try #require(EngineHelperPlaces.prepareWorkParent(in: base))
+        var info = stat()
+        #expect(lstat(made.path, &info) == 0 && (info.st_mode & 0o7777) == 0o700 && info.st_uid == getuid())
+        #expect(EngineHelperPlaces.prepareWorkParent(in: base) == made, "reused when already private")
+        #expect(chmod(made.path, 0o755) == 0)
+        #expect(EngineHelperPlaces.prepareWorkParent(in: base) == made, "a widened mode is set back")
+        #expect(lstat(made.path, &info) == 0 && (info.st_mode & 0o7777) == 0o700)
+
+        try FileManager.default.removeItem(at: made)
+        try FileManager.default.createSymbolicLink(at: made, withDestinationURL: world.root)
+        #expect(EngineHelperPlaces.prepareWorkParent(in: base) == nil, "a link is refused")
+        #expect(EngineJoin.make(for: .test, paths: world.paths, executable: Built.executable, defaults: world.defaults,
+                                log: { _, _ in }) == nil)
+    }
+
     @Test("Settings come from the test copy's defaults, trimmed, and unset means not set")
     func settingsFromDefaults() throws {
         let world = try World()
@@ -156,7 +176,7 @@ struct EngineJoinTests {
         #expect(await join.controls.listRuns() == .success(DeskEngineRunList(runs: [])))
 
         let began = Date()
-        join.appWillQuit()
+        join.sayGoodbyeAtQuit()
         #expect(Date().timeIntervalSince(began) < 3.5, "quit never waits long")
         #expect(await waitUntil(seconds: 8) { world.processes().isEmpty }, "no process left: \(world.processes())")
         #expect(logged.all.contains { $0.hasPrefix("engine.wiring.on") })

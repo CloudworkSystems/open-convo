@@ -2,7 +2,6 @@ import DeskWindowKit
 import EngineHelperClient
 import EngineHelperDeskControls
 import Foundation
-import ParticipantProcess
 import TrueConvoIdentity
 
 /// The engine join as the app wires it (docs/plans/engine-join-runs.md, pull
@@ -67,17 +66,14 @@ public final class EngineJoin {
             log("engine.wiring.off", "reason=no-executable")
             return nil
         }
-        let parent: ParticipantsParent
-        do {
-            parent = try ParticipantsFolder.prepare(in: try paths.prepareBase())
-        } catch {
+        guard let base = try? paths.prepareBase(), let parent = EngineHelperPlaces.prepareWorkParent(in: base) else {
             log("engine.wiring.off", "reason=work-folder")
             return nil
         }
         let box = DefaultsBox(defaults)
         let connection = EngineHelperConnection(currentSettings: { EngineJoin.settings(from: box.defaults) },
-                                                supervisorPath: ParticipantSupervisorLocation.besides(executable: executable),
-                                                workParent: parent.url)
+                                                supervisorPath: EngineHelperPlaces.supervisorPath(besides: executable),
+                                                workParent: parent)
         log("engine.wiring.on", "")
         return EngineJoin(connection: connection, log: log)
     }
@@ -97,7 +93,7 @@ public final class EngineJoin {
     /// `seconds`, for it to be gone. If it isn't by then, or the app is
     /// killed instead of quitting, the supervisor ends it within seconds of
     /// the app's exit (the kill proof).
-    public nonisolated func appWillQuit(waitingUpTo seconds: Double = 3) {
+    public nonisolated func sayGoodbyeAtQuit(waitingUpTo seconds: Double = 3) {
         let done = DispatchSemaphore(value: 0)
         let connection = self.connection
         Task.detached {

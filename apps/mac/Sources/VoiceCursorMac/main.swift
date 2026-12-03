@@ -9317,7 +9317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         onMainThread(()) { claudeConversation?.appWillQuit() }
         // The engine helper is told goodbye (at most 3 s); the supervisor
         // ends it if it isn't gone by then.
-        engineJoin?.appWillQuit()
+        engineJoin?.sayGoodbyeAtQuit()
     }
 
     /// No Desk opened in this run: `.terminateNow`, exactly as before. With a
@@ -11504,9 +11504,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The Claude Code adapter's PR 4b: the paid-usage and Anthropic
             // approval screens, in True Convo Test only (nil in the real app).
             windowController = DeskWindowController(session: session, verifier: MacOwnerVerifier(), log: { RunLog.write($0, $1) },
+                                                    engineStatus: engineJoin?.controls, engineRuns: engineJoin?.controls,
                                                     paidUsage: claudeConversation?.paidUsage,
-                                                    hostApproval: claudeConversation?.hostApproval(for: session),
-                                                    engineStatus: engineJoin?.controls, engineRuns: engineJoin?.controls)
+                                                    hostApproval: claudeConversation?.hostApproval(for: session))
             // Clicking into the Desk during an outside dictation is input
             // outside the target, like a click in another app.
             windowController.onBecameKey = { [weak self] in

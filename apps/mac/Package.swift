@@ -214,8 +214,7 @@ let package = Package(
         // True Convo Test only (nil for the real app).
         .target(
             name: "EngineHelperAppWiring",
-            dependencies: ["DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "ParticipantProcess",
-                           "TrueConvoIdentity"]
+            dependencies: ["DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "TrueConvoIdentity"]
         ),
         .testTarget(
             name: "EngineHelperAppWiringTests",

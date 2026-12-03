@@ -54,6 +54,30 @@ public struct EngineHelperSettings: Equatable, Sendable {
     }
 }
 
+/// Where the helper's process pieces live on disk, so the app's wiring needs
+/// nothing of the participant modules.
+public enum EngineHelperPlaces {
+    /// The supervisor bundled beside the app's `executable`.
+    public static func supervisorPath(besides executable: URL) -> String {
+        ParticipantSupervisorLocation.besides(executable: executable)
+    }
+
+    /// A private folder named `engine-helper` inside `base`, made if absent:
+    /// a real directory (not a link), owned by this user, mode 0700. Each
+    /// helper start gets its own new, empty folder under it. Nil when it
+    /// can't be made or isn't private.
+    public static func prepareWorkParent(in base: URL) -> URL? {
+        let url = base.appendingPathComponent("engine-helper", isDirectory: true)
+        if mkdir(url.path, 0o700) != 0, errno != EEXIST { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else { return nil }
+        if (info.st_mode & 0o7777) != 0o700 {
+            guard chmod(url.path, 0o700) == 0, lstat(url.path, &info) == 0, (info.st_mode & 0o7777) == 0o700 else { return nil }
+        }
+        return url
+    }
+}
+
 /// The status line's states (docs/plans/engine-join-runs.md, "When It Goes Wrong").
 public enum EngineHelperStatus: Equatable, Sendable {
     case notStarted
