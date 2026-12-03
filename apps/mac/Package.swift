@@ -205,6 +205,16 @@ let package = Package(
             name: "EngineHelperClient",
             dependencies: ["ParticipantProcess", "ParticipantSupervisorCore"]
         ),
+        // The engine helper behind the Desk window's status line (the plan's
+        // pull request 4). Not linked by the app until pull request 6.
+        .target(
+            name: "EngineHelperDeskControls",
+            dependencies: ["DeskWindowKit", "EngineHelperClient"]
+        ),
+        .testTarget(
+            name: "EngineHelperDeskControlsTests",
+            dependencies: ["EngineHelperDeskControls", "EngineHelperClient", "DeskWindowKit"]
+        ),
         // Test-only, never bundled: plays the app so the kill proof can SIGKILL it.
         .executableTarget(
             name: "EngineHelperTestHost",

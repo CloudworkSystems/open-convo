@@ -80,10 +80,10 @@ chats only). Scope:
 - Engine join, slices 1 and 2 (plan approved November 29:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md)): the
   engine's own side is built in its repository; the owner lifted the wait on
-  November 29. The contract and its 20 shared cases are merged (#335); the
-  supervisor's helper launch and the helper's client, with its kill proof,
-  are in review (pull request 3 of the plan). The status line and the Runs
-  screen follow; nothing is linked into the app yet.
+  November 29. The contract and its 20 shared cases are merged (#335), and so
+  are the supervisor's helper launch and the helper's client, with its kill
+  proof (#337). The status line is in review (pull request 4 of the plan);
+  the Runs screen follows. Nothing is linked into the app yet.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
