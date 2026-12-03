@@ -75,6 +75,56 @@ struct EngineHelperDeskControlsTests {
         #expect(controls.state == .notFound(path: "/invented/no/node"))
     }
 
+    @Test("The shared cases map onto the Runs screen's plain values: titles, counts, steps and checks, never a payload")
+    func sharedCasesMap() throws {
+        typealias C = EngineHelperDeskControls
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../docs/engine-helper-v1.json").standardizedFileURL
+        let root = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try #require(root["cases"] as? [[String: Any]])
+        func reply(_ name: String) throws -> Data {
+            let found = try #require(cases.first { $0["name"] as? String == name })
+            return try JSONSerialization.data(withJSONObject: try #require(found["reply"]))
+        }
+        let list = try JSONDecoder().decode(EngineHelperRunList.self, from: reply("runs.list, sample logbook"))
+        let runs = list.runs.map(C.run)
+        #expect(runs.map(\.id) == ["invented-run-2", "invented-run-1", "invented-run-big"])
+        #expect(runs[1].title == "Write an invented greeting file")
+        #expect(runs[1].stepsTotal == 2 && runs[1].stepsPassed == 1 && runs[1].stepsFailed == 1)
+        #expect(runs[1].startedAt == Date(timeIntervalSince1970: 1_767_261_600), "2026-01-01T10:00:00.000Z")
+
+        let detail = try JSONDecoder().decode(EngineHelperRunDetail.self, from: reply("runs.get, a failed run"))
+        let steps = detail.steps.map(C.step)
+        #expect(steps.map(\.name) == ["plan", "build"])
+        #expect(steps[1].error == "corrections exhausted")
+        #expect(steps[1].checks == [DeskEngineCheckItem(item: "greeting.txt", ok: false, note: "missing on disk")])
+        let shown = DeskEngineRunsWording.detail(DeskEngineRunDetail(run: C.run(detail.run), steps: steps, truncated: detail.truncated),
+                                                 time: { _ in "" })
+        #expect(!shown.contains("MUST-NOT-APPEAR"))
+        #expect(shown.contains("2. build: failed (corrections exhausted)"))
+    }
+
+    @Test("Each way the engine gives no answer maps to what the screen says")
+    func runsErrors() {
+        typealias C = EngineHelperDeskControls
+        #expect(C.runsError(EngineHelperError.refused("run-not-found")) == .runGone)
+        #expect(C.runsError(EngineHelperError.refused("logbook-unreadable")) == .couldNotAnswer)
+        for error in [EngineHelperError.notRunning, .stuck, .stopped, .badReply] {
+            #expect(C.runsError(error) == .engineNotRunning)
+        }
+    }
+
+    @Test("The Runs screen's requests wait their turn: a list and a job asked together both get an answer")
+    func requestsInTurn() async {
+        let controls = EngineHelperDeskControls(connection: connection(node: "/invented/no/node", helper: "/invented/helper.js",
+                                                                       logbook: "/invented/test/trace.db"))
+        async let list = controls.listRuns()
+        async let one = controls.run(id: "invented-run-1")
+        let (a, b) = await (list, one)
+        #expect(a == .failure(.engineNotRunning))
+        #expect(b == .failure(.engineNotRunning))
+    }
+
     @Test("Shut down leaves the line at a settled state and starts nothing")
     func shutDown() async {
         let controls = EngineHelperDeskControls(connection: connection(node: "/invented/no/node", helper: "/invented/helper.js",

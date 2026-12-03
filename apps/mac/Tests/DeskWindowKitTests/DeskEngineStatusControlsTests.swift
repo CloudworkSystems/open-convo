@@ -127,6 +127,36 @@ final class DeskEngineStatusControlsTests: XCTestCase {
         XCTAssertEqual(engine.retries, 1)
     }
 
+    func testRunsOpensFromTheStatusLineOnlyWhenGivenAndClosesWithTheDesk() async throws {
+        let engine = FakeEngineStatusControls()
+        let plain = try make(engine)
+        XCTAssertNil(plain.engineRuns)
+        XCTAssertNil(plain.engineRunsButton.superview, "no Runs button without the jobs' provider")
+        XCTAssertNil(plain.openEngineRuns())
+        await plain.session.close()
+        plain.window?.delegate = nil
+
+        let session = makeSession(folder, bundle: try anyDeskBundle(folder))
+        session.unsavedWorkCheck = { nil }
+        let runs = FakeEngineRuns()
+        let made = DeskWindowController(session: session, verifier: StubUnlockVerifier(.verified), prompt: FakePrompt(),
+                                        engineStatus: engine, engineRuns: runs)
+        controller = made
+        XCTAssertTrue(made.engineRunsButton.superview === made.engineStatusRow)
+        XCTAssertEqual(made.engineRunsButton.title, "Runs…")
+        let window = try XCTUnwrap(made.openEngineRuns())
+        XCTAssertTrue(made.openEngineRuns() === window, "one Runs window per Desk window")
+        await made.closeAfterAsking()
+        XCTAssertNil(made.engineRunsWindow, "the Runs window goes with the Desk window")
+
+        // Without a status line there is nothing to open it from.
+        let bare = DeskWindowController(session: makeSession(folder, bundle: try anyDeskBundle(folder)),
+                                        verifier: StubUnlockVerifier(.verified), prompt: FakePrompt(), engineRuns: runs)
+        XCTAssertNil(bare.engineRuns)
+        await bare.session.close()
+        bare.window?.delegate = nil
+    }
+
     func testTheWordsArePlain() {
         let states: [DeskEngineState] = [.notStarted, .notSet, .notFound(path: "/invented/helper.js"), .starting,
                                          .running(version: "0.1.0"), .versionMismatch(seen: 2, expected: 1), .stopped]
