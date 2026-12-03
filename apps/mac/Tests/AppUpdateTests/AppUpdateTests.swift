@@ -244,6 +244,13 @@ final class QuietMomentTests: XCTestCase {
     @MainActor
     private func spin(_ seconds: TimeInterval = 0.2) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
 
+    /// For what must happen: waits for it, so a slow machine only takes longer.
+    @MainActor
+    private func spin(until done: () -> Bool) {
+        let limit = Date(timeIntervalSinceNow: 20)
+        while !done(), Date() < limit { spin(0.02) }
+    }
+
     /// The trap this avoids: a loop nested in a main-queue job runs no other
     /// main-queue work. One nested in this block does.
     @MainActor
@@ -251,16 +258,18 @@ final class QuietMomentTests: XCTestCase {
         let moment = QuietMoment { false }
         var ranInside = false
         var sawIt = false
+        var finished = false
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 moment.run {
                     DispatchQueue.main.async { ranInside = true }
-                    self.spin()
+                    self.spin { ranInside }
                     sawIt = ranInside
+                    finished = true
                 }
             }
         }
-        spin(0.6)
+        spin { finished }
         XCTAssertTrue(sawIt)
     }
 
@@ -274,7 +283,7 @@ final class QuietMomentTests: XCTestCase {
         spin()
         XCTAssertEqual(ran, [])
         busy = false
-        spin()
+        spin { ran.count == 2 }
         XCTAssertEqual(ran, [1, 2])
     }
 
@@ -290,7 +299,7 @@ final class QuietMomentTests: XCTestCase {
         spin()
         XCTAssertEqual(ran, [])
         moment.run { ran.append(2) }
-        spin()
+        spin { !ran.isEmpty }
         XCTAssertEqual(ran, [2])
     }
 
@@ -310,11 +319,12 @@ final class QuietMomentTests: XCTestCase {
         spin()
         XCTAssertEqual(asked, 0)
         busy = false
+        spin { asked == 1 }
         spin()
         XCTAssertEqual(asked, 1)
         XCTAssertEqual(answers, [])
         busy = false
-        spin()
+        spin { !answers.isEmpty }
         XCTAssertEqual(asked, 2)
         XCTAssertEqual(answers, [true])
     }
@@ -333,7 +343,7 @@ final class QuietMomentTests: XCTestCase {
             busy = true
             answer(true)
         }, answer: { answers.append($0) })
-        spin()
+        spin { asked == 1 }
         busy = false
         spin()
         XCTAssertEqual(asked, 1)
@@ -347,7 +357,7 @@ final class QuietMomentTests: XCTestCase {
         var ranAt = 0
         let moment = QuietMoment(retryEvery: 0.02) { looks += 1; return looks == 1 }
         moment.run { ranAt = looks }
-        spin()
+        spin { ranAt > 0 }
         XCTAssertEqual(ranAt, 3)
     }
 
