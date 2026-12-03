@@ -9129,7 +9129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let updateMenu = statusItem?.menu
         appUpdater = AppUpdater.start(identity: AppIdentity.current, menu: updateMenu,
                                       at: updateMenu.map { max($0.numberOfItems - 2, 0) }, log: { RunLog.write($0, $1) },
-                                      isBusy: { [weak self] in self?.controller.isBusy ?? false },
+                                      isBusy: { [weak self] in self?.controller.isBusy == true || TextInjector.hasPendingFinalReconcile },
                                       confirmQuit: { [weak self] answer in self?.confirmUpdaterQuit(answer) })
         DispatchQueue.main.async { [weak self] in self?.refreshArchiveMenuItems() }
         controller.onStatus = { [weak self] text in

@@ -14,6 +14,7 @@ public final class QuietMoment {
     private var waiting: [@MainActor () -> Void] = []
     private var retry: Timer?
     private var round = 0
+    private var wasBusy = false
 
     public init(retryEvery: TimeInterval = 1, isBusy: @escaping @MainActor () -> Bool) {
         self.retryEvery = retryEvery
@@ -42,6 +43,18 @@ public final class QuietMoment {
         }
     }
 
+    /// Asks whether the app may close (`ask`), once nothing is being
+    /// dictated. Asks again when a recording began meanwhile: closing the
+    /// app drops a recording, and `ask` only knows about finished words.
+    public func askToClose(_ ask: @escaping @MainActor (@escaping @MainActor (Bool) -> Void) -> Void,
+                           answer: @escaping @MainActor (Bool) -> Void) {
+        run { [self] in
+            ask { [self] mayClose in
+                if mayClose, isBusy() { askToClose(ask, answer: answer) } else { answer(mayClose) }
+            }
+        }
+    }
+
     private func schedule() {
         RunLoop.main.perform(inModes: [.default]) { [weak self] in
             MainActor.assumeIsolated { self?.next() }
@@ -49,9 +62,12 @@ public final class QuietMoment {
     }
 
     private func next() {
-        guard !waiting.isEmpty else { return }
-        if isBusy() {
-            guard retry == nil else { return }
+        guard !waiting.isEmpty, retry == nil else { return }
+        let busy = isBusy()
+        // Words land a moment after dictation ends, so the first quiet look
+        // after a busy one isn't enough.
+        if busy || wasBusy {
+            wasBusy = busy
             let timer = Timer(timeInterval: retryEvery, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.retry = nil

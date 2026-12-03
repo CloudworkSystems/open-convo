@@ -294,6 +294,42 @@ final class QuietMomentTests: XCTestCase {
         XCTAssertEqual(ran, [2])
     }
 
+    /// Codex on 59824c6: the close question knows only finished words, so a
+    /// recording is waited for, before it and when one began while it was open.
+    @MainActor
+    func testTheAppNeverClosesDuringARecording() {
+        var busy = true
+        var asked = 0
+        var answers: [Bool] = []
+        let moment = QuietMoment(retryEvery: 0.02) { busy }
+        moment.askToClose({ answer in
+            asked += 1
+            if asked == 1 { busy = true }
+            answer(true)
+        }, answer: { answers.append($0) })
+        spin()
+        XCTAssertEqual(asked, 0)
+        busy = false
+        spin()
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(answers, [])
+        busy = false
+        spin()
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(answers, [true])
+    }
+
+    /// Words land just after dictation ends.
+    @MainActor
+    func testWaitsOneMoreLookAfterDictationEnds() {
+        var looks = 0
+        var ranAt = 0
+        let moment = QuietMoment(retryEvery: 0.02) { looks += 1; return looks == 1 }
+        moment.run { ranAt = looks }
+        spin()
+        XCTAssertEqual(ranAt, 3)
+    }
+
     /// An update that ended while its question was open gets no answer.
     @MainActor
     func testAnAnswerAfterTheUpdateEndedIsDropped() {

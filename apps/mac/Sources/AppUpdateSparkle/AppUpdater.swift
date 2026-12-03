@@ -77,7 +77,9 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
         let where_ = location
         guard where_ == .applications else {
             log("update.not-in-applications", "location=\(where_.rawValue)")
-            MoveToApplications.offer(bundle: bundle, location: where_, log: log, confirmQuit: confirmQuit)
+            MoveToApplications.offer(bundle: bundle, location: where_, log: log) { [moment, confirmQuit] answer in
+                moment.askToClose(confirmQuit, answer: answer)
+            }
             return
         }
         let defaults = UserDefaults.standard
@@ -131,7 +133,7 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
 
     @objc private func checkForUpdates() {
         driver.markUserInitiated()
-        begin(userInitiated: true)
+        moment.run { [self] in begin(userInitiated: true) }
     }
 
     // MARK: SPUUpdaterDelegate

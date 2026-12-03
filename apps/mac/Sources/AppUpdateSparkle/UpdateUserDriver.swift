@@ -124,7 +124,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
     /// "keep" leaves the update for later.
     private func installIfChosen(_ chosen: Bool, _ reply: @escaping @MainActor (SPUUserUpdateChoice) -> Void) {
         guard chosen else { return reply(.dismiss) }
-        confirmQuit { [log] mayQuit in
+        moment.askToClose(confirmQuit) { [log] mayQuit in
             if !mayQuit { log("update.install-kept", "reason=unsaved-work") }
             reply(mayQuit ? .install : .dismiss)
         }
