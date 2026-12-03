@@ -178,6 +178,12 @@ final class DeskEngineRunsTests: XCTestCase {
         XCTAssertTrue(window.detailText.string.contains("2. build: failed (corrections exhausted)"))
         XCTAssertFalse(window.detailText.isEditable)
 
+        // A refresh that changes nothing keeps what the owner highlighted.
+        window.detailText.setSelectedRange(NSRange(location: 0, length: 5))
+        await window.model.refresh()
+        XCTAssertEqual(window.detailText.selectedRange(), NSRange(location: 0, length: 5))
+        XCTAssertEqual(window.table.selectedRow, 1)
+
         // Read-only: the only buttons in the window are Refresh and the title bar's own.
         var buttons: [NSButton] = []
         func walk(_ view: NSView) {

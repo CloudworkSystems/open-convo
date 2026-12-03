@@ -22,6 +22,7 @@ public final class DeskEngineRunsWindowController: NSWindowController, NSTableVi
     let refreshButton = NSButton(title: DeskEngineRunsWording.refreshButton, target: nil, action: nil)
     private let listScroll = NSScrollView()
     private var timer: Timer?
+    private var shownRows: [String] = []
     /// Formats a job's times (local, short).
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .short) }
 
@@ -163,20 +164,29 @@ public final class DeskEngineRunsWindowController: NSWindowController, NSTableVi
         refreshButton.isEnabled = !model.isRefreshing
 
         let selected = model.selectedID
-        table.reloadData()
+        // The same holds for the list: rows are redrawn only when they changed.
+        let rows = model.runs.map { DeskEngineRunsWording.row($0, time: formatTime) }
+        if rows != shownRows {
+            shownRows = rows
+            table.reloadData()
+        }
         if let selected, let row = model.runs.firstIndex(where: { $0.id == selected }) {
             if table.selectedRow != row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
         } else if table.selectedRow != -1 {
             table.deselectAll(nil)
         }
 
+        let text: String
         if let detail = model.detail {
-            detailText.string = DeskEngineRunsWording.detail(detail, time: formatTime)
+            text = DeskEngineRunsWording.detail(detail, time: formatTime)
         } else if let notice = model.detailNotice {
-            detailText.string = notice
+            text = notice
         } else {
-            detailText.string = model.runs.isEmpty ? "" : DeskEngineRunsWording.pickAJob
+            text = model.runs.isEmpty ? "" : DeskEngineRunsWording.pickAJob
         }
+        // Unchanged text is left alone, so the every-few-seconds refresh never
+        // drops what the owner has highlighted to copy.
+        if detailText.string != text { detailText.string = text }
     }
 
     @objc func refreshPressed(_ sender: Any?) {
