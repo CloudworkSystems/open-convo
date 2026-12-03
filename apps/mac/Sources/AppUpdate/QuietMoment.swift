@@ -46,10 +46,13 @@ public final class QuietMoment {
     /// Asks whether the app may close (`ask`), once nothing is being
     /// dictated. Asks again when a recording began meanwhile: closing the
     /// app drops a recording, and `ask` only knows about finished words.
+    /// After `dropWaiting` nothing is asked again and no answer is passed on.
     public func askToClose(_ ask: @escaping @MainActor (@escaping @MainActor (Bool) -> Void) -> Void,
                            answer: @escaping @MainActor (Bool) -> Void) {
         run { [self] in
+            let asked = round
             ask { [self] mayClose in
+                guard round == asked else { return }
                 if mayClose, isBusy() { askToClose(ask, answer: answer) } else { answer(mayClose) }
             }
         }

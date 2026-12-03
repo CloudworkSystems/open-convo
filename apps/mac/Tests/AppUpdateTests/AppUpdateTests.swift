@@ -319,6 +319,27 @@ final class QuietMomentTests: XCTestCase {
         XCTAssertEqual(answers, [true])
     }
 
+    /// Codex on 41bad0d: an update that ended asks nothing more, even when a
+    /// recording began while its close question was open.
+    @MainActor
+    func testAnEndedUpdateNeverAsksToCloseAgain() {
+        var busy = false
+        var asked = 0
+        var answers: [Bool] = []
+        let moment = QuietMoment(retryEvery: 0.02) { busy }
+        moment.askToClose({ answer in
+            asked += 1
+            moment.dropWaiting()
+            busy = true
+            answer(true)
+        }, answer: { answers.append($0) })
+        spin()
+        busy = false
+        spin()
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(answers, [])
+    }
+
     /// Words land just after dictation ends.
     @MainActor
     func testWaitsOneMoreLookAfterDictationEnds() {
