@@ -11,6 +11,8 @@ import Sparkle
 /// - Ready: "Install and Relaunch" or "Install When I Quit".
 /// - No dialog appears while something is being dictated (`QuietMoment`), and
 ///   the app never closes for an update before the unsaved-work question.
+/// - When Sparkle ends the update while a question is open, the question
+///   closes and its answer no longer counts.
 /// - Errors go through `UpdateNotice`: a refused update always says so, with
 ///   "Copy details"; anything else is quiet unless the person asked.
 @MainActor
@@ -19,6 +21,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
     private let moment: QuietMoment
     private let confirmQuit: AppUpdater.ConfirmQuit
     private var userInitiated = false
+    private var openQuestion: NSAlert?
     private let progress = UpdateProgressWindow()
 
     init(log: @escaping AppUpdater.Log, isBusy: @escaping @MainActor () -> Bool, confirmQuit: @escaping AppUpdater.ConfirmQuit) {
@@ -57,6 +60,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
         let informationOnly = appcastItem.isInformationOnlyUpdate
         let stage = state.stage
         let asked = userInitiated
+        let reply = moment.untilDropped(reply)
         log("update.found", "version=\(version) stage=\(stage.rawValue)")
         moment.run { [self] in
             let alert = NSAlert()
@@ -65,7 +69,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
                 alert.informativeText = "This version can't be installed from here."
                 alert.addButton(withTitle: "OK")
                 NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
+                ask(alert)
                 reply(.dismiss)
                 return
             }
@@ -76,7 +80,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
                 alert.addButton(withTitle: "Later")
                 if !asked { Self.clearReturnKey(alert) }
                 NSApp.activate(ignoringOtherApps: true)
-                installIfChosen(alert.runModal() == .alertFirstButtonReturn, reply)
+                installIfChosen(ask(alert) == .alertFirstButtonReturn, reply)
                 return
             }
             alert.messageText = "True Convo \(version) is available."
@@ -86,12 +90,27 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
             alert.addButton(withTitle: "Skip This Version")
             if !asked { Self.clearReturnKey(alert) }
             NSApp.activate(ignoringOtherApps: true)
-            switch alert.runModal() {
+            switch ask(alert) {
             case .alertFirstButtonReturn: reply(.install)
             case .alertThirdButtonReturn: reply(.skip)
             default: reply(.dismiss)
             }
         }
+    }
+
+    @discardableResult
+    private func ask(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        openQuestion = alert
+        defer { openQuestion = nil }
+        return alert.runModal()
+    }
+
+    /// The update has ended: nothing waiting appears, no late answer reaches
+    /// Sparkle, and an open question closes. The app's own unsaved-work
+    /// question stays until it is answered; that answer then does nothing.
+    private func endQuestions() {
+        moment.dropWaiting()
+        if let openQuestion, NSApp.modalWindow === openQuestion.window { NSApp.abortModal() }
     }
 
     /// For a dialog that can appear while the person types in another app: a
@@ -103,7 +122,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
     /// Installing closes the app through Sparkle's own quit, which asks
     /// nothing. So the app's Quit question about unsaved work comes first;
     /// "keep" leaves the update for later.
-    private func installIfChosen(_ chosen: Bool, _ reply: @escaping (SPUUserUpdateChoice) -> Void) {
+    private func installIfChosen(_ chosen: Bool, _ reply: @escaping @MainActor (SPUUserUpdateChoice) -> Void) {
         guard chosen else { return reply(.dismiss) }
         confirmQuit { [log] mayQuit in
             if !mayQuit { log("update.install-kept", "reason=unsaved-work") }
@@ -117,12 +136,14 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
         let nsError = error as NSError
+        endQuestions()
         show(UpdateNotice.classify(nsError, userInitiated: true), error: nsError, then: acknowledgement)
         userInitiated = false
     }
 
     func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         let nsError = error as NSError
+        endQuestions()
         progress.close()
         let notice = UpdateNotice.classify(nsError, userInitiated: userInitiated)
         log("update.error", "notice=\(notice) " + UpdateDetails.text(for: nsError).replacingOccurrences(of: "\n", with: " | "))
@@ -152,6 +173,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         progress.close()
+        let reply = moment.untilDropped(reply)
         moment.run { [self] in
             let alert = NSAlert()
             alert.messageText = "The update is ready."
@@ -160,7 +182,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
             alert.addButton(withTitle: "Install When I Quit")
             Self.clearReturnKey(alert)
             NSApp.activate(ignoringOtherApps: true)
-            installIfChosen(alert.runModal() == .alertFirstButtonReturn, reply)
+            installIfChosen(ask(alert) == .alertFirstButtonReturn, reply)
         }
     }
 
@@ -173,7 +195,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
     }
 
     func dismissUpdateInstallation() {
-        moment.dropWaiting()
+        endQuestions()
         progress.close()
         userInitiated = false
     }

@@ -13,6 +13,7 @@ public final class QuietMoment {
     private let retryEvery: TimeInterval
     private var waiting: [@MainActor () -> Void] = []
     private var retry: Timer?
+    private var round = 0
 
     public init(retryEvery: TimeInterval = 1, isBusy: @escaping @MainActor () -> Bool) {
         self.retryEvery = retryEvery
@@ -24,8 +25,22 @@ public final class QuietMoment {
         schedule()
     }
 
-    /// Drops what hasn't started yet.
-    public func dropWaiting() { waiting = [] }
+    /// Drops what hasn't started yet, and every answer still to come
+    /// through `untilDropped`.
+    public func dropWaiting() {
+        waiting = []
+        round += 1
+    }
+
+    /// `answer`, until the next `dropWaiting`; after that it does nothing.
+    /// For a question whose update can end while it is still open.
+    public func untilDropped<Choice>(_ answer: @escaping (Choice) -> Void) -> @MainActor (Choice) -> Void {
+        let asked = round
+        return { [weak self] choice in
+            guard let self, self.round == asked else { return }
+            answer(choice)
+        }
+    }
 
     private func schedule() {
         RunLoop.main.perform(inModes: [.default]) { [weak self] in

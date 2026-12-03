@@ -11974,10 +11974,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Before the updater closes the app: the menu Quit's question about
-    /// unsaved Desk work, when there is any.
+    /// unsaved Desk work, when there is any. A locked Desk is asked about
+    /// too: it can still keep dictated words that closing drops.
     @MainActor
     private func confirmUpdaterQuit(_ answer: @escaping @MainActor (Bool) -> Void) {
-        guard let session = deskSessionStorage, session.isOpen else { return answer(true) }
+        guard let session = deskSessionStorage else { return answer(true) }
         DeskTermination.quitAfterAsking(
             session: session,
             confirmLosingChanges: { [weak self] reason in self?.confirmQuitLosingDeskChanges(reason) ?? false },

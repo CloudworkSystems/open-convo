@@ -293,6 +293,19 @@ final class QuietMomentTests: XCTestCase {
         spin()
         XCTAssertEqual(ran, [2])
     }
+
+    /// An update that ended while its question was open gets no answer.
+    @MainActor
+    func testAnAnswerAfterTheUpdateEndedIsDropped() {
+        let moment = QuietMoment { false }
+        var answers: [String] = []
+        let old = moment.untilDropped { answers.append($0) }
+        old("before")
+        moment.dropWaiting()
+        old("late")
+        moment.untilDropped { answers.append($0) }("next")
+        XCTAssertEqual(answers, ["before", "next"])
+    }
 }
 
 final class UpdateQuestionTests: XCTestCase {
