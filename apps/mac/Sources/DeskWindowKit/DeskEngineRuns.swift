@@ -136,8 +136,7 @@ public enum DeskEngineRunsWording {
         case "waiting", "awaiting-approval": return "waiting for approval"
         case "shipped": return "finished"
         case "skipped": return "skipped"
-        case nil, "": return "unknown"
-        default: return status ?? "unknown"
+        default: return "unknown"
         }
     }
 
@@ -150,36 +149,53 @@ public enum DeskEngineRunsWording {
                 : "\(run.stepsPassed) of \(run.stepsTotal) steps passed")
         }
         if let started = run.startedAt { parts.append(time(started)) }
-        return "\(run.title ?? untitled)\n\(parts.joined(separator: " · "))"
+        return "\(name(run.title, or: untitled))\n\(parts.joined(separator: " · "))"
     }
 
-    /// One job's steps, as text.
+    /// One job's steps, as text: each step and check with its pass or fail,
+    /// in this screen's own words. The engine's free text about a failure
+    /// (a job's `failure`, a step's `error`, a check's `note`) is never
+    /// shown: it can hold a raw tool error or a command's output, and the
+    /// plan promises neither appears here.
     public static func detail(_ detail: DeskEngineRunDetail, time: (Date) -> String) -> String {
         let run = detail.run
-        var lines = [run.title ?? untitled]
+        var lines = [name(run.title, or: untitled)]
         var head = [status(run.status)]
-        if let kind = run.kind, !kind.isEmpty { head.append(kind) }
         if let started = run.startedAt { head.append("started \(time(started))") }
         if let ended = run.endedAt { head.append("ended \(time(ended))") }
         lines.append(head.joined(separator: " · "))
-        if let failure = run.failure, !failure.isEmpty { lines.append("Why it failed: \(failure)") }
         lines.append("")
         if detail.steps.isEmpty { lines.append("This job has no steps yet.") }
         for (index, step) in detail.steps.enumerated() {
-            var line = "\(index + 1). \(step.name ?? "step"): \(status(step.status))"
-            if let error = step.error, !error.isEmpty { line += " (\(error))" }
-            lines.append(line)
+            lines.append("\(index + 1). \(name(step.name, or: "step")): \(status(step.status))")
             for check in step.checks {
-                var text = "    \(check.ok ? "ok" : "not ok"): \(check.item ?? "check")"
-                if let note = check.note, !note.isEmpty { text += ", \(note)" }
-                lines.append(text)
+                lines.append("    \(check.ok ? "ok" : "not ok"): \(name(check.item, or: "check"))")
             }
+        }
+        if detail.steps.contains(where: { isFailure($0.status) }) || isFailure(run.status) {
+            lines.append("")
+            lines.append(whyNote)
         }
         if detail.truncated {
             lines.append("")
             lines.append(detailTruncated)
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Where the reasons are, since this screen doesn't show them.
+    public static let whyNote = "This screen shows which steps passed, not why one failed. "
+        + "For the reason, read the job with the engine's own trace command."
+
+    static func isFailure(_ status: String?) -> Bool {
+        status == "fail" || status == "failed"
+    }
+
+    /// A step's or check's name on one line, clipped: a name, never a message.
+    static func name(_ text: String?, or fallback: String) -> String {
+        guard let first = text?.split(whereSeparator: \.isNewline).first.map(String.init)?
+            .trimmingCharacters(in: .whitespaces), !first.isEmpty else { return fallback }
+        return first.count > 80 ? String(first.prefix(79)) + "…" : first
     }
 }
 

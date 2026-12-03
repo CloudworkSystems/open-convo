@@ -62,13 +62,14 @@ final class DeskEngineRunsTests: XCTestCase {
         let text = DeskEngineRunsWording.detail(try! XCTUnwrap(model.detail), time: { _ in "3:42 PM" })
         XCTAssertEqual(text, """
             Write an invented greeting file
-            failed · plan-build · started 3:42 PM
-            Why it failed: build gate failed
+            failed · started 3:42 PM
 
             1. plan: passed
-                ok: steps, 1 step
-            2. build: failed (corrections exhausted)
-                not ok: greeting.txt, missing on disk
+                ok: steps
+            2. build: failed
+                not ok: greeting.txt
+
+            This screen shows which steps passed, not why one failed. For the reason, read the job with the engine's own trace command.
             """)
         XCTAssertEqual(DeskEngineRunsWording.row(InventedRuns.failed, time: { _ in "3:42 PM" }),
                        "Write an invented greeting file\nfailed · 1 of 2 steps passed, 1 failed · 3:42 PM")
@@ -144,6 +145,26 @@ final class DeskEngineRunsTests: XCTestCase {
         XCTAssertNil(model.selectedID)
     }
 
+    func testTheEnginesFreeTextAboutAFailureIsNeverShown() {
+        // Raw tool errors and command output, wherever the engine might put them.
+        let raw = "SQLITE_CANTOPEN: unable to open database file\n    at node:internal/process:42\nENOENT npm ERR! code 1"
+        let run = DeskEngineRun(id: "invented-raw", title: "An invented job\n\(raw)", kind: raw, status: raw, failure: raw,
+                                stepsTotal: 1, stepsFailed: 1)
+        let detail = DeskEngineRunDetail(run: run, steps: [
+            DeskEngineStep(name: "test\n\(raw)", status: "fail", error: raw,
+                           checks: [DeskEngineCheckItem(item: "npm test\n\(raw)", ok: false, note: raw)])
+        ])
+        let shown = DeskEngineRunsWording.detail(detail, time: { _ in "" }) + "\n" + DeskEngineRunsWording.row(run, time: { _ in "" })
+        for word in ["SQLITE", "ENOENT", "node:internal", "npm ERR"] {
+            XCTAssertFalse(shown.contains(word), "\(word) reached the screen: \(shown)")
+        }
+        XCTAssertTrue(shown.contains("1. test: failed"))
+        XCTAssertTrue(shown.contains("not ok: npm test"))
+        XCTAssertTrue(shown.contains("unknown"), "an unknown status word is not passed through")
+        XCTAssertTrue(shown.contains(DeskEngineRunsWording.whyNote))
+        XCTAssertEqual(DeskEngineRunsWording.name(String(repeating: "n", count: 200), or: "step").count, 80)
+    }
+
     func testTheWordsArePlain() {
         let fixed = [DeskEngineRunsWording.emptyTitle, DeskEngineRunsWording.emptyDetail, DeskEngineRunsWording.inventedCaveat,
                      DeskEngineRunsWording.staleLine, DeskEngineRunsWording.notRunningEmpty, DeskEngineRunsWording.couldNotAnswer,
@@ -175,7 +196,7 @@ final class DeskEngineRunsTests: XCTestCase {
 
         await window.model.select("invented-run-1")
         XCTAssertEqual(window.table.selectedRow, 1)
-        XCTAssertTrue(window.detailText.string.contains("2. build: failed (corrections exhausted)"))
+        XCTAssertTrue(window.detailText.string.contains("2. build: failed"))
         XCTAssertFalse(window.detailText.isEditable)
 
         // A refresh that changes nothing keeps what the owner highlighted.

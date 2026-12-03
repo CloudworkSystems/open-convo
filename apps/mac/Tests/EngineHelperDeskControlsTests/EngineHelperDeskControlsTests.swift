@@ -101,7 +101,8 @@ struct EngineHelperDeskControlsTests {
         let shown = DeskEngineRunsWording.detail(DeskEngineRunDetail(run: C.run(detail.run), steps: steps, truncated: detail.truncated),
                                                  time: { _ in "" })
         #expect(!shown.contains("MUST-NOT-APPEAR"))
-        #expect(shown.contains("2. build: failed (corrections exhausted)"))
+        #expect(shown.contains("2. build: failed"))
+        #expect(!shown.contains("corrections exhausted") && !shown.contains("missing on disk"), "the engine's free text isn't shown")
     }
 
     @Test("Each way the engine gives no answer maps to what the screen says")
