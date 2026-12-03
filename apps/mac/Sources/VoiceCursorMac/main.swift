@@ -13,6 +13,7 @@ import ArchiveProtection
 import CalendarReader
 import CorrectionMemory
 import DeskWindowKit
+import EngineHelperAppWiring
 import ParticipantAppWiring
 import TrueConvoIdentity
 import VoiceCursorCore
@@ -9009,6 +9010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // The Claude Code adapter's PR 4b: True Convo Test's Claude entry, made
     // at launch (nil in the real app).
     private var claudeConversation: ClaudeConversation?
+    /// The engine join (docs/plans/engine-join-runs.md): True Convo Test only; nil in the real app.
+    private var engineJoin: EngineJoin?
     // The calendar reader (docs/plans/calendar-through-the-mac.md). Nothing
     // asks for calendar access until the Desk's calendar views use it.
     private lazy var calendarReader = CalendarReader(store: EventKitCalendarStore())
@@ -9098,6 +9101,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard deskBundle != nil, let paths = DeskPaths.standard(identity: AppIdentity.current) else { return }
             claudeConversation = ClaudeConversation.make(for: AppIdentity.current, paths: paths,
                                                          executable: Bundle.main.executableURL, log: { RunLog.write($0, $1) })
+            // The engine join's pull request 6: the engine's read-only helper,
+            // started once at launch with no network. True Convo Test only;
+            // nil in the real app, where nothing is started or shown.
+            engineJoin = EngineJoin.make(for: AppIdentity.current, paths: paths, executable: Bundle.main.executableURL,
+                                         defaults: UserDefaults(suiteName: AppIdentity.current.settingsDomain) ?? .standard,
+                                         log: { RunLog.write($0, $1) })
+            engineJoin?.start()
         }
         rememberCursorTarget(NSWorkspace.shared.frontmostApplication)
         workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -9305,6 +9315,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         TextInjector.externalLivePreviewGuardHandler = nil
         // Section 17: a paid-usage confirmation under way is abandoned.
         onMainThread(()) { claudeConversation?.appWillQuit() }
+        // The engine helper is told goodbye (at most 3 s); the supervisor
+        // ends it if it isn't gone by then.
+        engineJoin?.sayGoodbyeAtQuit()
     }
 
     /// No Desk opened in this run: `.terminateNow`, exactly as before. With a
@@ -11491,6 +11504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The Claude Code adapter's PR 4b: the paid-usage and Anthropic
             // approval screens, in True Convo Test only (nil in the real app).
             windowController = DeskWindowController(session: session, verifier: MacOwnerVerifier(), log: { RunLog.write($0, $1) },
+                                                    engineStatus: engineJoin?.controls, engineRuns: engineJoin?.controls,
                                                     paidUsage: claudeConversation?.paidUsage,
                                                     hostApproval: claudeConversation?.hostApproval(for: session))
             // Clicking into the Desk during an outside dictation is input

@@ -266,10 +266,11 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
 
     public init(session: DeskSession, verifier: DeskUnlockVerifier, prompt: DeskUnsavedWorkPrompting? = nil,
-                log: @escaping DeskSession.Log = { _, _ in }, paidUsage: DeskPaidUsageControlling? = nil,
+                log: @escaping DeskSession.Log = { _, _ in },
+                engineStatus: DeskEngineStatusControlling? = nil, engineRuns: DeskEngineRunsProviding? = nil,
+                paidUsage: DeskPaidUsageControlling? = nil,
                 statement: DeskPaidUsageStatementPrompting? = nil, recoveryPrompt: DeskRecoveryKeyPrompting? = nil,
-                hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil,
-                engineStatus: DeskEngineStatusControlling? = nil, engineRuns: DeskEngineRunsProviding? = nil) {
+                hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil) {
         self.engineStatus = engineStatus
         // The Runs screen opens from the status line, so it needs one.
         self.engineRuns = engineStatus == nil ? nil : engineRuns

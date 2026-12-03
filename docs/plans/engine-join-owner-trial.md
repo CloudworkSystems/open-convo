@@ -1,0 +1,132 @@
+# Engine Join: The Owner's Trial
+
+Status: Approved (Dec 2, 2026): written for pull request 6 of
+[engine-join-runs.md](engine-join-runs.md), whose "Owner Trial Outline" it
+spells out; not run yet.
+
+Builder: the Claude building session from the CONVO-CORE project. Reviewers:
+Codex, plus the independent review. Finish line: every check below passes on
+a True Convo Test build from `main`, with the results written into this
+file, and STATUS.md marks the engine join's slices 1 and 2 done.
+
+Use **invented work only**. The job diary Test reads is a plain file, so
+nothing private goes into a job's title. Test never reads the engine's real
+diary (`~/.tca/trace.db`): it refuses to start if pointed at it.
+
+## What Leaves The Mac
+
+Nothing. The helper runs with its network blocked and only reads the test
+diary. The one job you run in check 3 uses the engine's free echo worker,
+which makes no request to any AI service.
+
+## Before You Start (Once)
+
+Each line is one Terminal command. Press Return after each.
+
+1. Build the engine's helper. It prints nothing when it works.
+
+   ```bash
+   cd ~/CONVO-CORE/tca/bridge && npm run build
+   ```
+
+2. Make the folder for the test diary. It prints nothing.
+
+   ```bash
+   mkdir -p ~/.tca/test
+   ```
+
+3. Tell True Convo Test where Node is. It prints nothing.
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperNode "$(command -v node)"
+   ```
+
+4. Tell it where the helper is. It prints nothing.
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperScript "$HOME/CONVO-CORE/tca/bridge/dist/helper/main.js"
+   ```
+
+5. Tell it where the test diary is. It prints nothing.
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperLogbook "$HOME/.tca/test/trace.db"
+   ```
+
+6. Quit True Convo Test if it is open, and open it again. Open the Desk.
+
+## The Checks
+
+1. **Running.** The Desk window has a line reading "Engine: running" with a
+   version in brackets.
+2. **Nothing left behind.** Open Activity Monitor and search for `main.js`.
+   One `node` process shows while Test runs. Then, three times: quit Test
+   from its menu, quit with Command-Q, and force quit it from Activity
+   Monitor, reopening Test in between. Each time the `node` process is gone
+   within ten seconds.
+3. **A job shows up.** Press "Runs…" on the Engine line. With no jobs yet it
+   reads "No jobs have run yet". Then run one invented job into the test
+   diary (one command; it takes a few seconds and ends at a step that waits
+   for approval, which is fine):
+
+   ```bash
+   cd ~/CONVO-CORE/tca/bridge && mkdir -p /tmp/invented-job && TCA_TRACE_DB="$HOME/.tca/test/trace.db" ./node_modules/.bin/tsx scripts/recipe.mts scout "Look around this invented folder" --workdir /tmp/invented-job --lane muse-echo
+   ```
+
+   Within a few seconds the job appears in the Runs window. Click it: its
+   steps show, each with passed or failed. No prompt, reply or command
+   output appears anywhere.
+4. **The real diary is refused.** Run this, then press Retry on the Engine
+   line after quitting and reopening Test:
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperLogbook "$HOME/.tca/trace.db"
+   ```
+
+   The line reads "Engine: not started, set a test logbook", and no `node`
+   process starts. Put the test diary back with step 5 of "Before You
+   Start", then press Retry: the line reads running again.
+5. **Not found.** Set a wrong helper path, then press Retry after the engine
+   is stopped (force quit the `node` process in Activity Monitor first):
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperScript "/tmp/invented-missing/main.js"
+   ```
+
+   The line reads "Engine: not found" with that path. Put the right path
+   back with step 4 of "Before You Start" and press Retry.
+6. **Stopped, old list kept.** With the Runs window open and a job showing,
+   force quit the `node` process in Activity Monitor. The line reads
+   "Engine: stopped". The Runs window keeps its list and says it is from
+   earlier. Nothing restarts by itself. Press Retry, then Refresh: the
+   line reads running and the note goes.
+7. **Empty.** Point the diary at a file that doesn't exist yet, quit and
+   reopen Test, and open Runs:
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperLogbook "$HOME/.tca/test/empty.db"
+   ```
+
+   It reads "No jobs have run yet", with one sentence on what a job is. Put
+   the test diary back with step 5 of "Before You Start".
+8. **Stuck.** Make the helper stop answering, then quit and reopen Test:
+
+   ```bash
+   defaults write com.trueconvo.voice-cursor.test EngineHelperStopAnswering -bool true
+   ```
+
+   After about five seconds the line reads "Engine: stopped", and no `node`
+   process is left. Then switch it back and press Retry:
+
+   ```bash
+   defaults delete com.trueconvo.voice-cursor.test EngineHelperStopAnswering
+   ```
+9. **Plain words.** None of the lines above showed a raw error.
+10. **The real app is unchanged.** Open the real True Convo: its Desk window
+    has no Engine line and no Runs button, and no `node` process starts.
+
+## Results
+
+Not run yet.
+
+— Claude, CONVO-CORE project, thread "Join slices 1 and 2"
