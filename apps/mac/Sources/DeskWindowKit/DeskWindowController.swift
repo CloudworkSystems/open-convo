@@ -257,15 +257,23 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     let engineStatusLine = NSTextField(wrappingLabelWithString: "")
     let engineStatusDetail = NSTextField(wrappingLabelWithString: "")
     let engineRetryButton = NSButton(title: DeskEngineStatusWording.retryButton, target: nil, action: nil)
+    /// The Runs screen (pull request 5), only with `engineRuns`: a button on
+    /// the status line that opens its window. Read-only.
+    let engineRuns: DeskEngineRunsProviding?
+    let engineRunsButton = NSButton(title: DeskEngineRunsWording.openButton, target: nil, action: nil)
+    private(set) var engineRunsWindow: DeskEngineRunsWindowController?
     /// Formats a confirmation's time for the state line (local, short).
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
 
     public init(session: DeskSession, verifier: DeskUnlockVerifier, prompt: DeskUnsavedWorkPrompting? = nil,
-                log: @escaping DeskSession.Log = { _, _ in }, paidUsage: DeskPaidUsageControlling? = nil,
+                log: @escaping DeskSession.Log = { _, _ in },
+                engineStatus: DeskEngineStatusControlling? = nil, engineRuns: DeskEngineRunsProviding? = nil,
+                paidUsage: DeskPaidUsageControlling? = nil,
                 statement: DeskPaidUsageStatementPrompting? = nil, recoveryPrompt: DeskRecoveryKeyPrompting? = nil,
-                hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil,
-                engineStatus: DeskEngineStatusControlling? = nil) {
+                hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil) {
         self.engineStatus = engineStatus
+        // The Runs screen opens from the status line, so it needs one.
+        self.engineRuns = engineStatus == nil ? nil : engineRuns
         self.session = session
         self.recoveryPrompt = recoveryPrompt ?? SheetRecoveryKeyPrompt()
         self.verifier = verifier
@@ -632,6 +640,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         statement?.dismiss()
         approvalStatement?.dismiss()
         paidUsage?.abandonPendingConfirmation()
+        closeEngineRuns()
         await session.close()
         closingNow = true
         window?.close()
@@ -829,7 +838,15 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         texts.alignment = .leading
         texts.spacing = 2
         texts.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [texts, engineRetryButton])
+        var views: [NSView] = [texts, engineRetryButton]
+        if engineRuns != nil {
+            engineRunsButton.target = self
+            engineRunsButton.action = #selector(engineRunsPressed(_:))
+            engineRunsButton.bezelStyle = .rounded
+            engineRunsButton.setContentHuggingPriority(.required, for: .horizontal)
+            views.append(engineRunsButton)
+        }
+        let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
         row.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 6, right: 12)
@@ -846,6 +863,26 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         engineStatusDetail.isHidden = detail == nil
         engineRetryButton.isHidden = !DeskEngineStatusWording.offersRetry(state)
         engineRetryButton.isEnabled = !engineStatus.isRetrying
+    }
+
+    @objc func engineRunsPressed(_ sender: Any?) {
+        openEngineRuns()
+    }
+
+    /// Opens the Runs window (one per Desk window), or brings it forward.
+    @discardableResult
+    func openEngineRuns() -> DeskEngineRunsWindowController? {
+        guard let engineRuns else { return nil }
+        let runs = engineRunsWindow ?? DeskEngineRunsWindowController(provider: engineRuns)
+        engineRunsWindow = runs
+        runs.open()
+        return runs
+    }
+
+    /// The Desk window closing, or quit: the Runs window goes with it.
+    func closeEngineRuns() {
+        engineRunsWindow?.shutDown()
+        engineRunsWindow = nil
     }
 
     @objc func engineRetryPressed(_ sender: Any?) {
