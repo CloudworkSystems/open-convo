@@ -82,9 +82,10 @@ chats only). Scope:
   engine's own side is built in its repository; the owner lifted the wait on
   November 29. The contract and its 20 shared cases are merged (#335), and so
   are the supervisor's helper launch and the helper's client, with its kill
-  proof (#337), and the status line (#343). The Runs screen is in review
-  (pull request 5 of the plan); switching both on in True Convo Test
-  follows. Nothing is linked into the app yet.
+  proof (#337), the status line (#343) and the Runs screen (#344).
+  Switching both on in True Convo Test is in review (pull request 6 of the
+  plan); the owner's trial
+  ([checklist](docs/plans/engine-join-owner-trial.md)) follows.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 

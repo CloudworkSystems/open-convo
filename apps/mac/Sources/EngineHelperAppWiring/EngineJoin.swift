@@ -1,0 +1,128 @@
+import DeskWindowKit
+import EngineHelperClient
+import EngineHelperDeskControls
+import Foundation
+import ParticipantProcess
+import TrueConvoIdentity
+
+/// The engine join as the app wires it (docs/plans/engine-join-runs.md, pull
+/// request 6): True Convo Test's engine helper, its status line and its Runs
+/// screen. The real app gets none of this (`make` answers nil), so its Desk
+/// window is unchanged and no helper is ever started.
+///
+/// Made once per launch. The helper is started once, at launch, and after
+/// that only by the owner's Retry. On quit it is told goodbye; if the app is
+/// killed instead, the supervisor ends it.
+@MainActor
+public final class EngineJoin {
+    /// Where the owner sets the helper, in True Convo Test's own settings
+    /// (its defaults domain). Nothing is searched for: unset means off.
+    public enum SettingsKey {
+        /// Node's absolute path.
+        public static let node = "EngineHelperNode"
+        /// The helper's entry file, absolute (the engine's `dist/helper/main.js`).
+        public static let helper = "EngineHelperScript"
+        /// A logbook of invented jobs, absolute; never the engine's real one.
+        public static let logbook = "EngineHelperLogbook"
+        /// Owner trial only: start the helper so it never answers.
+        public static let stopAnswering = "EngineHelperStopAnswering"
+    }
+
+    /// The window's status line and the Runs screen's jobs.
+    public let controls: EngineHelperDeskControls
+    private let connection: EngineHelperConnection
+    private let log: @Sendable (_ event: String, _ detail: String) -> Void
+
+    init(connection: EngineHelperConnection, log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
+        self.connection = connection
+        self.log = log
+        controls = EngineHelperDeskControls(connection: connection)
+    }
+
+    /// Whether the join is on for `identity`: the test copy only.
+    nonisolated static func turnsOn(for identity: AppIdentity) -> Bool {
+        identity.kind == .test && identity.bundleIdentifier == AppIdentity.testBundleIdentifier
+    }
+
+    /// The settings as they are now. Read at every start, so a corrected
+    /// setting is used by the next Retry.
+    nonisolated static func settings(from defaults: UserDefaults) -> EngineHelperSettings {
+        func path(_ key: String) -> String {
+            (defaults.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return EngineHelperSettings(nodePath: path(SettingsKey.node), helperPath: path(SettingsKey.helper),
+                                    logbookPath: path(SettingsKey.logbook),
+                                    stopAnswering: defaults.bool(forKey: SettingsKey.stopAnswering))
+    }
+
+    /// True Convo Test's engine join; nil for every other identity, the real
+    /// app included. Nil too when the private folder the helper starts in
+    /// cannot be made, under the Desk's own invented-data folder (`paths`).
+    /// The supervisor is the one bundled beside `executable`. `defaults` is
+    /// True Convo Test's settings domain.
+    public static func make(for identity: AppIdentity, paths: DeskPaths, executable: URL?, defaults: UserDefaults,
+                            log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) -> EngineJoin? {
+        guard turnsOn(for: identity) else { return nil }
+        guard let executable else {
+            log("engine.wiring.off", "reason=no-executable")
+            return nil
+        }
+        let parent: ParticipantsParent
+        do {
+            parent = try ParticipantsFolder.prepare(in: try paths.prepareBase())
+        } catch {
+            log("engine.wiring.off", "reason=work-folder")
+            return nil
+        }
+        let box = DefaultsBox(defaults)
+        let connection = EngineHelperConnection(currentSettings: { EngineJoin.settings(from: box.defaults) },
+                                                supervisorPath: ParticipantSupervisorLocation.besides(executable: executable),
+                                                workParent: parent.url)
+        log("engine.wiring.on", "")
+        return EngineJoin(connection: connection, log: log)
+    }
+
+    /// The one start made without the owner asking, at launch. Returns at
+    /// once; the status line follows the result.
+    public func start() {
+        let controls = self.controls
+        let log = self.log
+        Task {
+            await controls.start()
+            log("engine.start", "state=\(Self.logName(controls.state))")
+        }
+    }
+
+    /// The app's quit: says goodbye to the helper and waits, at most
+    /// `seconds`, for it to be gone. If it isn't by then, or the app is
+    /// killed instead of quitting, the supervisor ends it within seconds of
+    /// the app's exit (the kill proof).
+    public nonisolated func appWillQuit(waitingUpTo seconds: Double = 3) {
+        let done = DispatchSemaphore(value: 0)
+        let connection = self.connection
+        Task.detached {
+            await connection.stop()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + seconds)
+    }
+
+    /// A fixed word per state for the log: never a path or a version string.
+    nonisolated static func logName(_ state: DeskEngineState) -> String {
+        switch state {
+        case .notStarted: return "not-started"
+        case .notSet: return "not-set"
+        case .notFound: return "not-found"
+        case .starting: return "starting"
+        case .running: return "running"
+        case .versionMismatch: return "version-mismatch"
+        case .stopped: return "stopped"
+        }
+    }
+}
+
+/// `UserDefaults` is safe to read from any thread; this says so to the compiler.
+private final class DefaultsBox: @unchecked Sendable {
+    let defaults: UserDefaults
+    init(_ defaults: UserDefaults) { self.defaults = defaults }
+}

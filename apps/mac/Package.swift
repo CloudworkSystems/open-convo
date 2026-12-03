@@ -210,6 +210,18 @@ let package = Package(
             name: "EngineHelperDeskControlsTests",
             dependencies: ["EngineHelperDeskControls", "EngineHelperClient", "DeskWindowKit"]
         ),
+        // The plan's pull request 6: the engine join as the app wires it, in
+        // True Convo Test only (nil for the real app).
+        .target(
+            name: "EngineHelperAppWiring",
+            dependencies: ["DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "ParticipantProcess",
+                           "TrueConvoIdentity"]
+        ),
+        .testTarget(
+            name: "EngineHelperAppWiringTests",
+            dependencies: ["EngineHelperAppWiring", "EngineHelperClient", "EngineHelperDeskControls", "DeskWindowKit",
+                           "TrueConvoIdentity"]
+        ),
         // Test-only, never bundled: plays the app so the kill proof can SIGKILL it.
         .executableTarget(
             name: "EngineHelperTestHost",
@@ -267,7 +279,7 @@ let package = Package(
         .executableTarget(
             name: "VoiceCursorMac",
             dependencies: ["VoiceCursorCore", "CorrectionMemory", "ArchiveProtection", "DeskHost", "DeskHostWebKit", "DeskWindowKit", "TrueConvoIdentity",
-                           "ParticipantAppWiring", "CalendarReader"]
+                           "ParticipantAppWiring", "CalendarReader", "EngineHelperAppWiring"]
         ),
         .executableTarget(
             name: "VoiceCursorPolicyCheck",
