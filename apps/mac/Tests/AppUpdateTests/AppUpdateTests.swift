@@ -240,6 +240,61 @@ final class AppReplacementTests: XCTestCase {
     }
 }
 
+final class QuietMomentTests: XCTestCase {
+    @MainActor
+    private func spin(_ seconds: TimeInterval = 0.2) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
+
+    /// The trap this avoids: a loop nested in a main-queue job runs no other
+    /// main-queue work. One nested in this block does.
+    @MainActor
+    func testMainQueueWorkKeepsRunningWhileADialogWaits() {
+        let moment = QuietMoment { false }
+        var ranInside = false
+        var sawIt = false
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                moment.run {
+                    DispatchQueue.main.async { ranInside = true }
+                    self.spin()
+                    sawIt = ranInside
+                }
+            }
+        }
+        spin(0.6)
+        XCTAssertTrue(sawIt)
+    }
+
+    @MainActor
+    func testWaitsWhileBusyThenRunsInOrder() {
+        var busy = true
+        var ran: [Int] = []
+        let moment = QuietMoment(retryEvery: 0.02) { busy }
+        moment.run { ran.append(1) }
+        moment.run { ran.append(2) }
+        spin()
+        XCTAssertEqual(ran, [])
+        busy = false
+        spin()
+        XCTAssertEqual(ran, [1, 2])
+    }
+
+    @MainActor
+    func testDroppedWorkNeverRuns() {
+        var busy = true
+        var ran: [Int] = []
+        let moment = QuietMoment(retryEvery: 0.02) { busy }
+        moment.run { ran.append(1) }
+        spin(0.05)
+        moment.dropWaiting()
+        busy = false
+        spin()
+        XCTAssertEqual(ran, [])
+        moment.run { ran.append(2) }
+        spin()
+        XCTAssertEqual(ran, [2])
+    }
+}
+
 final class UpdateQuestionTests: XCTestCase {
     func testAskedOnlyOnce() {
         XCTAssertTrue(UpdateQuestion.needsAsking(storedChoice: nil))

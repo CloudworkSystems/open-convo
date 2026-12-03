@@ -9128,7 +9128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // "Check for Updates…" goes above the separator before Quit.
         let updateMenu = statusItem?.menu
         appUpdater = AppUpdater.start(identity: AppIdentity.current, menu: updateMenu,
-                                      at: updateMenu.map { max($0.numberOfItems - 2, 0) }, log: { RunLog.write($0, $1) })
+                                      at: updateMenu.map { max($0.numberOfItems - 2, 0) }, log: { RunLog.write($0, $1) },
+                                      isBusy: { [weak self] in self?.controller.isBusy ?? false },
+                                      confirmQuit: { [weak self] answer in self?.confirmUpdaterQuit(answer) })
         DispatchQueue.main.async { [weak self] in self?.refreshArchiveMenuItems() }
         controller.onStatus = { [weak self] text in
             DispatchQueue.main.async {
@@ -11969,6 +11971,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         quitNow()
+    }
+
+    /// Before the updater closes the app: the menu Quit's question about
+    /// unsaved Desk work, when there is any.
+    @MainActor
+    private func confirmUpdaterQuit(_ answer: @escaping @MainActor (Bool) -> Void) {
+        guard let session = deskSessionStorage, session.isOpen else { return answer(true) }
+        DeskTermination.quitAfterAsking(
+            session: session,
+            confirmLosingChanges: { [weak self] reason in self?.confirmQuitLosingDeskChanges(reason) ?? false },
+            kept: { reason in
+                RunLog.write("app.quit.kept", "reason=desk-\(reason.logName)")
+                answer(false)
+            },
+            quit: { answer(true) })
     }
 
     private func quitNow() {

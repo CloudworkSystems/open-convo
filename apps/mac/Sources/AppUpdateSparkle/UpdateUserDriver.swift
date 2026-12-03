@@ -9,16 +9,22 @@ import Sparkle
 ///   downloaded or installed until the person chooses Update Now.
 /// - The download shows a small progress window with Cancel.
 /// - Ready: "Install and Relaunch" or "Install When I Quit".
+/// - No dialog appears while something is being dictated (`QuietMoment`), and
+///   the app never closes for an update before the unsaved-work question.
 /// - Errors go through `UpdateNotice`: a refused update always says so, with
 ///   "Copy details"; anything else is quiet unless the person asked.
 @MainActor
 final class UpdateUserDriver: NSObject, SPUUserDriver {
     private let log: AppUpdater.Log
+    private let moment: QuietMoment
+    private let confirmQuit: AppUpdater.ConfirmQuit
     private var userInitiated = false
     private let progress = UpdateProgressWindow()
 
-    init(log: @escaping AppUpdater.Log) {
+    init(log: @escaping AppUpdater.Log, isBusy: @escaping @MainActor () -> Bool, confirmQuit: @escaping AppUpdater.ConfirmQuit) {
         self.log = log
+        self.moment = QuietMoment(isBusy: isBusy)
+        self.confirmQuit = confirmQuit
         super.init()
     }
 
@@ -30,14 +36,16 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
         // Normally never called: the app asks its own question first.
-        let alert = NSAlert()
-        alert.messageText = UpdateQuestion.title
-        alert.informativeText = UpdateQuestion.message
-        alert.addButton(withTitle: UpdateQuestion.yesButton)
-        alert.addButton(withTitle: UpdateQuestion.noButton)
-        NSApp.activate(ignoringOtherApps: true)
-        let yes = alert.runModal() == .alertFirstButtonReturn
-        reply(SUUpdatePermissionResponse(automaticUpdateChecks: yes, sendSystemProfile: false))
+        moment.run {
+            let alert = NSAlert()
+            alert.messageText = UpdateQuestion.title
+            alert.informativeText = UpdateQuestion.message
+            alert.addButton(withTitle: UpdateQuestion.yesButton)
+            alert.addButton(withTitle: UpdateQuestion.noButton)
+            NSApp.activate(ignoringOtherApps: true)
+            let yes = alert.runModal() == .alertFirstButtonReturn
+            reply(SUUpdatePermissionResponse(automaticUpdateChecks: yes, sendSystemProfile: false))
+        }
     }
 
     func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
@@ -46,36 +54,60 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
         let version = appcastItem.displayVersionString
-        log("update.found", "version=\(version) stage=\(state.stage.rawValue)")
-        let alert = NSAlert()
-        if appcastItem.isInformationOnlyUpdate {
+        let informationOnly = appcastItem.isInformationOnlyUpdate
+        let stage = state.stage
+        let asked = userInitiated
+        log("update.found", "version=\(version) stage=\(stage.rawValue)")
+        moment.run { [self] in
+            let alert = NSAlert()
+            if informationOnly {
+                alert.messageText = "True Convo \(version) is available."
+                alert.informativeText = "This version can't be installed from here."
+                alert.addButton(withTitle: "OK")
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+                reply(.dismiss)
+                return
+            }
+            if stage != .notDownloaded {
+                alert.messageText = "True Convo \(version) is ready to install."
+                alert.informativeText = "You have version \(currentVersion). True Convo will close and open again."
+                alert.addButton(withTitle: "Install and Relaunch")
+                alert.addButton(withTitle: "Later")
+                if !asked { Self.clearReturnKey(alert) }
+                NSApp.activate(ignoringOtherApps: true)
+                installIfChosen(alert.runModal() == .alertFirstButtonReturn, reply)
+                return
+            }
             alert.messageText = "True Convo \(version) is available."
-            alert.informativeText = "This version can't be installed from here."
-            alert.addButton(withTitle: "OK")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-            reply(.dismiss)
-            return
-        }
-        if state.stage != .notDownloaded {
-            alert.messageText = "True Convo \(version) is ready to install."
-            alert.informativeText = "You have version \(currentVersion). True Convo will close and open again."
-            alert.addButton(withTitle: "Install and Relaunch")
+            alert.informativeText = "You have version \(currentVersion). Update now? Your settings and Desk stay as they are."
+            alert.addButton(withTitle: "Update Now")
             alert.addButton(withTitle: "Later")
+            alert.addButton(withTitle: "Skip This Version")
+            if !asked { Self.clearReturnKey(alert) }
             NSApp.activate(ignoringOtherApps: true)
-            reply(alert.runModal() == .alertFirstButtonReturn ? .install : .dismiss)
-            return
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: reply(.install)
+            case .alertThirdButtonReturn: reply(.skip)
+            default: reply(.dismiss)
+            }
         }
-        alert.messageText = "True Convo \(version) is available."
-        alert.informativeText = "You have version \(currentVersion). Update now? Your settings and Desk stay as they are."
-        alert.addButton(withTitle: "Update Now")
-        alert.addButton(withTitle: "Later")
-        alert.addButton(withTitle: "Skip This Version")
-        NSApp.activate(ignoringOtherApps: true)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: reply(.install)
-        case .alertThirdButtonReturn: reply(.skip)
-        default: reply(.dismiss)
+    }
+
+    /// For a dialog that can appear while the person types in another app: a
+    /// Return meant for that app must not say yes.
+    private static func clearReturnKey(_ alert: NSAlert) {
+        alert.buttons.first?.keyEquivalent = ""
+    }
+
+    /// Installing closes the app through Sparkle's own quit, which asks
+    /// nothing. So the app's Quit question about unsaved work comes first;
+    /// "keep" leaves the update for later.
+    private func installIfChosen(_ chosen: Bool, _ reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        guard chosen else { return reply(.dismiss) }
+        confirmQuit { [log] mayQuit in
+            if !mayQuit { log("update.install-kept", "reason=unsaved-work") }
+            reply(mayQuit ? .install : .dismiss)
         }
     }
 
@@ -85,9 +117,8 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
         let nsError = error as NSError
-        show(UpdateNotice.classify(nsError, userInitiated: true), error: nsError)
+        show(UpdateNotice.classify(nsError, userInitiated: true), error: nsError, then: acknowledgement)
         userInitiated = false
-        acknowledgement()
     }
 
     func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
@@ -95,9 +126,8 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
         progress.close()
         let notice = UpdateNotice.classify(nsError, userInitiated: userInitiated)
         log("update.error", "notice=\(notice) " + UpdateDetails.text(for: nsError).replacingOccurrences(of: "\n", with: " | "))
-        show(notice, error: nsError)
+        show(notice, error: nsError, then: acknowledgement)
         userInitiated = false
-        acknowledgement()
     }
 
     func showDownloadInitiated(cancellation: @escaping () -> Void) {
@@ -122,13 +152,16 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         progress.close()
-        let alert = NSAlert()
-        alert.messageText = "The update is ready."
-        alert.informativeText = "Install it now? True Convo will close and open again."
-        alert.addButton(withTitle: "Install and Relaunch")
-        alert.addButton(withTitle: "Install When I Quit")
-        NSApp.activate(ignoringOtherApps: true)
-        reply(alert.runModal() == .alertFirstButtonReturn ? .install : .dismiss)
+        moment.run { [self] in
+            let alert = NSAlert()
+            alert.messageText = "The update is ready."
+            alert.informativeText = "Install it now? True Convo will close and open again."
+            alert.addButton(withTitle: "Install and Relaunch")
+            alert.addButton(withTitle: "Install When I Quit")
+            Self.clearReturnKey(alert)
+            NSApp.activate(ignoringOtherApps: true)
+            installIfChosen(alert.runModal() == .alertFirstButtonReturn, reply)
+        }
     }
 
     func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) {
@@ -140,6 +173,7 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
     }
 
     func dismissUpdateInstallation() {
+        moment.dropWaiting()
         progress.close()
         userInitiated = false
     }
@@ -148,17 +182,20 @@ final class UpdateUserDriver: NSObject, SPUUserDriver {
         progress.bringToFront()
     }
 
-    private func show(_ notice: UpdateNotice, error: NSError) {
-        guard let title = notice.title else { return }
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = notice.message ?? ""
-        alert.addButton(withTitle: "OK")
-        if notice.offersDetails { alert.addButton(withTitle: "Copy details") }
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(UpdateDetails.text(for: error), forType: .string)
+    private func show(_ notice: UpdateNotice, error: NSError, then done: @escaping () -> Void) {
+        guard let title = notice.title else { return done() }
+        moment.run {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = notice.message ?? ""
+            alert.addButton(withTitle: "OK")
+            if notice.offersDetails { alert.addButton(withTitle: "Copy details") }
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertSecondButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(UpdateDetails.text(for: error), forType: .string)
+            }
+            done()
         }
     }
 }
@@ -183,6 +220,8 @@ final class UpdateProgressWindow: NSObject {
         got = 0
         bar?.isIndeterminate = true
         bar?.startAnimation(nil)
+        // Already showing: a new step never takes the focus again.
+        guard panel?.isVisible != true else { return }
         panel?.center()
         bringToFront()
     }

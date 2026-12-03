@@ -15,16 +15,23 @@ import TrueConvoIdentity
 @MainActor
 public final class AppUpdater: NSObject, SPUUpdaterDelegate {
     public typealias Log = (_ event: String, _ detail: String) -> Void
+    /// Asks whether the app may close, the way its Quit does, and answers.
+    public typealias ConfirmQuit = @MainActor (_ answer: @escaping @MainActor (Bool) -> Void) -> Void
 
     private let bundle: Bundle
     private let log: Log
     private let driver: UpdateUserDriver
+    private let moment: QuietMoment
+    private let confirmQuit: ConfirmQuit
     private var updater: SPUUpdater?
     private var toggleItem: NSMenuItem?
 
     /// Starts the updater if the policy allows it, and puts "Check for
-    /// Updates…" in `menu` at `index` (or at the end).
-    public static func start(identity: AppIdentity, menu: NSMenu?, at index: Int?, log: @escaping Log) -> AppUpdater? {
+    /// Updates…" in `menu` at `index` (or at the end). No dialog appears while
+    /// `isBusy`, and `confirmQuit` is asked before the app closes to update
+    /// or move itself.
+    public static func start(identity: AppIdentity, menu: NSMenu?, at index: Int?, log: @escaping Log,
+                             isBusy: @escaping @MainActor () -> Bool, confirmQuit: @escaping ConfirmQuit) -> AppUpdater? {
         let bundle = Bundle.main
         let state = UpdatePolicy.state(
             info: bundle.infoDictionary ?? [:],
@@ -35,7 +42,7 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
             if case .off(let reason) = state { log("update.off", "reason=\(reason.rawValue)") }
             return nil
         }
-        let updater = AppUpdater(bundle: bundle, log: log)
+        let updater = AppUpdater(bundle: bundle, log: log, isBusy: isBusy, confirmQuit: confirmQuit)
         if let menu {
             let at = min(max(index ?? menu.numberOfItems, 0), menu.numberOfItems)
             let item = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
@@ -47,14 +54,16 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
             updater.toggleItem = toggle
             updater.refreshToggle()
         }
-        DispatchQueue.main.async { updater.begin(userInitiated: false) }
+        updater.moment.run { updater.begin(userInitiated: false) }
         return updater
     }
 
-    private init(bundle: Bundle, log: @escaping Log) {
+    private init(bundle: Bundle, log: @escaping Log, isBusy: @escaping @MainActor () -> Bool, confirmQuit: @escaping ConfirmQuit) {
         self.bundle = bundle
         self.log = log
-        self.driver = UpdateUserDriver(log: log)
+        self.driver = UpdateUserDriver(log: log, isBusy: isBusy, confirmQuit: confirmQuit)
+        self.moment = QuietMoment(isBusy: isBusy)
+        self.confirmQuit = confirmQuit
         super.init()
     }
 
@@ -68,7 +77,7 @@ public final class AppUpdater: NSObject, SPUUpdaterDelegate {
         let where_ = location
         guard where_ == .applications else {
             log("update.not-in-applications", "location=\(where_.rawValue)")
-            MoveToApplications.offer(bundle: bundle, location: where_, log: log)
+            MoveToApplications.offer(bundle: bundle, location: where_, log: log, confirmQuit: confirmQuit)
             return
         }
         let defaults = UserDefaults.standard

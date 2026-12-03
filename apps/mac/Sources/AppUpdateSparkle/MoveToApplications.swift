@@ -10,7 +10,7 @@ import Foundation
 /// from a folder like Downloads.
 @MainActor
 enum MoveToApplications {
-    static func offer(bundle: Bundle, location: AppLocation, log: AppUpdater.Log) {
+    static func offer(bundle: Bundle, location: AppLocation, log: @escaping AppUpdater.Log, confirmQuit: AppUpdater.ConfirmQuit) {
         let source = bundle.bundleURL
         let newer = AppReplacement.newerInstalled(
             than: source, among: AppLocation.installedPlaces(bundleName: source.lastPathComponent, home: NSHomeDirectory()))
@@ -24,6 +24,14 @@ enum MoveToApplications {
             log("update.move-declined", "location=\(location.rawValue)")
             return
         }
+        // Moving closes the app, so the unsaved-work question comes first.
+        confirmQuit { mayQuit in
+            guard mayQuit else { return log("update.move-kept", "reason=unsaved-work") }
+            moveOrOpen(newer, source: source, location: location, log: log)
+        }
+    }
+
+    private static func moveOrOpen(_ newer: URL?, source: URL, location: AppLocation, log: AppUpdater.Log) {
         if let newer {
             log("update.newer-installed", "location=\(location.rawValue)")
             relaunch(at: newer)
