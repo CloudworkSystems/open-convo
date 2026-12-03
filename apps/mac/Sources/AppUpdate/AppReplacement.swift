@@ -15,8 +15,9 @@ public enum AppReplacement {
         trash: (URL) throws -> URL? = AppReplacement.moveToTrash
     ) throws {
         let files = FileManager.default
-        if files.fileExists(atPath: destination.path), identity(of: destination)?.id != identity(of: source)?.id {
-            throw DifferentAppThere()
+        if files.fileExists(atPath: destination.path) {
+            // Both must say who they are, and agree.
+            guard let ours = identity(of: source), identity(of: destination)?.id == ours.id else { throw DifferentAppThere() }
         }
         let folder = destination.deletingLastPathComponent()
         // A person's own Applications folder may not exist yet.

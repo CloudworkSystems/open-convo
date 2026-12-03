@@ -139,7 +139,7 @@ final class AppReplacementTests: XCTestCase {
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
 
     private func write(_ text: String, into app: URL) throws {
-        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: app.path) { _ = try identify(app, build: "1") }
         try Data(text.utf8).write(to: app.appendingPathComponent("version"))
     }
 
@@ -180,7 +180,10 @@ final class AppReplacementTests: XCTestCase {
     }
 
     private func app(_ name: String, build: String, id: String = "invented.app") throws -> URL {
-        let app = root.appendingPathComponent(name)
+        try identify(root.appendingPathComponent(name), build: build, id: id)
+    }
+
+    private func identify(_ app: URL, build: String, id: String = "invented.app") throws -> URL {
         try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
         try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id, "CFBundleVersion": build], format: .xml, options: 0)
             .write(to: app.appendingPathComponent("Contents/Info.plist"))
@@ -195,7 +198,14 @@ final class AppReplacementTests: XCTestCase {
         }
         XCTAssertEqual(version(destination), "theirs")
         XCTAssertEqual(try inApplications(), ["Invented.app"])
+        // One that doesn't say who it is isn't replaced either, whatever the source says.
+        for unreadable in [[destination], [destination, download]] {
+            for app in unreadable { try Data().write(to: app.appendingPathComponent("Contents/Info.plist")) }
+            XCTAssertThrowsError(try AppReplacement.place(copyOf: download, at: destination, trash: trash))
+            XCTAssertEqual(version(destination), "theirs")
+        }
         // The same app, older, is replaced.
+        _ = try app("Downloads/Invented.app", build: "9")
         _ = try app("Applications/Invented.app", build: "8")
         try AppReplacement.place(copyOf: download, at: destination, trash: trash)
         XCTAssertEqual(version(destination), "new")
