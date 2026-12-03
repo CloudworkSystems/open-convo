@@ -92,6 +92,7 @@ final class DeskEngineRunsTests: XCTestCase {
         XCTAssertTrue(model.isStale)
         XCTAssertEqual(model.listNotice, DeskEngineRunsWording.staleLine)
         XCTAssertNotNil(model.detail, "the picked job's steps stay too")
+        XCTAssertEqual(model.detailNotice, DeskEngineRunsWording.staleDetailNotRunning, "and are marked as old")
         XCTAssertFalse(model.showsEmpty)
 
         // After the owner's Retry the engine answers again, and the mark goes.
@@ -101,6 +102,32 @@ final class DeskEngineRunsTests: XCTestCase {
         XCTAssertFalse(model.isStale)
         XCTAssertNil(model.listNotice)
         XCTAssertEqual(model.runs.count, 2)
+        XCTAssertNil(model.detailNotice, "fresh steps lose the old mark")
+    }
+
+    func testStepsKeptWhenOneJobsRequestIsRefusedAreMarkedOldToo() async throws {
+        _ = NSApplication.shared
+        let runs = FakeEngineRuns()
+        runs.list = .success(DeskEngineRunList(runs: [InventedRuns.failed]))
+        runs.details["invented-run-1"] = .success(InventedRuns.failedDetail)
+        let window = DeskEngineRunsWindowController(provider: runs)
+        defer { window.shutDown() }
+        await window.model.refresh()
+        await window.model.select("invented-run-1")
+        XCTAssertTrue(window.detailText.string.hasPrefix("Write an invented greeting file"))
+
+        // The list still answers, but this job's steps can't be read just now.
+        runs.details["invented-run-1"] = .failure(.couldNotAnswer)
+        await window.model.refresh()
+        XCTAssertNotNil(window.model.detail)
+        XCTAssertEqual(window.model.detailNotice, DeskEngineRunsWording.staleDetailNoAnswer)
+        XCTAssertTrue(window.detailText.string.hasPrefix("These steps are from earlier: the engine couldn't answer just now. Press Refresh to ask again."),
+                      "the window says so above the kept steps")
+        XCTAssertTrue(window.detailText.string.contains("2. build: failed"))
+
+        runs.details["invented-run-1"] = .success(InventedRuns.failedDetail)
+        await window.model.refresh()
+        XCTAssertTrue(window.detailText.string.hasPrefix("Write an invented greeting file"))
     }
 
     func testAnEngineThatNeverAnsweredShowsNoEmptyClaim() async {
@@ -169,7 +196,8 @@ final class DeskEngineRunsTests: XCTestCase {
         let fixed = [DeskEngineRunsWording.emptyTitle, DeskEngineRunsWording.emptyDetail, DeskEngineRunsWording.inventedCaveat,
                      DeskEngineRunsWording.staleLine, DeskEngineRunsWording.notRunningEmpty, DeskEngineRunsWording.couldNotAnswer,
                      DeskEngineRunsWording.listTruncated, DeskEngineRunsWording.detailTruncated, DeskEngineRunsWording.runGone,
-                     DeskEngineRunsWording.pickAJob]
+                     DeskEngineRunsWording.pickAJob, DeskEngineRunsWording.staleDetailNotRunning,
+                     DeskEngineRunsWording.staleDetailNoAnswer, DeskEngineRunsWording.whyNote]
         for text in fixed {
             for word in ["SQLite", "ENOENT", "errno", "stdout", "JSON", "supervisor", "process", "nil", "helper", "payload"] {
                 XCTAssertFalse(text.localizedCaseInsensitiveContains(word), "\(word) in: \(text)")

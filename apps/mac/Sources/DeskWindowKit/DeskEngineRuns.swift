@@ -121,6 +121,11 @@ public enum DeskEngineRunsWording {
     public static let notRunningEmpty = "The engine isn't running, so there is nothing to show yet. "
         + "Press Retry on the Engine line, then Refresh."
     public static let couldNotAnswer = "The engine couldn't answer that. Press Refresh to ask again."
+    /// Above a job's steps that were kept from before a request got no answer.
+    public static let staleDetailNotRunning = "These steps are from earlier: the engine isn't running. "
+        + "Press Retry on the Engine line, then Refresh."
+    public static let staleDetailNoAnswer = "These steps are from earlier: the engine couldn't answer just now. "
+        + "Press Refresh to ask again."
     public static let listTruncated = "Some jobs aren't shown."
     public static let detailTruncated = "Some steps of this job aren't shown."
     public static let runGone = "That job is no longer in the logbook. Press Refresh."
@@ -213,6 +218,8 @@ public final class DeskEngineRunsModel {
     public private(set) var notice: String?
     public private(set) var selectedID: String?
     public private(set) var detail: DeskEngineRunDetail?
+    /// A line about the picked job: alone when there are no steps to show,
+    /// above the steps when they are from before a request got no answer.
     public private(set) var detailNotice: String?
     public private(set) var isRefreshing = false
     public var onChange: (@MainActor () -> Void)?
@@ -249,9 +256,14 @@ public final class DeskEngineRunsModel {
             case .engineNotRunning: notice = hasLoaded ? DeskEngineRunsWording.staleLine : DeskEngineRunsWording.notRunningEmpty
             case .couldNotAnswer, .runGone: notice = DeskEngineRunsWording.couldNotAnswer
             }
+            // The picked job's steps are as old as the list.
+            if detail != nil {
+                detailNotice = error == .engineNotRunning
+                    ? DeskEngineRunsWording.staleDetailNotRunning : DeskEngineRunsWording.staleDetailNoAnswer
+            }
         }
         onChange?()
-        if let selectedID, !isStale { await select(selectedID) }
+        if case .success = result, let selectedID { await select(selectedID) }
     }
 
     /// Asks for one job's steps. What was shown for that job stays when the
@@ -282,9 +294,10 @@ public final class DeskEngineRunsModel {
         case .failure(.engineNotRunning):
             isStale = hasLoaded
             notice = hasLoaded ? DeskEngineRunsWording.staleLine : DeskEngineRunsWording.notRunningEmpty
-            if detail == nil { detailNotice = notice }
+            // Steps already shown stay, marked as old; they never pass as current.
+            detailNotice = detail == nil ? notice : DeskEngineRunsWording.staleDetailNotRunning
         case .failure(.couldNotAnswer):
-            if detail == nil { detailNotice = DeskEngineRunsWording.couldNotAnswer }
+            detailNotice = detail == nil ? DeskEngineRunsWording.couldNotAnswer : DeskEngineRunsWording.staleDetailNoAnswer
         }
         onChange?()
     }

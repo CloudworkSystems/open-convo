@@ -178,7 +178,8 @@ public final class DeskEngineRunsWindowController: NSWindowController, NSTableVi
 
         let text: String
         if let detail = model.detail {
-            text = DeskEngineRunsWording.detail(detail, time: formatTime)
+            let steps = DeskEngineRunsWording.detail(detail, time: formatTime)
+            text = model.detailNotice.map { "\($0)\n\n\(steps)" } ?? steps
         } else if let notice = model.detailNotice {
             text = notice
         } else {
