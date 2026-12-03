@@ -179,14 +179,30 @@ final class AppReplacementTests: XCTestCase {
         XCTAssertEqual(try inApplications(), ["Invented.app"])
     }
 
-    func testAnOlderDownloadFindsTheNewerInstalledCopy() throws {
-        func app(_ name: String, build: String, id: String = "invented.app") throws -> URL {
-            let app = root.appendingPathComponent(name)
-            try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-            try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id, "CFBundleVersion": build], format: .xml, options: 0)
-                .write(to: app.appendingPathComponent("Contents/Info.plist"))
-            return app
+    private func app(_ name: String, build: String, id: String = "invented.app") throws -> URL {
+        let app = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id, "CFBundleVersion": build], format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        return app
+    }
+
+    func testADifferentAppWithTheSameNameIsNeverReplaced() throws {
+        let download = try app("Downloads/Invented.app", build: "9")
+        try write("theirs", into: try app("Applications/Invented.app", build: "1", id: "invented.other"))
+        XCTAssertThrowsError(try AppReplacement.place(copyOf: download, at: destination, trash: trash)) {
+            XCTAssertTrue($0 is AppReplacement.DifferentAppThere)
         }
+        XCTAssertEqual(version(destination), "theirs")
+        XCTAssertEqual(try inApplications(), ["Invented.app"])
+        // The same app, older, is replaced.
+        _ = try app("Applications/Invented.app", build: "8")
+        try AppReplacement.place(copyOf: download, at: destination, trash: trash)
+        XCTAssertEqual(version(destination), "new")
+        XCTAssertEqual(version(trashed), "theirs")
+    }
+
+    func testAnOlderDownloadFindsTheNewerInstalledCopy() throws {
         let download = try app("Download.app", build: "9")
         let older = try app("Older.app", build: "8"), same = try app("Same.app", build: "9")
         let newer = try app("Newer.app", build: "10"), newest = try app("Newest.app", build: "11")

@@ -4,14 +4,20 @@ import Foundation
 /// Puts a copy of the app at its new place without ever leaving that place
 /// empty after a failure: the copy is made beside it first, and only a
 /// finished copy takes over. An older copy goes to the Trash, and comes back
-/// if the last step fails.
+/// if the last step fails. A different app with the same name is never
+/// replaced.
 public enum AppReplacement {
+    public struct DifferentAppThere: Error {}
+
     /// `trash` moves an item to the Trash and returns where it went.
     public static func place(
         copyOf source: URL, at destination: URL,
         trash: (URL) throws -> URL? = AppReplacement.moveToTrash
     ) throws {
         let files = FileManager.default
+        if files.fileExists(atPath: destination.path), identity(of: destination)?.id != identity(of: source)?.id {
+            throw DifferentAppThere()
+        }
         let folder = destination.deletingLastPathComponent()
         // A person's own Applications folder may not exist yet.
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
