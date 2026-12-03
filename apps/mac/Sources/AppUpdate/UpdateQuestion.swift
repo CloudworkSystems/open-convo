@@ -25,6 +25,10 @@ public enum MoveQuestion {
     public static let message = "True Convo can only update itself from the Applications folder. It will move itself there and open again."
     public static let moveButton = "Move to Applications"
     public static let notNowButton = "Not Now"
+    /// Shown instead when a newer copy is already installed.
+    public static let newerTitle = "A newer True Convo is already installed."
+    public static let newerMessage = "This is an older copy. Open the one in your Applications folder instead?"
+    public static let newerButton = "Open the Newer One"
     public static let failedTitle = "True Convo couldn't move itself."
     public static let failedMessage = "Drag True Convo to the Applications folder in Finder, then open it from there."
 }

@@ -32,6 +32,32 @@ public enum AppReplacement {
         }
     }
 
+    /// The newest of these installed copies that is the same app as `source`
+    /// and newer than it, or nil. An old download must never replace it.
+    public static func newerInstalled(than source: URL, among installed: [URL]) -> URL? {
+        guard let ours = identity(of: source) else { return nil }
+        var best: (app: URL, build: String)?
+        for app in installed {
+            guard let theirs = identity(of: app), theirs.id == ours.id,
+                  isNewer(theirs.build, than: best?.build ?? ours.build) else { continue }
+            best = (app, theirs.build)
+        }
+        return best?.app
+    }
+
+    private static func isNewer(_ build: String, than other: String) -> Bool {
+        build.compare(other, options: .numeric) == .orderedDescending
+    }
+
+    /// The bundle id and build number, read from the file each time (`Bundle`
+    /// keeps what it read first).
+    private static func identity(of app: URL) -> (id: String, build: String)? {
+        guard let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let id = info["CFBundleIdentifier"] as? String, let build = info["CFBundleVersion"] as? String else { return nil }
+        return (id, build)
+    }
+
     public static func moveToTrash(_ item: URL) throws -> URL? {
         var result: NSURL?
         try FileManager.default.trashItem(at: item, resultingItemURL: &result)

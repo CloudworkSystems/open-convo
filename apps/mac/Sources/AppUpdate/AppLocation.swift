@@ -25,6 +25,12 @@ public enum AppLocation: String, Equatable, Sendable {
         return .elsewhere
     }
 
+    /// Where a copy of the app may already be installed: the Mac's Applications
+    /// folder and the person's own.
+    public static func installedPlaces(bundleName: String, home: String) -> [URL] {
+        [true, false].map { destination(bundleName: bundleName, home: home, canWriteToSystemFolder: $0) }
+    }
+
     /// Where the offer moves the app, under the bundle's own name: the Mac's
     /// Applications folder, or the person's own `~/Applications` when their
     /// account can't write to the Mac's (a standard, non-admin account).

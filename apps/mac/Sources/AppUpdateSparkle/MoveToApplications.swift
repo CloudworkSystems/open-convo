@@ -11,17 +11,24 @@ import Foundation
 @MainActor
 enum MoveToApplications {
     static func offer(bundle: Bundle, location: AppLocation, log: AppUpdater.Log) {
+        let source = bundle.bundleURL
+        let newer = AppReplacement.newerInstalled(
+            than: source, among: AppLocation.installedPlaces(bundleName: source.lastPathComponent, home: NSHomeDirectory()))
         let alert = NSAlert()
-        alert.messageText = MoveQuestion.title
-        alert.informativeText = MoveQuestion.message
-        alert.addButton(withTitle: MoveQuestion.moveButton)
+        alert.messageText = newer == nil ? MoveQuestion.title : MoveQuestion.newerTitle
+        alert.informativeText = newer == nil ? MoveQuestion.message : MoveQuestion.newerMessage
+        alert.addButton(withTitle: newer == nil ? MoveQuestion.moveButton : MoveQuestion.newerButton)
         alert.addButton(withTitle: MoveQuestion.notNowButton)
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else {
             log("update.move-declined", "location=\(location.rawValue)")
             return
         }
-        let source = bundle.bundleURL
+        if let newer {
+            log("update.newer-installed", "location=\(location.rawValue)")
+            relaunch(at: newer)
+            return
+        }
         let destination = AppLocation.destination(
             bundleName: source.lastPathComponent, home: NSHomeDirectory(),
             canWriteToSystemFolder: FileManager.default.isWritableFile(atPath: "/Applications"))
@@ -50,7 +57,7 @@ enum MoveToApplications {
         }
     }
 
-    /// Opens the moved app once this one has quit, then quits.
+    /// Opens the app in its Applications folder once this one has quit, then quits.
     private static func relaunch(at destination: URL) {
         let waiter = Process()
         waiter.executableURL = URL(fileURLWithPath: "/bin/sh")

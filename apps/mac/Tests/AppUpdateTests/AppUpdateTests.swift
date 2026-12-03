@@ -179,6 +179,26 @@ final class AppReplacementTests: XCTestCase {
         XCTAssertEqual(try inApplications(), ["Invented.app"])
     }
 
+    func testAnOlderDownloadFindsTheNewerInstalledCopy() throws {
+        func app(_ name: String, build: String, id: String = "invented.app") throws -> URL {
+            let app = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id, "CFBundleVersion": build], format: .xml, options: 0)
+                .write(to: app.appendingPathComponent("Contents/Info.plist"))
+            return app
+        }
+        let download = try app("Download.app", build: "9")
+        let older = try app("Older.app", build: "8"), same = try app("Same.app", build: "9")
+        let newer = try app("Newer.app", build: "10"), newest = try app("Newest.app", build: "11")
+        let other = try app("Other.app", build: "99", id: "invented.other")
+        let missing = root.appendingPathComponent("Missing.app")
+        XCTAssertNil(AppReplacement.newerInstalled(than: download, among: [older, same, other, missing]))
+        XCTAssertEqual(AppReplacement.newerInstalled(than: download, among: [missing, newer]), newer, "10 is newer than 9")
+        XCTAssertEqual(AppReplacement.newerInstalled(than: download, among: [newest, newer]), newest)
+        XCTAssertEqual(AppLocation.installedPlaces(bundleName: "Invented.app", home: "/Users/invented").map(\.path),
+                       ["/Applications/Invented.app", "/Users/invented/Applications/Invented.app"])
+    }
+
     func testFailedLastStepPutsTheInstalledAppBack() throws {
         try write("old", into: destination)
         XCTAssertThrowsError(try AppReplacement.place(copyOf: source, at: destination, trash: { item in
