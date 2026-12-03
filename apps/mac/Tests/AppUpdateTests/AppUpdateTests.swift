@@ -278,8 +278,19 @@ final class UpdateNoticeTests: XCTestCase {
         XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 1001, userInitiated: false), .none)
     }
 
+    /// Sparkle reports a newer version this Mac can't run as "no update" too.
+    func testNewerVersionThisMacCannotRunIsNotCalledUpToDate() {
+        func found(_ reason: Int, asked: Bool) -> UpdateNotice {
+            UpdateNotice.classify(NSError(domain: sparkle, code: 1001, userInfo: [UpdateNotice.noUpdateReasonKey: NSNumber(value: reason)]),
+                                  userInitiated: asked)
+        }
+        XCTAssertEqual((0...5).map { found($0, asked: true) },
+                       [.upToDate, .upToDate, .upToDate, .needsNewerMacOS, .notForThisMac, .notForThisMac])
+        XCTAssertEqual((0...5).map { found($0, asked: false) }, Array(repeating: .none, count: 6))
+    }
+
     func testEveryShownNoticeIsPlainWords() {
-        for notice in [UpdateNotice.refused, .upToDate, .couldNotCheck] {
+        for notice in [UpdateNotice.refused, .upToDate, .needsNewerMacOS, .notForThisMac, .couldNotCheck] {
             let words = (notice.title ?? "") + " " + (notice.message ?? "")
             XCTAssertFalse(words.contains("/"), words)
             XCTAssertFalse(words.lowercased().contains("error"), words)
@@ -308,5 +319,27 @@ final class UpdateDetailsTests: XCTestCase {
         XCTAssertTrue(text.contains("<path>"))
         XCTAssertTrue(text.contains("<removed>"))
         XCTAssertTrue(text.contains("signature does not match"))
+    }
+
+    func testPathsWithSpacesAreRemovedWhole() {
+        for text in [
+            "Couldn't open /Users/invented/My Apps/True Convo.app/Contents/Info.plist",
+            "Couldn't open file:///Users/invented/My Apps/True Convo.app",
+            "Couldn't open:/Users/invented/My Apps/True Convo.app now",
+            "Couldn't open '/Users/invented/Sam's Apps/True Convo.app'",
+            "Couldn't open ~/My Apps/True Convo.app",
+        ] {
+            let scrubbed = UpdateDetails.scrub(text)
+            XCTAssertTrue(scrubbed.hasPrefix("Couldn't open"), scrubbed)
+            for part in ["invented", "Apps", "Convo", "Contents"] { XCTAssertFalse(scrubbed.contains(part), scrubbed) }
+        }
+        XCTAssertEqual(UpdateDetails.scrub("The file “/Users/invented/Sam's Apps/True Convo.app” is damaged (4)"), "The file <path> is damaged (4)")
+        XCTAssertEqual(UpdateDetails.scrub("The file \"/Users/invented/My Apps/a.zip\" is damaged (4)"), "The file <path> is damaged (4)")
+    }
+
+    func testWebAddressesAndEncodedRunsWithSlashes() {
+        XCTAssertEqual(UpdateDetails.scrub("https://example.invalid/feed/appcast.xml not found (404)"),
+                       "https://example.invalid/feed/appcast.xml not found (404)")
+        XCTAssertEqual(UpdateDetails.scrub("seal aW52ZW50+/ZWQtc2lnbmF0dXJlLWxvbmc= end"), "seal <removed> end")
     }
 }

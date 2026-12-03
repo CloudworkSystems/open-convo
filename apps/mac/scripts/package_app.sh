@@ -377,7 +377,9 @@ copy_test_copy_supervisor() {
 }
 
 # Right before signing, for every app: Contents/MacOS holds exactly the
-# program (and, in the test copy, ParticipantSupervisor); Sparkle's programs
+# program (and, in the test copy, ParticipantSupervisor, which the real app
+# doesn't carry until it uses it: docs/desk-native-participant-contract.md,
+# section 11, "Packaging"); Sparkle's programs
 # are all there; the only links are Sparkle's own versioned-framework links,
 # each with its one relative target; and no other file anywhere in the app is
 # a program file (Mach-O, by its first four bytes). Test-only products

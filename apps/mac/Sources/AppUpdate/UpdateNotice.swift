@@ -14,10 +14,26 @@ public enum UpdateNotice: Equatable, Sendable {
     case none
     case refused
     case upToDate
+    case needsNewerMacOS
+    case notForThisMac
     case couldNotCheck
 
     /// Sparkle's error domain (`SUSparkleErrorDomain`).
     public static let sparkleDomain = "SUSparkleErrorDomain"
+
+    /// Where Sparkle says why it found no update
+    /// (`SPUNoUpdateFoundReasonKey`). Its "no update" error also covers a
+    /// newer version this Mac can't run.
+    public static let noUpdateReasonKey = "SUNoUpdateFoundReason"
+
+    static func noUpdate(reason: Int?) -> UpdateNotice {
+        switch reason {
+        case 3: return .needsNewerMacOS
+        // Made for an older macOS, or for a different kind of Mac.
+        case 4, 5: return .notForThisMac
+        default: return .upToDate
+        }
+    }
 
     /// Classifies an error and every error under it (Sparkle wraps a failed
     /// signature check in an installation error, and a lost connection in a
@@ -29,6 +45,9 @@ public enum UpdateNotice: Equatable, Sendable {
         if chain.contains(where: { refusalCodes.contains($0.code) && $0.domain == sparkleDomain }) { return .refused }
         if chain.contains(where: { isLostConnection(domain: $0.domain, code: $0.code) }) {
             return .none
+        }
+        if userInitiated, error.domain == sparkleDomain, error.code == 1001 {
+            return noUpdate(reason: (error.userInfo[noUpdateReasonKey] as? NSNumber)?.intValue)
         }
         return classify(domain: error.domain, code: error.code, userInitiated: userInitiated)
     }
@@ -84,6 +103,8 @@ public enum UpdateNotice: Equatable, Sendable {
         case .none: return nil
         case .refused: return "This update couldn't be checked, so it wasn't installed."
         case .upToDate: return "True Convo is up to date."
+        case .needsNewerMacOS: return "The newest True Convo needs a newer macOS."
+        case .notForThisMac: return "The newest True Convo doesn't run on this Mac."
         case .couldNotCheck: return "True Convo couldn't check for updates right now."
         }
     }
@@ -91,8 +112,9 @@ public enum UpdateNotice: Equatable, Sendable {
     public var message: String? {
         switch self {
         case .none: return nil
-        case .refused: return "True Convo keeps running the version you have."
+        case .refused, .notForThisMac: return "True Convo keeps running the version you have."
         case .upToDate: return "You have the newest version."
+        case .needsNewerMacOS: return "True Convo keeps running the version you have. Update macOS, then check again."
         case .couldNotCheck: return "It will try again later."
         }
     }
@@ -120,9 +142,17 @@ public enum UpdateDetails {
     }
 
     private static let rules: [(NSRegularExpression, String)] = [
-        // file:// addresses and anything that looks like a path.
-        (try! NSRegularExpression(pattern: #"file://\S+"#), "<path>"),
-        (try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9:])~?/[^\s"'”“,;)]*"#), "<path>"),
+        // Long encoded runs that aren't part of a path, before the path rules
+        // can cut one in two at a slash.
+        (try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9+/=_~.-])[A-Za-z0-9][A-Za-z0-9+/=_-]{23,}"#), "<removed>"),
+        // A path in double quotes, up to the closing quote.
+        (try! NSRegularExpression(pattern: #""(?:file:|~[A-Za-z0-9._-]*)?/[^"\n]*""#), "<path>"),
+        (try! NSRegularExpression(pattern: #"“(?:file:|~[A-Za-z0-9._-]*)?/[^”\n]*”"#), "<path>"),
+        // Any other path, to the end of its line: folder and app names hold
+        // spaces ("True Convo.app"), so nothing marks where it ends. Web
+        // addresses stay.
+        (try! NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9/])(?<!https:)(?<!http:)(?:~[A-Za-z0-9._-]*)?/(?=\S)[^\n]*"#), "<path>"),
         // Long encoded runs: keys, signatures, seals, hashes.
         (try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{24,}"#), "<removed>"),
     ]
