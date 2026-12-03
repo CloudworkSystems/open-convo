@@ -105,6 +105,7 @@ Findings from this plan's review after Codex round 2. These are requirements for
 6. **A real final-stage install failure** (Codex P1 on #336, round 7). Check 16's archive never reaches the step that replaces the app, so it can't test that step failing. Sparkle's behavior when that step fails: the install stops, the app is not relaunched, and the old N bundle stays in place. So:
    - Finish-line check 18 makes the replacement fail in a test build (a locked or read-only destination, or Sparkle's test hooks if they exist) and confirms: no relaunch, N intact and opening normally when reopened, and the next check offers N+1 again.
    - The app adds no notice of its own about the failed install on the next launch. If Sparkle shows one by itself, the build records its exact words in the pull request and checks they are plain and hold no file path or key material.
+7. **`ParticipantSupervisor` in the release app** (Codex P1 on #339, round 3). *Proposed December 2, 2026. Needs the owner's yes before #339 merges.* The release app does not carry this helper today: it is inactive, and only True Convo Test bundles it ([the contract](../desk-native-participant-contract.md), section 11, "Packaging"). So Part 1's signing rules and finish-line check 2 apply to it from the first release that carries it. Until then, check 2 covers the app and Sparkle's programs. The change that puts the helper in the release app signs it with the Developer ID, the hardened runtime and a secure timestamp, and adds it to the bundle check.
 
 ## Needs the Owner
 

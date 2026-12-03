@@ -328,13 +328,15 @@ final class UpdateDetailsTests: XCTestCase {
             "Couldn't open:/Users/invented/My Apps/True Convo.app now",
             "Couldn't open '/Users/invented/Sam's Apps/True Convo.app'",
             "Couldn't open ~/My Apps/True Convo.app",
+            "Couldn't open /Users/invented/My\nApps/True Convo.app",
+            "Couldn't open \"/Users/invented/My \"Apps\" files/True Convo.app\" (4)",
+            "Couldn't open “/Users/invented/My ”Apps“ files/True Convo.app” (4)",
         ] {
             let scrubbed = UpdateDetails.scrub(text)
             XCTAssertTrue(scrubbed.hasPrefix("Couldn't open"), scrubbed)
             for part in ["invented", "Apps", "Convo", "Contents"] { XCTAssertFalse(scrubbed.contains(part), scrubbed) }
         }
-        XCTAssertEqual(UpdateDetails.scrub("The file “/Users/invented/Sam's Apps/True Convo.app” is damaged (4)"), "The file <path> is damaged (4)")
-        XCTAssertEqual(UpdateDetails.scrub("The file \"/Users/invented/My Apps/a.zip\" is damaged (4)"), "The file <path> is damaged (4)")
+        XCTAssertEqual(UpdateDetails.scrub("The file “/Users/invented/True Convo.app” is damaged"), "The file “<path>")
     }
 
     func testWebAddressesAndEncodedRunsWithSlashes() {

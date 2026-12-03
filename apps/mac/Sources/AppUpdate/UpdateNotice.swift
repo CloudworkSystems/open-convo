@@ -145,14 +145,12 @@ public enum UpdateDetails {
         // Long encoded runs that aren't part of a path, before the path rules
         // can cut one in two at a slash.
         (try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9+/=_~.-])[A-Za-z0-9][A-Za-z0-9+/=_-]{23,}"#), "<removed>"),
-        // A path in double quotes, up to the closing quote.
-        (try! NSRegularExpression(pattern: #""(?:file:|~[A-Za-z0-9._-]*)?/[^"\n]*""#), "<path>"),
-        (try! NSRegularExpression(pattern: #"“(?:file:|~[A-Za-z0-9._-]*)?/[^”\n]*”"#), "<path>"),
-        // Any other path, to the end of its line: folder and app names hold
-        // spaces ("True Convo.app"), so nothing marks where it ends. Web
-        // addresses stay.
+        // From the first path to the end of the description. A folder or file
+        // name can hold spaces, quotes and even line breaks, so nothing marks
+        // where a path ends. The error's domain and code are kept beside it.
+        // Web addresses stay.
         (try! NSRegularExpression(
-            pattern: #"(?<![A-Za-z0-9/])(?<!https:)(?<!http:)(?:~[A-Za-z0-9._-]*)?/(?=\S)[^\n]*"#), "<path>"),
+            pattern: #"(?<![A-Za-z0-9/])(?<!https:)(?<!http:)(?:~[A-Za-z0-9._-]*)?/(?=\S)[\s\S]*"#), "<path>"),
         // Long encoded runs: keys, signatures, seals, hashes.
         (try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{24,}"#), "<removed>"),
     ]
