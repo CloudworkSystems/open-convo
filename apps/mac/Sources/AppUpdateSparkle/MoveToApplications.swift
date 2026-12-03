@@ -1,6 +1,5 @@
 import AppKit
 import AppUpdate
-import Darwin
 import Foundation
 
 /// The offer to move the app into an Applications folder (the person's own
@@ -41,32 +40,13 @@ enum MoveToApplications {
         relaunch(at: destination)
     }
 
-    /// Copies the app into place (an older copy there goes to the Trash
-    /// first), clears the download quarantine mark on the copy so macOS
-    /// doesn't run it from a read-only translocated copy again, and, for a
-    /// copy that ran from a folder like Downloads, puts the original in the
-    /// Trash. A copy that ran from the disk image or a translocated folder is
-    /// left where it is.
+    /// Puts the app in place (`AppReplacement`) and, for a copy that ran from
+    /// a folder like Downloads, puts the original in the Trash. A copy that
+    /// ran from the disk image or a translocated folder is left where it is.
     private static func move(from source: URL, to destination: URL, trashSource: Bool) throws {
-        let files = FileManager.default
-        // A person's own Applications folder may not exist yet.
-        try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if files.fileExists(atPath: destination.path) {
-            try files.trashItem(at: destination, resultingItemURL: nil)
-        }
-        try files.copyItem(at: source, to: destination)
-        clearQuarantine(under: destination)
+        try AppReplacement.place(copyOf: source, at: destination)
         if trashSource {
-            try? files.trashItem(at: source, resultingItemURL: nil)
-        }
-    }
-
-    private static func clearQuarantine(under root: URL) {
-        let name = "com.apple.quarantine"
-        removexattr(root.path, name, XATTR_NOFOLLOW)
-        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return }
-        for case let url as URL in walk {
-            removexattr(url.path, name, XATTR_NOFOLLOW)
+            _ = try? AppReplacement.moveToTrash(source)
         }
     }
 

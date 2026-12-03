@@ -101,18 +101,21 @@ if [[ -e "${OUT}" || -L "${OUT}" ]]; then
   echo "dist/release-${VERSION}-${BUILD} already exists; refusing to overwrite a release. Nothing was made." >&2
   exit 1
 fi
-mkdir -p "${OUT}"
 ZIP_NAME="True-Convo-${VERSION}.zip"
 DMG_NAME="True-Convo-${VERSION}.dmg"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/true-convo-release.XXXXXXXX")"
-trap 'rm -rf "${WORK}"' EXIT
+# Everything is made in PARTIAL and takes the release's name only once every
+# check has passed, so a failed try never blocks the next one.
+mkdir -p "${ROOT_DIR}/dist"
+PARTIAL="$(mktemp -d "${ROOT_DIR}/dist/.release-partial.XXXXXXXX")"
+trap 'rm -rf "${WORK}" "${PARTIAL}"' EXIT
 
 # 1. The update archive, sealed with the update key.
 echo "Making the update archive..."
-ditto -c -k --sequesterRsrc --keepParent "${APP}" "${OUT}/${ZIP_NAME}"
+ditto -c -k --sequesterRsrc --keepParent "${APP}" "${PARTIAL}/${ZIP_NAME}"
 SIGN_ARGS=()
 [[ -n "${KEY_ACCOUNT}" ]] && SIGN_ARGS=(--account "${KEY_ACCOUNT}")
-SIGNATURE_ATTRIBUTES="$("${SIGN_UPDATE}" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} "${OUT}/${ZIP_NAME}")"
+SIGNATURE_ATTRIBUTES="$("${SIGN_UPDATE}" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} "${PARTIAL}/${ZIP_NAME}")"
 if [[ ! "${SIGNATURE_ATTRIBUTES}" =~ ^sparkle:edSignature=\"[A-Za-z0-9+/=]+\"\ length=\"[0-9]+\"$ ]]; then
   echo "sign_update did not give a signature; is the update key in your login Keychain? Nothing was published." >&2
   exit 1
@@ -120,7 +123,7 @@ fi
 
 # 2. The appcast, with this version's entry.
 PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
-cat > "${OUT}/appcast.xml" <<XML
+cat > "${PARTIAL}/appcast.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
@@ -136,7 +139,7 @@ cat > "${OUT}/appcast.xml" <<XML
   </channel>
 </rss>
 XML
-xmllint --noout "${OUT}/appcast.xml"
+xmllint --noout "${PARTIAL}/appcast.xml"
 
 # 3. The first download: a disk image with the app and an Applications
 #    shortcut, signed, notarized and stapled.
@@ -144,21 +147,24 @@ echo "Making the disk image..."
 mkdir "${WORK}/stage"
 ditto "${APP}" "${WORK}/stage/True Convo.app"
 ln -s /Applications "${WORK}/stage/Applications"
-hdiutil create -volname "True Convo" -srcfolder "${WORK}/stage" -fs HFS+ -format UDZO -ov "${OUT}/${DMG_NAME}" >/dev/null
-codesign --force --timestamp --sign "${IDENTITY}" "${OUT}/${DMG_NAME}"
+hdiutil create -volname "True Convo" -srcfolder "${WORK}/stage" -fs HFS+ -format UDZO -ov "${PARTIAL}/${DMG_NAME}" >/dev/null
+codesign --force --timestamp --sign "${IDENTITY}" "${PARTIAL}/${DMG_NAME}"
 echo "Sending the disk image to Apple's notary service and waiting for the answer..."
-xcrun notarytool submit "${OUT}/${DMG_NAME}" --keychain-profile "${PROFILE}" --wait --output-format json > "${WORK}/dmg.json"
+xcrun notarytool submit "${PARTIAL}/${DMG_NAME}" --keychain-profile "${PROFILE}" --wait --output-format json > "${WORK}/dmg.json"
 STATUS="$(plutil -extract status raw -o - "${WORK}/dmg.json" 2>/dev/null || true)"
 if [[ "${STATUS}" != "Accepted" ]]; then
   ID="$(plutil -extract id raw -o - "${WORK}/dmg.json" 2>/dev/null || true)"
   echo "Apple did not accept the disk image (status: ${STATUS:-unknown}). See why with: xcrun notarytool log ${ID:-<id>} --keychain-profile <profile>" >&2
   exit 1
 fi
-xcrun stapler staple "${OUT}/${DMG_NAME}"
-if ! spctl -a -t open --context context:primary-signature -vv "${OUT}/${DMG_NAME}" 2>&1 | grep -q 'source=Notarized Developer ID'; then
+xcrun stapler staple "${PARTIAL}/${DMG_NAME}"
+if ! spctl -a -t open --context context:primary-signature -vv "${PARTIAL}/${DMG_NAME}" 2>&1 | grep -q 'source=Notarized Developer ID'; then
   echo "The Mac does not accept the disk image as notarized." >&2
   exit 1
 fi
+
+chmod 755 "${PARTIAL}"
+mv "${PARTIAL}" "${OUT}"
 
 echo "Release ${VERSION} (build ${BUILD}) is ready in dist/release-${VERSION}-${BUILD}:"
 echo "  ${DMG_NAME}  for the download page"

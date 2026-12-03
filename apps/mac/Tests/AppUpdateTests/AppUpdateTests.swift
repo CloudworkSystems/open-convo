@@ -124,6 +124,76 @@ final class AppLocationTests: XCTestCase {
     }
 }
 
+final class AppReplacementTests: XCTestCase {
+    private var root: URL!
+    private var source: URL { root.appendingPathComponent("Downloads/Invented.app") }
+    private var destination: URL { root.appendingPathComponent("Applications/Invented.app") }
+    private var trashed: URL { root.appendingPathComponent("Trash/Invented.app") }
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("app-replacement-\(UUID().uuidString)")
+        try write("new", into: source)
+        try FileManager.default.createDirectory(at: trashed.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
+
+    private func write(_ text: String, into app: URL) throws {
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: app.appendingPathComponent("version"))
+    }
+
+    private func version(_ app: URL) -> String? {
+        try? String(contentsOf: app.appendingPathComponent("version"), encoding: .utf8)
+    }
+
+    private func inApplications() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: destination.deletingLastPathComponent().path)
+    }
+
+    private func trash(_ item: URL) throws -> URL? {
+        try FileManager.default.moveItem(at: item, to: trashed)
+        return trashed
+    }
+
+    func testMakesTheFolderWhenItIsMissing() throws {
+        try AppReplacement.place(copyOf: source, at: destination, trash: trash)
+        XCTAssertEqual(version(destination), "new")
+        XCTAssertEqual(try inApplications(), ["Invented.app"])
+    }
+
+    func testReplacesAnOlderCopyAndTrashesIt() throws {
+        try write("old", into: destination)
+        try AppReplacement.place(copyOf: source, at: destination, trash: trash)
+        XCTAssertEqual(version(destination), "new")
+        XCTAssertEqual(version(trashed), "old")
+        XCTAssertEqual(try inApplications(), ["Invented.app"])
+    }
+
+    func testFailedCopyLeavesTheInstalledAppAlone() throws {
+        try write("old", into: destination)
+        try FileManager.default.removeItem(at: source)
+        XCTAssertThrowsError(try AppReplacement.place(copyOf: source, at: destination, trash: trash))
+        XCTAssertEqual(version(destination), "old")
+        XCTAssertNil(version(trashed), "nothing is trashed before the copy is finished")
+        XCTAssertEqual(try inApplications(), ["Invented.app"])
+    }
+
+    func testFailedLastStepPutsTheInstalledAppBack() throws {
+        try write("old", into: destination)
+        XCTAssertThrowsError(try AppReplacement.place(copyOf: source, at: destination, trash: { item in
+            let place = try self.trash(item)
+            // Take the finished copy away, so the last step fails.
+            for name in try self.inApplications() {
+                try FileManager.default.removeItem(at: item.deletingLastPathComponent().appendingPathComponent(name))
+            }
+            return place
+        }))
+        XCTAssertEqual(version(destination), "old")
+        XCTAssertEqual(try inApplications(), ["Invented.app"])
+    }
+}
+
 final class UpdateQuestionTests: XCTestCase {
     func testAskedOnlyOnce() {
         XCTAssertTrue(UpdateQuestion.needsAsking(storedChoice: nil))
@@ -156,15 +226,31 @@ final class UpdateNoticeTests: XCTestCase {
     func testNoConnectionIsAlwaysQuiet() {
         for asked in [false, true] {
             XCTAssertEqual(UpdateNotice.classify(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInitiated: asked), .none)
-            XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 2001, userInitiated: asked), .none)
-            let offline = NSError(domain: sparkle, code: 1002, userInfo: [
-                NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet),
-            ])
-            XCTAssertEqual(UpdateNotice.classify(offline, userInitiated: asked), .none)
+            for code in [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut, NSURLErrorCannotFindHost] {
+                for outer in [1002, 2001] {
+                    let offline = NSError(domain: sparkle, code: outer, userInfo: [
+                        NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: code),
+                    ])
+                    XCTAssertEqual(UpdateNotice.classify(offline, userInitiated: asked), .none, "\(outer) \(code)")
+                }
+            }
         }
         XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 1002, userInitiated: false), .none)
         XCTAssertEqual(UpdateNotice.classify(domain: sparkle, code: 1000, userInitiated: true), .couldNotCheck)
         XCTAssertFalse(UpdateNotice.couldNotCheck.offersDetails)
+    }
+
+    /// A bad certificate or a missing page is not a lost connection: the
+    /// person who asked is told, and a check on its own stays quiet.
+    func testBrokenUpdateSiteIsReportedWhenAsked() {
+        let badCertificate = NSError(domain: sparkle, code: 2001, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted),
+        ])
+        let missingPage = NSError(domain: sparkle, code: 2001)
+        for error in [badCertificate, missingPage, NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateHasBadDate)] {
+            XCTAssertEqual(UpdateNotice.classify(error, userInitiated: true), .couldNotCheck, "\(error)")
+            XCTAssertEqual(UpdateNotice.classify(error, userInitiated: false), .none, "\(error)")
+        }
     }
 
     /// Sparkle 2.10.1 wraps a failed signature check in an installation

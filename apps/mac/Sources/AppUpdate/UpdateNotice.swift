@@ -5,9 +5,9 @@ import Foundation
 ///
 /// - A refused update (its seal or signer doesn't match, or the download is
 ///   damaged) always gets the plain refusal, with "Copy details".
-/// - No connection is always quiet. Any other failed check is quiet unless
-///   the person chose Check for Updates themselves; then a short plain note
-///   says so.
+/// - No connection is always quiet. Any other failed check (a bad website
+///   certificate, a missing page) is quiet unless the person chose Check for
+///   Updates themselves; then a short plain note says so.
 /// - A failed final install step shows nothing (the next check offers the
 ///   update again).
 public enum UpdateNotice: Equatable, Sendable {
@@ -27,7 +27,7 @@ public enum UpdateNotice: Equatable, Sendable {
     public static func classify(_ error: NSError, userInitiated: Bool) -> UpdateNotice {
         let chain = errorChain(error)
         if chain.contains(where: { refusalCodes.contains($0.code) && $0.domain == sparkleDomain }) { return .refused }
-        if chain.contains(where: { $0.domain == NSURLErrorDomain || ($0.domain == sparkleDomain && $0.code == 2001) }) {
+        if chain.contains(where: { isLostConnection(domain: $0.domain, code: $0.code) }) {
             return .none
         }
         return classify(domain: error.domain, code: error.code, userInitiated: userInitiated)
@@ -36,6 +36,20 @@ public enum UpdateNotice: Equatable, Sendable {
     /// Unarchiving, signature and validation errors, a bundle that is not a
     /// valid update, and too little signing to trust it.
     static let refusalCodes: Set<Int> = [3000, 3001, 3002, 4009, 2]
+
+    /// The network errors that mean no connection. The rest of that domain (a
+    /// bad certificate, a malformed answer) is a problem to report, and so is
+    /// Sparkle's own download error (2001) with none of these under it, which
+    /// is how it reports a page that is missing.
+    static let lostConnectionCodes: Set<Int> = [
+        NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
+        NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed,
+        NSURLErrorInternationalRoamingOff, NSURLErrorCallIsActive, NSURLErrorDataNotAllowed,
+    ]
+
+    static func isLostConnection(domain: String, code: Int) -> Bool {
+        domain == NSURLErrorDomain && lostConnectionCodes.contains(code)
+    }
 
     static func errorChain(_ error: NSError) -> [NSError] {
         var chain: [NSError] = []
@@ -53,9 +67,6 @@ public enum UpdateNotice: Equatable, Sendable {
             switch code {
             case 1001:
                 return userInitiated ? .upToDate : .none
-            // A lost connection while downloading: always quiet.
-            case 2001:
-                return .none
             // The install steps: no notice, the old app stays (plan: install
             // fails at the last step).
             case 4000...4012:
@@ -64,7 +75,7 @@ public enum UpdateNotice: Equatable, Sendable {
                 return userInitiated ? .couldNotCheck : .none
             }
         }
-        if domain == NSURLErrorDomain { return .none }
+        if isLostConnection(domain: domain, code: code) { return .none }
         return userInitiated ? .couldNotCheck : .none
     }
 
