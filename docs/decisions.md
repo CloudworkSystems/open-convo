@@ -34,15 +34,15 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
 | ADR-034 | Nov 1 | Active | 1Password service account read/write for True Convo AI vault |
 | ADR-033 | Oct 31 | Updated by ADR-034 | 1Password True Convo AI vault boundary for agent keys |
 | ADR-032 | Oct 27 | Active | Gemini runs on Google AI Studio API key (replaces Code Assist) |
-| ADR-031 | Oct 27 | Active | Plans in docs/plans/ merge on owner yes in Claude thread |
+| ADR-031 | Oct 27 | Updated by ADR-035 | Plans in docs/plans/ merge on owner yes in Claude thread |
 | ADR-030 | Oct 26 | Active | GrokBot joins as independent reviewer (60m fresh-Claude fallback) |
 | ADR-029 | Oct 25 | Active | Back end and agent hosts (minimal server, exe.dev builders VM) |
 | ADR-028 | Oct 25 | Active | Cloud PR keeper, 20m hung-review reset, 3-round triage judge |
-| ADR-027 | Oct 24 | Active | Outside modules: email actions preview, tasks, Today agenda |
+| ADR-027 | Oct 24 | Updated by ADR-030, ADR-032 | Outside modules: email actions preview, tasks, Today agenda |
 | ADR-026 | Oct 23 | Superseded by ADR-032 | Gemini Code Assist as impartial reviewer |
 | ADR-025 | Oct 23 | Active | Mac builds/tests run one at a time; cloud agents uncapped |
-| ADR-024 | Oct 23 | Active | Hung Codex reviews auto-restart once per commit |
-| ADR-023 | Oct 23 | Active | Codex builds email sorting and calendar merge engines |
+| ADR-024 | Oct 23 | Updated by ADR-028 | Hung Codex reviews auto-restart once per commit |
+| ADR-023 | Oct 23 | Updated by ADR-030, ADR-032 | Codex builds email sorting and calendar merge engines |
 | ADR-022 | Oct 23 | Active | One bot account per role, coordinator owns auto-merge, 5 modules |
 | ADR-021 | Oct 22 | Active | Day-one proof, Apple/CloudKit launch scope, open-core trademark |
 | ADR-020 | Oct 21 | Updated by ADR-022 | Scale-up plan, nightly Test rebuild, 8 AM owner list |
@@ -51,10 +51,10 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
 | ADR-017 | Oct 21 | Updated by ADR-022, ADR-030 | Codex-built modules require independent Claude review |
 | ADR-016 | Oct 20 | Active | Sage follows MOSAN lab-notebook pattern |
 | ADR-015 | Oct 20 | Updated by ADR-022, ADR-028, ADR-031, ADR-035 | Merge gate switched on for main |
-| ADR-014 | Oct 19 | Active | GitHub coordination rules across Claude, GrokBot, Codex |
+| ADR-014 | Oct 19 | Updated by ADR-022, ADR-028 | GitHub coordination rules across Claude, GrokBot, Codex |
 | ADR-013 | Oct 16 | Active | Step 3 local conversation Retry rule and qwen3:8b default |
 | ADR-012 | Oct 16 | Superseded by ADR-020, ADR-022 | Limit of two outside modules at a time |
-| ADR-011 | Oct 15 | Active | Foundations set and module umbrellas established |
+| ADR-011 | Oct 15 | Updated by ADR-021 | Foundations set and module umbrellas established |
 | ADR-010 | Oct 15 | Active | Two mandatory review questions on every change |
 | ADR-009 | Oct 15 | Active | Build merge gate and protect main and docs/decisions.md |
 | ADR-008 | Oct 15 | Active | Outside builders may build standalone modules |
@@ -224,7 +224,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
   the Oct 23 entry's Gemini Code Assist reviewer and `/gemini review`: until
   a Gemini review workflow is planned and approved, GrokBot and a fresh
   Claude are the independent reviewers (AGENTS.md "Independent reviews").
-- **[ADR-031 | Active]** **Oct 27:** Plans in `docs/plans/` merge on the owner's yes in a Claude
+- **[ADR-031 | Updated by ADR-035]** **Oct 27:** Plans in `docs/plans/` merge on the owner's yes in a Claude
   thread, not a GitHub approval: `docs/plans/` leaves `.github/CODEOWNERS`,
   and the plan's pull request quotes his yes before auto-merge goes on. A
   later change to a requirement, builder rule, limit or finish line needs a
@@ -266,7 +266,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
   triage judge, unless no verdict arrives within two hours; Codex keeps
   raising a finding left for the judge until the judge rates it (AGENTS.md
   "Review Guidelines" and "Coordinating On GitHub").
-- **[ADR-027 | Active]** **Oct 24:** Next outside modules: the email actions preview (Codex builds
+- **[ADR-027 | Updated by ADR-030, ADR-032]** **Oct 24:** Next outside modules: the email actions preview (Codex builds
   through the local Codex CLI, Gemini reviews), the tasks and reminders
   engine (GrokBot team A) and the Today agenda (GrokBot team C, after #112),
   both reviewed by Codex. Plans: `docs/plans/email-actions-preview.md`,
@@ -288,12 +288,12 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
   on their own servers, so there is no cap on how many work at once; True
   Convo's old two-heavy-sessions limit doesn't apply here (AGENTS.md
   "Limits").
-- **[ADR-024 | Active]** **Oct 23:** Hung Codex reviews restart by themselves. Codex's review of
+- **[ADR-024 | Updated by ADR-028]** **Oct 23:** Hung Codex reviews restart by themselves. Codex's review of
   #120 hung twice ("running" with no result) and an empty commit restarted it
   both times, so the PR keeper now does that once per commit when a review
   hangs (AGENTS.md "Coordinating On GitHub"). Codex may also use the owner's
   credits for reviews after a rate limit (owner's Codex setting).
-- **[ADR-023 | Active]** **Oct 23:** Codex builds two standalone engines from the public launch
+- **[ADR-023 | Updated by ADR-030, ADR-032]** **Oct 23:** Codex builds two standalone engines from the public launch
   set as an outside builder: email sorting
   ([docs/plans/email-sorting-engine.md](plans/email-sorting-engine.md)) and
   calendar merge
@@ -402,7 +402,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
   builders don't switch on auto-merge; the planning session does after its
   plan check passes. Main-build authors switch it on when they open a pull
   request.
-- **[ADR-014 | Active]** **Oct 19:** Agents coordinate on GitHub: verdicts are posted on the pull
+- **[ADR-014 | Updated by ADR-022, ADR-028]** **Oct 19:** Agents coordinate on GitHub: verdicts are posted on the pull
   request; GrokBot watches open-convo pull requests, reports to the owner and
   sends fixes only to its own builders for pull requests it launched; no agent
   merges or approves; the planning session starts Codex reviews a builder
@@ -415,7 +415,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
   builder: GrokBot builds Site Engine (Codex reviews); Codex builds the
   household lists engine in its cloud (a Claude session reviews); the habit
   grid engine starts when either finishes.
-- **[ADR-011 | Active]** **Oct 15:** Foundations set ([docs/foundations.md](foundations.md)). Claude Code adapter,
+- **[ADR-011 | Updated by ADR-021]** **Oct 15:** Foundations set ([docs/foundations.md](foundations.md)). Claude Code adapter,
   then Canvas/Atlas/Navigator, right after step 3; iPhone capture app right after step 5; modules
   group under umbrellas (Personal, Family, Business, Creator, Code, Agents).
 - **[ADR-010 | Active]** **Oct 15:** Every review asks two questions of each change: does it break a
