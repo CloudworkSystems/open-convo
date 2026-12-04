@@ -43,7 +43,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
 | ADR-025 | Oct 23 | Active | Mac builds/tests run one at a time; cloud agents uncapped |
 | ADR-024 | Oct 23 | Updated by ADR-028 | Hung Codex reviews auto-restart once per commit |
 | ADR-023 | Oct 23 | Updated by ADR-030, ADR-032 | Codex builds email sorting and calendar merge engines |
-| ADR-022 | Oct 23 | Active | One bot account per role, coordinator owns auto-merge, 5 modules |
+| ADR-022 | Oct 23 | Updated by ADR-028, ADR-030 | One bot account per role, coordinator owns auto-merge, 5 modules |
 | ADR-021 | Oct 22 | Active | Day-one proof, Apple/CloudKit launch scope, open-core trademark |
 | ADR-020 | Oct 21 | Updated by ADR-022 | Scale-up plan, nightly Test rebuild, 8 AM owner list |
 | ADR-019 | Oct 21 | Active | Pi Durable accepted as experimental step-6 multi-agent base |
@@ -302,7 +302,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
   the coordinator checks each pull request against its plan. The plans'
   owner questions are still open; builders use the recommended answers
   unless the owner changes them before the code pull request merges.
-- **[ADR-022 | Active]** **Oct 23:** One account per role. `CloudworkSystems` is the owner's alone;
+- **[ADR-022 | Updated by ADR-028, ADR-030]** **Oct 23:** One account per role. `CloudworkSystems` is the owner's alone;
   every agent, Claude scheduled task and app connection that writes to GitHub
   uses `cloudwork-bot` (one bot for all agents; Codex keeps its own app and
   the repo's GitHub Actions workflows post as `github-actions[bot]`), and
