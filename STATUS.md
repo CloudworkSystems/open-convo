@@ -189,6 +189,8 @@ reviews. Plan approved (merged as #127 on October 24):
 
 **Creator proof kit** (Creators, the first public-facing project's first slice), GrokBot team B builds, Codex reviews and the coordinator checks it against the plan; plan approved November 5, building from issue #295 (`docs/plans/creator-proof-kit.md`): a hash-chained local ledger of a creator's original posts, a filled-in report pack for stolen videos, impersonation and fake fundraisers, and a self-contained "real links" page for fans; nothing is fetched, sent or published.
 
+**Self-update and sharing the Mac app** (all work; the owner's "Make TCA a distributable app"), Claude builds, Codex and an independent reviewer review; plan approved November 30 (`docs/plans/app-self-update.md`). The code pull request adds the updater (Sparkle 2.10.1, off in True Convo Test and without a feed address), signs inside out with the hardened runtime on the Developer ID path only, and adds `apps/mac/scripts/notarize_app.sh`, `make_release.sh` and `apps/mac/RELEASING.md`. Waiting on the owner: the download site's address, his notarytool profile and update key, and the finish-line trial on his Mac.
+
 **Public website (trueconvo.com)**, Claude builds, Codex reviews; a home page (with two Desk preview screenshots) and a plain-language privacy policy in `site/`, published by `.github/workflows/pages.yml` from `main` (#153, October 25). For Meta's developer early-access application and regular visitors. The owner turned on Pages and set the custom domain, and the site is published at trueconvo.com (latest deploy October 26).
 
 **Security** (all work; owner asked October 28): plan

@@ -56,6 +56,12 @@
 			</array>
 		</dict>
 	</array>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>True Convo uses Apple speech recognition for live dictation previews.</string>
 </dict>

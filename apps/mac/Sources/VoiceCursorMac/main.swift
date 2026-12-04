@@ -9,6 +9,7 @@ import Darwin
 import Security
 import ServiceManagement
 import Speech
+import AppUpdateSparkle
 import ArchiveProtection
 import CalendarReader
 import CorrectionMemory
@@ -8992,6 +8993,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let personalCorrectionsSubmenu = NSMenu(title: "Saved Fixes")
     private var isComparingProviders = false
     private var workspaceActivationObserver: NSObjectProtocol?
+    /// The real app's updater (docs/plans/app-self-update.md); nil in True
+    /// Convo Test and in any build without an https feed address.
+    private var appUpdater: AppUpdater?
     /// True Convo Test only: watches the running-app list for the real app.
     private var runningApplicationsObservation: NSKeyValueObservation?
     /// True Convo Test only: the bundle ids seen in the running-app list at
@@ -9121,6 +9125,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         buildMenu()
         buildAppMenu()
+        // "Check for Updates…" goes above the separator before Quit.
+        let updateMenu = statusItem?.menu
+        appUpdater = AppUpdater.start(identity: AppIdentity.current, menu: updateMenu,
+                                      at: updateMenu.map { max($0.numberOfItems - 2, 0) }, log: { RunLog.write($0, $1) },
+                                      isBusy: { [weak self] in self?.controller.isBusy == true || TextInjector.hasPendingFinalReconcile },
+                                      confirmQuit: { [weak self] answer in self?.confirmUpdaterQuit(answer) })
         DispatchQueue.main.async { [weak self] in self?.refreshArchiveMenuItems() }
         controller.onStatus = { [weak self] text in
             DispatchQueue.main.async {
@@ -11961,6 +11971,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         quitNow()
+    }
+
+    /// Before the updater closes the app: the menu Quit's question about
+    /// unsaved Desk work, when there is any. A locked Desk is asked about
+    /// too: it can still keep dictated words that closing drops.
+    @MainActor
+    private func confirmUpdaterQuit(_ answer: @escaping @MainActor (Bool) -> Void) {
+        guard let session = deskSessionStorage else { return answer(true) }
+        DeskTermination.quitAfterAsking(
+            session: session,
+            confirmLosingChanges: { [weak self] reason in self?.confirmQuitLosingDeskChanges(reason) ?? false },
+            kept: { reason in
+                RunLog.write("app.quit.kept", "reason=desk-\(reason.logName)")
+                answer(false)
+            },
+            quit: { answer(true) })
     }
 
     private func quitNow() {
