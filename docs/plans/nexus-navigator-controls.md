@@ -1,0 +1,118 @@
+# Nexus Navigator: Sidebar Organization Controls
+
+Status: Draft (December 4, 2026): proposed for owner review after design choices D1 to D3 were selected on December 4, 2026; not yet merged or started.
+
+Builder: a Desk building session, starting only after the active `apps/desk` and `apps/mac` claims clear and `main` is current. Reviewers: Codex on every push, plus an independent review (GrokBot, or a fresh Claude review standing in), and a coordinator check against this plan. Finish line: under "Finish Line" below.
+
+## In Plain Words
+
+Today the left sidebar in the Desk (`apps/desk/src/features/Navigation.tsx`, the session tree for Nexus Navigator) shows user-created folders and ungrouped sessions in one fixed order. As conversations grow, finding what needs attention, separating active threads from finished ones, or scanning by model or recency takes too much scrolling.
+
+This plan adds one compact **Organize** button (a sliders icon beside the `+` create-folder button in the `SESSIONS` heading) that opens a cascading flyout menu. From that menu, the owner can group, sort, filter, customize row subtitles and decorations, toggle auto-pinning, switch to archived conversations, and mark conversations as read, without changing the underlying folder records or Cloudwork Canvas layout.
+
+## Where This Sits
+
+- [PLAN.md](../../PLAN.md) stays the authority on build order. Navigator search and sorting sits at step 7; this plan defines the sidebar organization controls in three small, independent stages so view-only controls can land without touching `apps/mac`, shared native fixtures, or in-flight engine-join and first-run work.
+- Follows [docs/foundations.md](../foundations.md): view changes never widen permissions or move data between spaces (principles 9 and 15), session identities and provenance remain unchanged (principle 17), and corrupt view settings fail back to defaults cleanly without touching saved workspace data (principle 7).
+- Aligns with [docs/design-notes/thread-map.md](../design-notes/thread-map.md) (owner-named folders stay primary, `Needs you` rises first in status grouping, and pull request/output chips belong under optional row decorations).
+- Uses invented data only until step 2's owner trial passes, with no new outside hosts, network calls, or third-party dependencies.
+
+## What The Owner Gets
+
+Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cascading flyout menu (using `createPortal` to `document.body` and `onMenuOpenChange`, matching `navigation-row-menu` so the 260px expanded rail never clips it and `hover` or `hidden` rail modes stay open while using it). In compact `icons` rail mode, the button is hidden. In the narrow mobile drawer (`max-width: 999px`), submenus expand inline as vertical accordions instead of floating off-screen.
+
+### Menu Structure
+
+1. **Group By `>`** (single-select radio list with checkmark):
+   - **Folders** (default): Preserves the nested `Goal` folder tree plus `Ungrouped sessions`. Pinned items float to the top of their own folder without altering nesting.
+   - **Status**: Operational state derived from `conversationRuns`, `messages`, `drafts`, and later engine room `waitingForYou`: `Needs you` (interrupted, failed, stopped, or waiting for approval), `Running`, `Drafting` (non-empty unsaved draft), and `Idle`.
+   - **Harness**: Derived from `session.participantChoice`: `Local`, `Claude Code`, `Sample simulation`, `Unassigned`, expanding to additional engine lanes and multi-agent rooms in Stage 3.
+   - **Space** (Stage 3): `Personal`, `Business`, `Family`, or `Unassigned`, following `packages/memory-spaces` (`spaces not projects`). Disabled with a plain note until folders or sessions carry space bindings.
+   - **Workspace** (Stage 3): Attached local folder or repository path, once rooms or external harness bindings supply it.
+   - **None**: Flat sorted list with no folder headers.
+   - In every non-folder Group By mode, a collapsible **Pinned** section appears at the top.
+
+2. **Sort By `>`** (single-select radio list with checkmark):
+   - **Last Updated** (default): Descending by `session.updatedAt`.
+   - **Last Prompt** (Stage 1): Descending by the timestamp of the owner's latest sent message in `messages` or `conversationRuns`, ignoring renames or background updates.
+   - **Created** (Stage 1): Descending by `session.createdAt`.
+   - **Unread First** (Stage 2): Unread sessions first (sorted by `Last Updated`), followed by read sessions (sorted by `Last Updated`).
+   - **Manual Order** (Stage 2): Drag-to-reorder sessions inside a folder or flat list, saved durably alongside existing drag-to-move-between-folders.
+
+3. **Archived Only** (inline toggle switch, Stage 2):
+   - Default `Off`: Hides sessions with `archivedAt` set.
+   - `On`: Shows only archived sessions under the active Group By and Sort By choices. The per-row `...` context menu gains `Archive` / `Unarchive`.
+
+4. **Advanced** (collapsible disclosure, closed by default):
+   - **Filters `>`** (nested flyout):
+     - **Last Activity `>`** (`Any time`, `7 days`, `14 days`, `21 days`, Stage 1 from `session.updatedAt`).
+     - **Show Side Chats** (toggle, default `On`, Stage 1): Hides nested `sideOf` chats when scanning top-level conversations.
+     - **Pinned Only** (toggle, default `Off`, Stage 1).
+     - **Unread Only** (toggle, default `Off`, Stage 2).
+     - **Show Automations** (toggle, Stage 3): Scheduled triggers and background jobs once connected through the engine.
+     - **Show External / Imported** (toggle, Stage 3): Imported external harness threads once Continuity ingest connects to the Desk.
+   - **Subtitle `>`** (single muted line under each session title):
+     - `None` (default), `Folder path` (Stage 1), `Session intent` (Stage 1, from `session.intent`), `Harness & model` (Stage 1, from `participantChoice`), `Last message` (Stage 1), `Space` (Stage 3), `Worktree / Workspace` (Stage 3).
+   - **Decorations `>`** (independent toggles):
+     - `Timestamps` (compact right-aligned age such as `2m`, `1d`, `8mo`, Stage 1).
+     - `Status indicator` (shown only for `Running`, `Needs you`, or `Drafting`, Stage 1).
+     - `Harness badge` (Stage 1).
+     - `Pin icon` (default `On`, Stage 1).
+     - `Unread dot` (right-aligned accent dot when unread, Stage 2).
+     - `Space badge` (Stage 3).
+     - `Pull Requests & Outputs` (Stage 3, aligning with [thread-map.md](../design-notes/thread-map.md)).
+   - **Auto Pin `(i)`** (inline toggle switch plus info tooltip, default `Off`, Stage 2):
+     - Owner choice D1 (December 4, 2026): When `On`, automatically sets `pinned: true` on a session when the owner sends a message in it or when a run enters `Needs you` (never on blank unstarted sessions). Manually unpinning sets `autoPinSuppressed: true` on that session so Auto Pin never fights the owner and re-pins it.
+   - **Mark All as Read** (action row, Stage 2):
+     - Sets `lastReadAt` to the logical command timestamp on all currently visible non-archived sessions (or all non-archived sessions when no filter is active) in one atomic command. Disabled while read-only.
+
+## Row Layout And Accessibility Rules
+
+1. **Right-edge density (owner choice D2, December 4, 2026):** At rest on desktop pointers, `Timestamps` and the `Unread dot` occupy the right edge of a session row so 260px rows stay uncluttered. The `Pin` and `...` buttons appear on row hover or keyboard `:focus-within`. Pinned sessions keep a subtle pinned marker when `Pin icon` is enabled, and coarse-pointer (`pointer: coarse`) or mobile drawer views keep row actions reachable without hover.
+2. **Keyboard access:** The Organize button, flyout menu, submenus, toggles, and `Auto Pin` info tooltip are fully reachable by keyboard (`Enter`, `Space`, `ArrowUp`, `ArrowDown`, `ArrowRight` / `ArrowLeft` to open/close submenus, `Escape` to step back or close and restore focus to the trigger).
+3. **Side chats stay attached:** Side chats (`session.sideOf`) always stay nested immediately under their parent session across `Group By` and `Sort By` modes, unless `Show Side Chats` is off or a filter (such as `Archived Only`) hides the parent, in which case the row displays a `Side chat of <parent>` subtitle.
+4. **Folders, Spaces, and Canvas stay distinct:**
+   - **Space** is the memory and privacy boundary (`Personal`, `Business`, `Family`).
+   - **Navigator Folder** (`Goal`) is the owner's Finder-like organization tree and intent signal.
+   - **Workspace** is an optional attached local directory or repo.
+   - Changing `Group By` is strictly a view lens. It never moves `Goal` records or alters `Cloudwork Canvas` geometry (`NexusViews.tsx`).
+   - Moving a session into another folder never silently changes an explicit `spaceId` or widens memory visibility.
+
+## Storage And Schema Boundaries
+
+1. **View preferences stay out of `DeskState`:** Grouping, sorting, filters, subtitle choice, decoration toggles, and the `Auto Pin` switch are stored in a dedicated browser-local adapter (`apps/desk/src/adapters/navigator-preferences.ts`, modeled on `browser-layout.ts`, using key `true-convo:desk:navigator:v1`, and visit-scoped memory in `native-proof` mode just like `runtime.layout`). This keeps `DeskState` compact and leaves `maximumViewBytes` in `apps/desk/src/domain/conversation-workspace.ts` and shared native fixtures untouched.
+2. **Stage 2 durable fields are strictly optional:** `archivedAt?: string`, `lastReadAt?: string`, `autoPinSuppressed?: boolean`, and `sortOrder?: number` on `Session` are validated via `withOptional` in `apps/desk/src/domain/validation.ts`. Earlier records and all `apps/desk/tests/fixtures/*.json` files remain valid with zero changes, and `apps/mac/Sources/DeskHost/DeskHost.swift` continues treating `DeskState` as opaque JSON.
+3. **Read-only guard:** While the Desk has a save problem (`readOnly`), view-only controls (Group By, Sort By, Filters, Subtitle, Decorations, Archived Only) still work so the owner can locate and read conversations. Durable actions (`Archive`, `Unarchive`, `Manual Order` drop, `Mark All as Read`, and `Auto Pin` writes) stay disabled with a plain reason until saving recovers.
+
+## Pull Requests, In Order
+
+1. **PR 1 — Plan (this document):** Merges on the owner's quoted yes. Touches no code or claimed files.
+2. **PR 2 — Stage 1 (view-only controls):** Starts after PR #338 (`first-run`) clears and local `main` is fast-forwarded. Adds `apps/desk/src/domain/navigator-view.ts` (pure grouping, sorting, filtering, timestamp formatting), `apps/desk/src/adapters/navigator-preferences.ts`, the sliders icon in `src/ui/Icon.tsx`, and the cascading Organize menu and row chrome in `Navigation.tsx` and `shell/nexus.css`. Zero changes to `DeskState`, `validation.ts`, `tests/fixtures/`, or `apps/mac`.
+3. **PR 3 — Stage 2 (archive, unread, auto-pin, manual order):** Adds optional `Session` fields, commands (`archive-session`, `unarchive-session`, `mark-session-read`, `mark-all-read`, `reorder-session`), strict validation, `Auto Pin` hook on send / `Needs you`, and browser plus unit tests. Zero changes to `apps/mac` or existing shared fixtures.
+4. **PR 4 — Stage 3 (Space, Workspace, Automations, External, Pull Requests):** Waits for Join Slices 3 to 5 (`memory-spaces`, unified lanes, and engine rooms) and Harness Connect. Wires live Space bindings, attached workspaces/worktrees, scheduled automations, imported external threads, and PR/output decorations.
+
+Each code pull request updates [STATUS.md](../../STATUS.md).
+
+## When It Goes Wrong
+
+Answering the five questions of [when-it-goes-wrong.md](when-it-goes-wrong.md):
+
+1. **No connection:** Organizing, grouping, sorting, filtering, archiving, and marking read all run locally on the Desk's data and need no network or AI model. If a local or cloud model is offline, sessions keep their saved harness label (`Local`, `Claude Code`) and status without blocking the sidebar.
+2. **Interrupted:** If the app quits, crashes, or the Mac sleeps while the Organize menu is open, the menu closes cleanly on reopen. View choices already saved in `localStorage` reopen as left (in `native-proof` mode, visit-scoped preferences reset cleanly to defaults, matching `LayoutPreferences`), and durable archive, pin, read, and manual-order commits follow the existing workspace save barrier with no partial writes.
+3. **Empty or first run:** On a fresh workspace with no sessions, or when active filters (such as `Archived Only` or `Last Activity: 7 days`) match zero sessions, the sidebar shows a plain empty state naming why nothing appears (for example, `"No archived sessions."` or `"No sessions match your current filters."`) along with a one-click **Reset filters** button that restores visibility without deleting anything.
+4. **Denied or stuck:** There is no permission or password prompt. If `localStorage` is unavailable, quota-full, or holds corrupt JSON for navigator preferences, the Desk falls back to default view settings (`Folders`, `Last Updated`, no filters) and shows a single quiet status notice; sessions and drafts are untouched. Pressing `Escape` or clicking outside always closes the flyout and returns focus cleanly. While the workspace is read-only after a save failure, view filters still work while durable actions (`Archive`, `Mark All as Read`, `Manual Order` drag) stay disabled with a plain explanation.
+5. **The error message:** Every warning uses plain words with no code names, for example: `"Sidebar view settings could not be saved. Your sessions and drafts are kept separately."` and `"Archive and read changes are off until saving works again."`
+
+## Finish Line
+
+1. `npm run check` (unit tests, type-check, build, and Playwright browser tests) passes in `apps/desk` for each stage, with zero changes required in `apps/mac` or `apps/desk/tests/fixtures/` for Stages 1 and 2.
+2. Owner trial checks (one check for every behavior promised above and in "When It Goes Wrong"):
+   - Open the Organize menu from the sliders button in `SESSIONS`; switch `Group By` (`Folders`, `Status`, `Harness`, `None`) and `Sort By` (`Last Updated`, `Last Prompt`, `Created`) and verify Cloudwork Canvas layout and folder hierarchy remain unchanged.
+   - Apply `Last Activity: 7 days` and `Show Side Chats: Off`; verify filtered-out sessions return immediately via **Reset filters** when an empty state appears.
+   - Verify right-edge `Timestamps` and `Unread dot` display cleanly at 260px rail width and that `Pin` and `...` buttons reveal on hover and keyboard focus.
+   - In `hover` and `hidden` rail modes, open Organize and its nested submenus; confirm the rail does not collapse and `Escape` closes the menu and restores focus.
+   - In Stage 2, archive a session, toggle `Archived Only`, unarchive it, trigger `Auto Pin`, manually unpin and confirm Auto Pin does not re-pin it, and run `Mark All as Read`.
+   - Corrupt `true-convo:desk:navigator:v1` in browser storage and reload; verify the Desk opens cleanly with default view settings, shows the plain warning, and leaves all sessions and drafts intact.
+   - Trigger a read-only save state; confirm view grouping and filtering still work while `Archive` and `Mark All as Read` are disabled with the plain message.
+
+— Antigravity (TCA Prime), Nexus Navigator sidebar controls design thread
