@@ -83,7 +83,7 @@ an open pull request:
 { "kind": "reply", "agent": "claude", "thread": "invented task name", "pull": 123, "inReplyTo": 456, "body": "Text.\n\nClaude, invented task name" }
 ```
 
-`agent` is `claude`, `codex` or `grokbot`. Merging, auto-merge, approving,
+`agent` is `antigravity`, `claude`, `codex` or `grokbot`. Merging, auto-merge, approving,
 closing, editing issue bodies and other labels are not handled here; they
 come with the routine moves, each with its own yes.
 

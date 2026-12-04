@@ -53,7 +53,7 @@ export function checkText(text, { agent, thread, what, signOff = true }) {
 /** Local review: by a different agent than the builder, for the same commit, clean or answered. */
 export function checkReview(review, { agent, commit }) {
   if (!review || typeof review !== 'object') return 'it has no local review record, so have a different agent review the commit and add the record';
-  if (!Object.hasOwn(AGENTS, review.reviewer)) return 'its local review names no known reviewer, so name claude, codex or grokbot';
+  if (!Object.hasOwn(AGENTS, review.reviewer)) return 'its local review names no known reviewer, so name antigravity, claude, codex or grokbot';
   if (review.reviewer === agent) return 'its local review is by the same agent that built it, so have a different agent review the commit';
   if (review.commit !== commit) return 'its local review is for a different commit, so have the reviewer review the commit being pushed';
   if (!REVIEW_RESULTS.includes(review.result)) return 'its local review still has open findings, so send it once the result is "clean" or "findings answered"';
@@ -68,7 +68,7 @@ export function checkReview(review, { agent, commit }) {
 export function checkRequest(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { why: "it isn't a request the gate can read, so write it as the README shows" };
   const { kind, agent, thread } = raw;
-  if (!Object.hasOwn(AGENTS, agent)) return { why: 'it names no known agent, so set "agent" to claude, codex or grokbot' };
+  if (!Object.hasOwn(AGENTS, agent)) return { why: 'it names no known agent, so set "agent" to antigravity, claude, codex or grokbot' };
   if (typeof thread !== 'string' || !thread.trim() || thread.length > 200 || thread.includes('\n')) {
     return { why: 'it names no thread or task, so set "thread" to one line naming yours' };
   }

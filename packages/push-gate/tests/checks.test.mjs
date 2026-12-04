@@ -166,6 +166,40 @@ test('plan test 8: a push request with no local review, or one reviewed by its o
   assert.equal(world.fake.pushes, 1);
 });
 
+test('antigravity is accepted as builder and independent reviewer, and still cannot review its own commit', async (t) => {
+  const world = await makeWorld(t);
+  const commit = world.commit('antigravity/sample');
+  const claudeCommit = world.commit('claude/sample-for-ag', { 'ag.txt': 'sample\n' });
+  const signOff = 'Antigravity, sample task';
+  world.pushRequest('ag-self-review', 'antigravity/sample', commit, {
+    agent: 'antigravity',
+    thread: 'sample task',
+    bundle: world.bundle('ag-self.bundle', 'antigravity/sample'),
+    review: { reviewer: 'antigravity', commit, result: 'clean' },
+    pullRequest: { title: 'Sample', body: `Done.\n\n${signOff}` },
+  });
+  world.pushRequest('ag-builder', 'antigravity/sample', commit, {
+    agent: 'antigravity',
+    thread: 'sample task',
+    branch: 'antigravity/sample-ok',
+    bundle: world.bundle('ag-ok.bundle', 'antigravity/sample'),
+    review: { reviewer: 'codex', commit, result: 'clean' },
+    pullRequest: { title: 'Sample', body: `Done.\n\n${signOff}` },
+  });
+  world.pushRequest('ag-reviewer', 'claude/sample-for-ag', claudeCommit, {
+    bundle: world.bundle('ag-rev.bundle', 'claude/sample-for-ag'),
+    review: { reviewer: 'antigravity', commit: claudeCommit, result: 'clean' },
+  });
+
+  await world.run();
+
+  assertRefused(world, 'ag-self-review', /its local review is by the same agent that built it/);
+  assert.equal(world.result('ag-builder').state, 'done');
+  assert.deepEqual(world.fake.pulls[0].labels, [{ name: 'agent: antigravity' }]);
+  assert.equal(world.result('ag-reviewer').state, 'done');
+  assert.match(world.fake.pulls[1].body, /^Local review: Antigravity reviewed commit [0-9a-f]{12}, result "clean" \(recorded by the push gate\)\.$/m);
+});
+
 test('a branch name with a space, "..", or a leading "-" is refused', () => {
   assert.equal(checkBranch('claude/push-gate-build'), null);
   assert.equal(checkBranch('OC-261112-push-gate'), null);
