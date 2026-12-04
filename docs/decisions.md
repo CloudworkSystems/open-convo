@@ -26,6 +26,7 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
 
 | ID | Date | Status | Topic |
 | --- | --- | --- | --- |
+| ADR-039 | Dec 4 | Active | Progressive passive/active approval model with code-enforced Mode 2 floor |
 | ADR-038 | Dec 4 | Active | Zero-AI standalone modules and clean OpenConvo separation |
 | ADR-037 | Dec 4 | Active | ADR format and status index inside `docs/decisions.md` |
 | ADR-036 | Nov 16 | Active | Agent wire MCP mailbox and Cam token exception |
@@ -66,6 +67,36 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
 | ADR-001 | Oct 13 | Active | Try each step in True Convo Test before the real app |
 
 ## New Decisions (ADR Format)
+
+### ADR-039: Progressive passive/active approval model with code-enforced Mode 2 floor
+
+- **Date:** December 4, 2026
+- **Status:** Active
+- **Context:** Approving every low-stakes memory, continuity suggestion, or
+  routine preference with an explicit click creates approval fatigue, while
+  letting an LLM's confidence score decide whether a high-stakes action can
+  pass without confirmation creates a security hole (a misclassified or
+  prompt-injected call could slip past a user who replies to continue the
+  thread).
+- **Decision:** Use a two-mode approval flow across memories, continuity, and
+  routine choices, governed by three rules: (1) deterministic code, never a
+  model's confidence score or user slider, enforces a hard Mode 2 (active
+  confirmation required) floor for spending, privacy, personal or client data,
+  credentials, deletion, external sends or publishing, permission changes, and
+  CODEOWNERS-protected files (including structural ADRs in
+  `docs/decisions.md`); (2) a user-controlled confidence slider tunes when
+  already-classified low-risk, reversible actions use Mode 1 (pre-selected
+  choice accepted passively on thread continuation) versus Mode 2; (3) Mode 1
+  requires an explicit opt-in per category as a visible standing rule that can
+  be switched off, displays a visible receipt whenever continuation passively
+  accepts a choice, and provides one-click Undo. The owner's yes: "agreed.
+  next step: 1" (Dec 4, 2026, Antigravity TCA Prime thread).
+- **Consequences:** Reduces friction for routine low-risk memories and
+  continuity updates while preserving [docs/foundations.md](foundations.md)
+  Principle 1 ("Silence is never consent" for risky or irreversible actions)
+  and Principle 12 (enforced boundary rather than prompt obedience).
+- **Revisit when:** The Decision Inbox and memory/continuity UI ship in step 5
+  and need concrete per-category slider defaults tested with real use.
 
 ### ADR-038: Zero-AI standalone modules and clean OpenConvo separation
 
