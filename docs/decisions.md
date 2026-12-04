@@ -81,16 +81,20 @@ in [STATUS.md](../STATUS.md); the full plan and history are in
 - **Decision:** Use a two-mode approval flow across memories, continuity, and
   routine choices, governed by three rules: (1) deterministic code, never a
   model's confidence score or user slider, enforces a hard Mode 2 (active
-  confirmation required) floor for spending, privacy, personal or client data,
-  credentials, deletion, external sends or publishing, permission changes, and
+  confirmation required) floor for spending, privacy, sensitive personal or
+  client data (health, family, finances, identity, clients, or employers),
+  credentials, deletion, deployments, external sends or publishing,
+  customer-facing changes, anything irreversible, permission changes, and
   CODEOWNERS-protected files (including structural ADRs in
   `docs/decisions.md`); (2) a user-controlled confidence slider tunes when
-  already-classified low-risk, reversible actions use Mode 1 (pre-selected
-  choice accepted passively on thread continuation) versus Mode 2; (3) Mode 1
-  requires an explicit opt-in per category as a visible standing rule that can
-  be switched off, displays a visible receipt whenever continuation passively
-  accepts a choice, and provides one-click Undo. The owner's yes: "agreed.
-  next step: 1" (Dec 4, 2026, Antigravity TCA Prime thread).
+  already-classified low-risk, reversible choices outside that floor (including
+  routine non-sensitive personal memories, preferences, and continuity
+  suggestions) use Mode 1 (pre-selected choice accepted passively on thread
+  continuation) versus Mode 2; (3) Mode 1 requires an explicit opt-in per
+  category as a visible standing rule that can be switched off, displays a
+  visible receipt whenever continuation passively accepts a choice, and
+  provides one-click Undo. The owner's yes: "agreed. next step: 1" (Dec 4,
+  2026, Antigravity TCA Prime thread).
 - **Consequences:** Reduces friction for routine low-risk memories and
   continuity updates while preserving [docs/foundations.md](foundations.md)
   Principle 1 ("Silence is never consent" for risky or irreversible actions)
