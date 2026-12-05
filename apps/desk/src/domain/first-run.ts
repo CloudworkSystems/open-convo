@@ -111,9 +111,13 @@ export function setupSummary(report: SetupReport): { ready: number; message: str
   return { ready: room.length, message: `${room.length} AI tools can join your first room. Two different AIs will talk in it.` };
 }
 
-/** Where a room question goes and who may be charged, said before it is sent. */
-export function roomDestination(report: SetupReport | null, sharedFacts: number): string {
-  const facts = sharedFacts > 0 ? ` and the ${sharedFacts === 1 ? 'fact' : `${sharedFacts} facts`} you shared` : '';
+/**
+ * Where a room question goes and who may be charged, said before it is sent.
+ * The engine gives the seats every fact the person has allowed AI tools to
+ * see, on this visit to Setup or before, so the line never gives a count.
+ */
+export function roomDestination(report: SetupReport | null): string {
+  const facts = ', with any facts you have allowed AI tools to see,';
   if (!report) return `Your question${facts} will go to the AI tools you use. A tool set up with an API key may charge that account.`;
   const room = roomTools(report);
   if (!room.length) return 'No AI tool that can join a room is ready (Claude, Gemini or Grok), so the room can\'t answer yet. Nothing is sent.';
@@ -169,7 +173,9 @@ export function nextFlow(flow: FirstRunFlow, event: FirstRunEvent): FirstRunFlow
     case 'setup-done': return flow.step === 'setup' ? { ...flow, step: 'questions' } : flow;
     case 'kept': return flow.kept.some((fact) => fact.memoryId === event.memoryId) ? flow : { ...flow, kept: [...flow.kept, { memoryId: event.memoryId, text: event.text }] };
     case 'questions-done': return flow.step === 'questions' ? { ...flow, step: flow.kept.length ? 'share' : 'room' } : flow;
-    case 'shared': return flow.step === 'share' ? { ...flow, step: 'room', kept: [], shared: event.allow, sharedCount: event.allow ? event.count : 0 } : flow;
+    // `count` is what the engine confirmed AI tools may see, whichever button was pressed:
+    // No doesn't take back a Yes the engine already saved.
+    case 'shared': return flow.step === 'share' ? { ...flow, step: 'room', kept: [], shared: event.allow, sharedCount: event.count } : flow;
     case 'room-done': return flow.step === 'room' ? { ...flow, step: 'done' } : flow;
   }
 }
@@ -177,6 +183,13 @@ export function nextFlow(flow: FirstRunFlow, event: FirstRunEvent): FirstRunFlow
 /** Plain words for a request that failed. Never the raw error. */
 export function plainFailure(error: unknown): string {
   if (error instanceof FirstRunTimeout) return 'That took too long. Try again.';
+  // Two refusals that trying again won't fix by itself.
+  if (error instanceof FirstRunRefused && error.message === 'memory-locked') {
+    return "The memory on this Mac couldn't be opened, so nothing was saved. Allow the Keychain request when your Mac asks, then try again.";
+  }
+  if (error instanceof FirstRunRefused && error.message === 'no-room-tools') {
+    return 'No AI tool that can join a room is ready. Set up Gemini, Claude or Grok, press Check again on the setup check, then ask again.';
+  }
   if (error instanceof FirstRunRefused) return "The engine couldn't do that. Try again, or come back to it later.";
   return "The engine isn't answering right now. Try again in a moment.";
 }

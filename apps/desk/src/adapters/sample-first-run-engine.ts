@@ -164,6 +164,9 @@ export class SampleFirstRunEngine implements FirstRunPort {
   async roomAsk(question: string): Promise<RoomResult> {
     await this.wait();
     if (!question.trim()) throw new FirstRunRefused('empty question');
+    // The same tools the sample setup check reports: none, so no room; with
+    // Claude's sign-in expired, Gemini alone plays both seats.
+    if (this.options.noTools) throw new FirstRunRefused('no-room-tools');
     const shared = [...this.cloud].length;
     const about = shared ? `Using the ${shared} fact${shared === 1 ? '' : 's'} you shared, ` : "You haven't shared anything about yourself yet, so ";
     const replies = [
@@ -176,8 +179,8 @@ export class SampleFirstRunEngine implements FirstRunPort {
         { name: 'Sample practical one', character: 'Gives concrete first steps' },
         { name: 'Sample friendly challenger', character: 'Asks the question that matters most' },
       ],
-      replies: this.expired ? replies.slice(1) : replies,
-      silent: this.expired ? [{ seat: 'Sample practical one', reason: "Claude's sign-in has expired.", fix: { text: 'Open Terminal, run this, sign in, then ask again.', command: 'claude auth login' } }] : [],
+      replies,
+      silent: [],
       factsShared: shared,
     };
   }

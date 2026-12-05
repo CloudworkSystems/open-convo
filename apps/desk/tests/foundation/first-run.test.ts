@@ -39,16 +39,30 @@ test('only Claude, Gemini and Grok count for the first room: ChatGPT alone is no
 });
 
 test('the room says where the question goes and which account may be charged, before it is sent', () => {
-  assert.equal(roomDestination(report([tool({}), gemini({ signIn: 'api-key' })]), 1),
-    'Your question and the fact you shared will go to Claude (Claude Code) and Gemini (Gemini CLI). An API key is set for Gemini (Gemini CLI), so that account may be charged.');
-  assert.equal(roomDestination(report([tool({})]), 0), 'Your question will go to Claude (Claude Code), which plays both agents.');
-  assert.equal(roomDestination(report([tool({ signIn: 'both' }), gemini({ signIn: 'api-key' }), grok()]), 3),
-    'Your question and the 3 facts you shared will go to two of these: Claude (Claude Code), Gemini (Gemini CLI) and Grok (Grok Build). An API key is set for Claude (Claude Code) and Gemini (Gemini CLI), so those accounts may be charged.');
+  assert.equal(roomDestination(report([tool({}), gemini({ signIn: 'api-key' })])),
+    'Your question, with any facts you have allowed AI tools to see, will go to Claude (Claude Code) and Gemini (Gemini CLI). An API key is set for Gemini (Gemini CLI), so that account may be charged.');
+  assert.equal(roomDestination(report([tool({})])), 'Your question, with any facts you have allowed AI tools to see, will go to Claude (Claude Code), which plays both agents.');
+  assert.match(roomDestination(report([tool({ signIn: 'both' }), gemini({ signIn: 'api-key' }), grok()])),
+    /will go to two of these: Claude \(Claude Code\), Gemini \(Gemini CLI\) and Grok \(Grok Build\)\. An API key is set for Claude \(Claude Code\) and Gemini \(Gemini CLI\), so those accounts may be charged\./);
   // The interview's tool can be ChatGPT on a subscription while the room's tool uses a key.
-  assert.match(roomDestination(report([codex(), grok({ signIn: 'api-key' })]), 0), /go to Grok \(Grok Build\), which plays both agents\. An API key is set for Grok/);
-  assert.match(roomDestination(report([codex({ signIn: 'api-key' })]), 0), /Nothing is sent/);
-  assert.match(roomDestination(null, 0), /may charge that account/);
+  assert.match(roomDestination(report([codex(), grok({ signIn: 'api-key' })])), /go to Grok \(Grok Build\), which plays both agents\. An API key is set for Grok/);
+  assert.match(roomDestination(report([codex({ signIn: 'api-key' })])), /Nothing is sent/);
+  assert.match(roomDestination(null), /may charge that account/);
   assert.match(LATER_DESTINATION, /With no tool ready, your answer stays on this Mac/);
+});
+
+test('a refusal that trying again will not fix says what has to change', () => {
+  assert.match(plainFailure(new FirstRunRefused('memory-locked')), /couldn't be opened, so nothing was saved\. Allow the Keychain request/);
+  assert.match(plainFailure(new FirstRunRefused('no-room-tools')), /Set up Gemini, Claude or Grok/);
+  assert.equal(plainFailure(new FirstRunRefused('unknown-fact')), "The engine couldn't do that. Try again, or come back to it later.");
+});
+
+test('the sample room matches the sample setup check: no tools, no room; Gemini alone plays both seats', async () => {
+  await assert.rejects(new SampleFirstRunEngine({ noTools: true }).roomAsk('Invented question'), (error: Error) => error instanceof FirstRunRefused && error.message === 'no-room-tools');
+  const expired = new SampleFirstRunEngine({ expiredClaude: true });
+  assert.equal(setupSummary(await expired.setupCheck()).ready, 1);
+  const room = await expired.roomAsk('Invented question');
+  assert.deepEqual([room.replies.length, room.silent.length], [2, 0]);
 });
 
 test('a background check keeps a draft of the question still due, and facts under review', () => {
@@ -70,7 +84,8 @@ test('facts kept before Setup was left are asked about when it is opened again, 
   const yes = nextFlow(flow, { type: 'shared', allow: true, count: 1 });
   assert.deepEqual([yes.step, yes.shared, yes.sharedCount, yes.kept.length], ['room', true, 1, 0]);
   assert.equal(nextFlow(flow, { type: 'shared', allow: true, count: 0 }).sharedCount, 0, 'yes, but the engine confirmed none');
-  assert.equal(nextFlow(flow, { type: 'shared', allow: false, count: 5 }).sharedCount, 0, 'no never counts');
+  const no = nextFlow(flow, { type: 'shared', allow: false, count: 1 });
+  assert.deepEqual([no.shared, no.sharedCount], [false, 1], 'No after a Yes the engine already saved: the room is still told what AI tools can see');
 });
 
 test('the screens go in order, and the sharing question only comes after a kept fact', () => {

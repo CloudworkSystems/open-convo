@@ -114,7 +114,7 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
 
     await expect(page.getByRole('heading', { name: 'Your first room' })).toBeVisible();
     // Before anything is sent: where it goes, and which account may be charged.
-    await expect(page.getByText('Your question and the fact you shared will go to Claude (Claude Code) and Gemini (Gemini CLI). An API key is set for Gemini (Gemini CLI), so that account may be charged.')).toBeVisible();
+    await expect(page.getByText('Your question, with any facts you have allowed AI tools to see, will go to Claude (Claude Code) and Gemini (Gemini CLI). An API key is set for Gemini (Gemini CLI), so that account may be charged.')).toBeVisible();
     await page.getByRole('textbox', { name: 'Your question' }).fill('How should I plan my week?');
     await page.getByRole('button', { name: 'Ask the room' }).click();
     const answers = page.getByLabel('Answers');
@@ -129,6 +129,8 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
     // A later question is due now that the first questions are done.
     const card = page.getByRole('complementary', { name: 'One quick question, if you have a moment' });
     await expect(card).toBeVisible();
+    // The card names the tool that would get the answer, and its billing, before Answer can be pressed.
+    await expect(card.getByText(/Your answer goes to Claude \(Claude Code\) \(signed in with your account/)).toBeVisible();
     await card.getByRole('button', { name: 'Stop asking' }).click();
     await expect(page.getByText(/no more questions/)).toBeVisible();
     await page.getByRole('button', { name: 'Close', exact: true }).click();
