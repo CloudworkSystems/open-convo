@@ -129,8 +129,8 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
     // A later question is due now that the first questions are done.
     const card = page.getByRole('complementary', { name: 'One quick question, if you have a moment' });
     await expect(card).toBeVisible();
-    // The card names the tool that would get the answer, and its billing, before Answer can be pressed.
-    await expect(card.getByText(/Your answer goes to Claude \(Claude Code\) \(signed in with your account/)).toBeVisible();
+    // On the sample engine the card says so, and warns of no charge that can't happen.
+    await expect(card.getByText('Sample run: your answer stays on this page. Nothing is saved and no AI is asked.')).toBeVisible();
     await card.getByRole('button', { name: 'Stop asking' }).click();
     await expect(page.getByText(/no more questions/)).toBeVisible();
     await page.getByRole('button', { name: 'Close', exact: true }).click();

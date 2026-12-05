@@ -116,6 +116,11 @@ public actor FirstRunHelperConnection: FirstRunAsking {
     private var generation = 0
     /// One request (or a start) at a time; another is refused `first-run-busy`.
     private var busy = false
+    /// Whether this helper process has answered a `setup.check`. Each helper
+    /// process detects the AI tools afresh, so a request that asks an AI is
+    /// taken only after the page has read that process's own setup report
+    /// (and so names the tool and billing that are true now).
+    private var setupChecked = false
     private var pending: (id: String, continuation: CheckedContinuation<Data, any Error>)?
     private var groupCleared = false
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
@@ -160,6 +165,11 @@ public actor FirstRunHelperConnection: FirstRunAsking {
         guard !busy else { return .refused(.busy) }
         busy = true
         defer { busy = false }
+        let asksAI = request == .interviewAnswer || request == .laterAnswer || request == .roomAsk
+        // No helper, or one whose setup report the page hasn't read: nothing
+        // is sent and nothing is started. The page's next `setup.check`
+        // starts the helper and shows what it found.
+        if asksAI, process == nil || !setupChecked { return .refused(.stopped) }
         if process == nil {
             switch await start() {
             case .ready: break
@@ -173,7 +183,9 @@ public actor FirstRunHelperConnection: FirstRunAsking {
         do {
             let reply = try await send(line, id: id, wait: waits.wait(for: request))
             switch FirstRunHelperCodec.read(reply, id: id, operation: request.rawValue) {
-            case .ok(let fields): return .reply(fields)
+            case .ok(let fields):
+                if request == .setupCheck { setupChecked = true }
+                return .reply(fields)
             case .refused(let reason): return .refused(reason)
             case .bad:
                 await endProcess()
@@ -213,6 +225,7 @@ public actor FirstRunHelperConnection: FirstRunAsking {
         }
         generation += 1
         process = spawned
+        setupChecked = false
         live.set(spawned)
         groupCleared = false
         let mine = generation

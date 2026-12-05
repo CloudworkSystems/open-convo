@@ -3455,7 +3455,11 @@ helper.
     reply, speaks another contract version or leaves an operation out of
     its `hello`, or the app is quitting. The
     helper was ended. The next request starts it again; nothing restarts by
-    itself.
+    itself. Also the answer to `interview.answer`, `later.answer` or
+    `room.ask` while no helper is running, or before the running helper
+    has answered a `setup.check`: nothing is sent or started, so the page
+    reads that helper's own setup report, and shows where the text would
+    go, before anything is sent to an AI.
   - `first-run-timeout`: no reply within the request's waiting time (5
     seconds, 30 for `setup.check`, 4 minutes for `interview.answer`,
     `later.answer` and `room.ask`). The helper's process group was ended.

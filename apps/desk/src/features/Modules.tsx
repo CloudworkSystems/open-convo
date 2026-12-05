@@ -120,7 +120,7 @@ export function Data({ saveStatus, onSetup, onReadHistory }: { saveStatus: SaveS
         </div>
         <div>
           <span>Connected AI models</span>
-          <strong>{realSetup ? 'Setup asks the AI tools you use · conversations here use demo replies' : 'None · demo replies only'}</strong>
+          <strong>{realSetup ? 'Setup asks the AI tools you use' : 'None · demo replies only'}</strong>
         </div>
         <div>
           <span>Learning from your records</span>

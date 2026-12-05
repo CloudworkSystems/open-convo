@@ -120,6 +120,9 @@
   border-radius: 10px;
   background: var(--tca-surface-1);
   max-width: 640px;
+  /* A long answer or fact scrolls inside the card, so its buttons and the Desk stay reachable. */
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
 }
 .later-question h3 { font-size: 13px; font-weight: 600; margin: 0; }
 .later-questions-switch { display: grid; gap: 4px; }

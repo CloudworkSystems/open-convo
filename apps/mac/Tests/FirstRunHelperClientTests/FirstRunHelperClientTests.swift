@@ -424,6 +424,9 @@ struct FirstRunHelperConnectionTests {
         #expect(next == .reply(try #require(Cases.okFields("interview.next", launch))))
         #expect(!setup.processes().isEmpty, "the helper runs")
         let empty: [String: JSONValue] = ["questionId": .string("name"), "answer": .string("   ")]
+        // A request that asks an AI is taken only after this helper process's own setup report was read.
+        #expect(await connection.ask(.interviewAnswer, body: empty) == .refused(.stopped), "no setup.check yet: nothing is sent")
+        #expect(await connection.ask(.setupCheck, body: [:]) == .reply(try #require(Cases.okFields("setup.check", [:]))))
         #expect(await connection.ask(.interviewAnswer, body: empty) == .refused("invalid-payload"))
         let answer: [String: JSONValue] = ["questionId": .string("name"), "answer": .string("I'm Sam Invented, short and direct please")]
         #expect(await connection.ask(.interviewAnswer, body: answer) == .reply(try #require(Cases.okFields("interview.answer", answer))),
@@ -513,6 +516,10 @@ struct FirstRunHelperConnectionTests {
         defer { setup.remove() }
         let connection = setup.connection("busy-slow")
         #expect(await connection.ask(.interviewNext, body: [:]) != .refused(.stopped))
+        guard case .reply = await connection.ask(.setupCheck, body: [:]) else {
+            Issue.record("setup.check didn't answer")
+            return
+        }
         let slow = Task { await connection.ask(.roomAsk, body: ["question": .string("Where do I start?")]) }
         try await Task.sleep(for: .milliseconds(300))
         #expect(await connection.ask(.interviewNext, body: [:]) == .refused(.busy))
