@@ -196,10 +196,11 @@ where they say so.
 
 One limit, written down so it isn't a surprise: a fact kept before Setup
 was left is still asked about in the sharing question when Setup is opened
-again in the same run of the app. After the app is quit and reopened it
-isn't, because the page keeps nothing between launches and contract
+again while the Desk's page stays loaded. After the page is loaded again
+(the app is quit and reopened, or the Desk is locked and unlocked) it
+isn't, because the page keeps nothing across a reload and contract
 version 2 has no request that lists kept facts not yet asked about. Such a
 fact stays on this Mac, which is the safe side. Asking again after a
-relaunch needs a new engine request and is not in this plan.
+reload needs a new engine request and is not in this plan.
 
 — Claude, first-run screens task (Mac session)

@@ -5,7 +5,7 @@ import { RoadmapBoard } from './RoadmapBoard';
 import { workspaceRoadmapCards } from '../domain/recovery-roadmap';
 import { folderOptions } from '../domain/folder-paths';
 import { useDeskRuntime } from '../app/runtime';
-import { FirstRunFlowView } from './FirstRun';
+import { FirstRunFlowView, useFirstRun } from './FirstRun';
 
 export interface SaveStatus {
   kind: 'saved' | 'saving' | 'error' | 'memory';
@@ -87,6 +87,8 @@ export function Work({
 
 export function Data({ saveStatus, onSetup, onReadHistory }: { saveStatus: SaveStatus; onSetup: () => void; onReadHistory?: () => void }) {
   const nativeProof = useDeskRuntime().mode === 'native-proof';
+  // With the real first-run engine, Setup can send answers to the person's own AI tools.
+  const realSetup = !useFirstRun().sample;
   return (
     <div className="module-page">
       <div className="module-page-heading">
@@ -118,7 +120,7 @@ export function Data({ saveStatus, onSetup, onReadHistory }: { saveStatus: SaveS
         </div>
         <div>
           <span>Connected AI models</span>
-          <strong>None · demo replies only</strong>
+          <strong>{realSetup ? 'Setup asks the AI tools you use · conversations here use demo replies' : 'None · demo replies only'}</strong>
         </div>
         <div>
           <span>Learning from your records</span>

@@ -183,6 +183,14 @@ function FirstQuestions({ report, onReport, onKept, onDone }: {
   // next question, so the line above the answer box names the tool that will
   // really get it, and how it is billed.
   const recheck = useRef(false);
+  // A request to an AI failed (a timeout or crash ends the helper, and the
+  // next request starts a new one, which may pick another tool). The setup
+  // check is read again at once, in the same wait. If that fails too, the
+  // screen can't name the tool, so Answer is off until a check succeeds.
+  const [unsure, setUnsure] = useState(false);
+  const checkTool = useCallback(() => {
+    void run(() => port.setupCheck()).then((value) => { if (value) { onReport(value); setUnsure(false); } });
+  }, [port, run, onReport]);
   const load = useCallback(() => {
     setNextFailed(false);
     void run(async () => {
@@ -215,12 +223,18 @@ function FirstQuestions({ report, onReport, onKept, onDone }: {
   return <section className="first-run-step" aria-labelledby="first-run-question-title">
     <h3 id="first-run-question-title">A few questions</h3>
     {intro && <p>{intro}</p>}
-    <p className="first-run-privacy">{answerDestination(report)}</p>
-    <Problem text={problem} onRetry={nextFailed ? load : undefined} />
+    <p className="first-run-privacy">{unsure ? "The engine couldn't say which AI tool would get your answer, so Answer is off until a check works." : answerDestination(report)}</p>
+    <Problem text={problem} onRetry={nextFailed ? load : unsure ? checkTool : undefined} />
     {question && !suggested && <form onSubmit={(event) => {
       event.preventDefault();
       if (!answer.trim() || busy) return;
-      void run(() => port.interviewAnswer(question.id, answer)).then((value) => {
+      if (unsure) return;
+      void run(async () => {
+        try { return await port.interviewAnswer(question.id, answer); } catch (error) {
+          try { onReport(await port.setupCheck()); } catch { setUnsure(true); }
+          throw error;
+        }
+      }).then((value) => {
         if (!value) return;
         // Only when a tool was named: with none ready the answer never left this Mac.
         if (value.note !== null && report?.prime) recheck.current = true;
@@ -232,7 +246,7 @@ function FirstQuestions({ report, onReport, onKept, onDone }: {
       <textarea id="first-run-answer" value={answer} maxLength={4000} disabled={busy} onChange={(event) => setAnswer(event.target.value)} />
       {busy && <p role="status">Thinking…</p>}
       <div className="first-run-actions">
-        <button type="submit" className="primary-button" disabled={busy || !answer.trim()}>Answer</button>
+        <button type="submit" className="primary-button" disabled={busy || !answer.trim() || unsure}>Answer</button>
         <button type="button" className="text-button" disabled={busy} onClick={() => void attempt(() => port.interviewSkip(question.id)).then((skipped) => { if (skipped) { setQuestion(undefined); setAnswer(''); load(); } })}>Skip</button>
         <button type="button" className="text-button" disabled={busy} onClick={() => void stop()}>Stop</button>
       </div>
@@ -265,36 +279,46 @@ function ShareQuestion({ kept, onDone }: { kept: { memoryId: string; text: strin
 
 // ------------------------------------------------------- 4. the first room
 
-function FirstRoom({ report, shared, sharedCount, onDone }: { report: SetupReport | null; shared: boolean | null; sharedCount: number; onDone: () => void }) {
+function FirstRoom({ report, onReport, shared, sharedCount, onDone }: {
+  report: SetupReport | null; onReport: (report: SetupReport) => void; shared: boolean | null; sharedCount: number; onDone: () => void;
+}) {
   const port = useFirstRun();
   const { busy, problem, run } = useRequest();
   const [question, setQuestion] = useState('');
   const [result, setResult] = useState<{ asked: string; room: RoomResult } | null>(null);
   // The answers on screen always belong to the question shown above them:
   // a new question clears the last one's answers before it is sent.
+  // As for an answer: after a failed request the tools are read again before another can be sent.
+  const [unsure, setUnsure] = useState(false);
+  const checkTool = () => void run(() => port.setupCheck()).then((value) => { if (value) { onReport(value); setUnsure(false); } });
   const ask = () => {
-    if (!question.trim() || busy) return;
+    if (!question.trim() || busy || unsure) return;
     const asked = question.trim();
     setResult(null);
-    void run(() => port.roomAsk(question)).then((value) => { if (value) setResult({ asked, room: value }); });
+    void run(async () => {
+      try { return await port.roomAsk(question); } catch (error) {
+        try { onReport(await port.setupCheck()); } catch { setUnsure(true); }
+        throw error;
+      }
+    }).then((value) => { if (value) setResult({ asked, room: value }); });
   };
   return <section className="first-run-step" aria-labelledby="first-run-room-title">
     <h3 id="first-run-room-title">Your first room</h3>
     <p>Ask anything. Two AI agents will talk it over{sharedCount > 0 ? `, using the ${sharedCount === 1 ? 'fact' : `${sharedCount} facts`} you shared` : ''}.</p>
     {shared === true && sharedCount === 0 && <p className="first-run-note">The facts you kept couldn't be shared, so the room won't use them. They are still in your memory on this Mac.</p>}
     {shared === false && sharedCount > 0 && <p className="first-run-note">{sharedCount === 1 ? 'One of those facts was' : `${sharedCount} of those facts were`} already shared with your AI tools, and No doesn't take that back.</p>}
-    <p className="first-run-privacy">{roomDestination(report)}</p>
+    <p className="first-run-privacy">{unsure ? "The engine couldn't say which AI tools would get your question, so asking is off until a check works." : roomDestination(report)}</p>
     <form onSubmit={(event) => { event.preventDefault(); ask(); }}>
       <label htmlFor="first-run-room-question">Your question</label>
       <textarea id="first-run-room-question" value={question} maxLength={2000} disabled={busy} placeholder="For example: how should I plan my week?"
         onChange={(event) => setQuestion(event.target.value)} />
       <div className="first-run-actions">
-        <button type="submit" className="primary-button" disabled={busy || !question.trim()}>Ask the room</button>
+        <button type="submit" className="primary-button" disabled={busy || !question.trim() || unsure}>Ask the room</button>
         {!result && <button type="button" className="text-button" disabled={busy} onClick={onDone}>Not now</button>}
       </div>
     </form>
     {busy && <p role="status">The two AIs are thinking. This can take a minute.</p>}
-    <Problem text={problem} onRetry={ask} />
+    <Problem text={problem} onRetry={unsure ? checkTool : ask} />
     {result && <div className="first-run-room" aria-label="Answers">
       <p className="first-run-quote">You asked: “{result.asked}”</p>
       {result.room.replies.map((reply, index) => <article key={`${reply.from}-${index}`}><h4>{reply.from}</h4><p>{reply.body}</p></article>)}
@@ -333,7 +357,7 @@ export function FirstRunFlowView({ onFinish }: { onFinish: () => void }) {
     {flow.step === 'setup' && <SetupCheck onDone={(value) => { setReport(value); dispatch({ type: 'setup-done' }); }} />}
     {flow.step === 'questions' && <FirstQuestions report={report} onReport={setReport} onKept={onKept} onDone={questionsDone} />}
     {flow.step === 'share' && <ShareQuestion kept={flow.kept} onDone={(allow, count) => { keptWaiting.delete(port); dispatch({ type: 'shared', allow, count }); }} />}
-    {flow.step === 'room' && <FirstRoom report={report} shared={flow.shared} sharedCount={flow.sharedCount} onDone={() => dispatch({ type: 'room-done' })} />}
+    {flow.step === 'room' && <FirstRoom report={report} onReport={setReport} shared={flow.shared} sharedCount={flow.sharedCount} onDone={() => dispatch({ type: 'room-done' })} />}
     {flow.step === 'done' && <section className="first-run-step"><h3>You're set up</h3>
       <p>Now and then an agent may ask one more question. You can turn that off in Help and application options.</p>
       <div className="first-run-actions"><button type="button" className="primary-button" onClick={onFinish}>Go to Nexus <Icon name="arrow" size={16} /></button></div>
@@ -364,6 +388,8 @@ export function LaterQuestionCard() {
   useEffect(() => {
     if (dueId === null) return;
     let current = true;
+    // A question that has come due takes the place of an old "Thanks" or "Skipped" line.
+    setThanks(null);
     setDestination(null);
     port.setupCheck().then((value) => { if (current) setDestination(answerDestination(value)); },
       () => { if (current) setToolCheck((now) => ({ ...now, failed: true })); });
@@ -387,7 +413,7 @@ export function LaterQuestionCard() {
   const finished = useCallback((words: string) => { setCard({ question: null, answer: '', suggested: null }); setThanks(words); }, []);
   if (thanks) return <aside className="later-question" role="status"><p>{thanks}</p><button type="button" className="text-button" onClick={() => setThanks(null)}>Close</button></aside>;
   if (!question || notNow) return null;
-  return <aside className="later-question" aria-labelledby="later-question-title">
+  return <aside className="later-question" aria-labelledby="later-question-title" data-preview-refresh-hold={answer.trim() || busy || suggested ? 'later-question' : undefined}>
     <h3 id="later-question-title">One quick question, if you have a moment</h3>
     <p className="first-run-privacy">{destination ?? (toolCheck.failed ? LATER_DESTINATION : 'Checking which AI tool would get your answer…')}</p>
     {/* Answer stays off until the card can name the tool: the retry is of the tool check, never of the answer. */}
@@ -397,7 +423,10 @@ export function LaterQuestionCard() {
     {!suggested ? <form onSubmit={(event) => {
       event.preventDefault();
       if (!answer.trim() || busy || destination === null) return;
-      void run(() => port.laterAnswer(question.id, answer)).then((value) => { if (value) setSuggested(value); });
+      void run(() => port.laterAnswer(question.id, answer)).then((value) => {
+        // After a failed request the tool is read again before another answer can be sent.
+        if (value) setSuggested(value); else setToolCheck((now) => ({ failed: false, tries: now.tries + 1 }));
+      });
     }}>
       <label htmlFor="later-question-answer">{question.ask}</label>
       <textarea id="later-question-answer" value={answer} maxLength={4000} disabled={busy} onChange={(event) => setAnswer(event.target.value)} />
