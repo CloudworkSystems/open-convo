@@ -1,6 +1,6 @@
 # Nexus Navigator: Sidebar Organization Controls
 
-Status: Draft (December 5, 2026): proposed for owner review after design choices D1 to D3 (December 4, 2026) and Codex round-1 and round-2 P1 revisions (build-order gate at PLAN.md step 7, legacy-safe unread state rules, Show Side Chats hiding rule, and full failure-path owner trial checks); not yet merged or started.
+Status: Draft (December 5, 2026): proposed for owner review after design choices D1 to D3 (December 4, 2026) and Codex rounds 1 to 3 P1 revisions (build-order gate at PLAN.md step 7, derived conversation activity timestamp, legacy-safe unread state rules, side-chat hiding and pin-nesting precedence, and full failure-path owner trial checks); not yet merged or started.
 
 Builder: a Desk building session, starting only once the build reaches PLAN.md step 7 (or a separate owner-approved revision of PLAN.md moves sidebar organization earlier), active `apps/desk` and `apps/mac` claims clear, and `main` is current. Reviewers: Codex on every push, plus an independent review (GrokBot, or a fresh Claude review standing in), and a coordinator check against this plan. Finish line: under "Finish Line" below.
 
@@ -24,16 +24,16 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
 ### Menu Structure
 
 1. **Group By `>`** (single-select radio list with checkmark):
-   - **Folders** (default): Preserves the nested `Goal` folder tree plus `Ungrouped sessions`. Pinned items float to the top of their own folder without altering nesting.
+   - **Folders** (default): Preserves the nested `Goal` folder tree plus `Ungrouped sessions`. Pinned top-level folders and top-level sessions float to the top of their own folder without altering nesting (pinned side chats follow rule 3 below).
    - **Status**: Operational state derived from `conversationRuns`, `messages`, `drafts`, and later engine room `waitingForYou` or pending Progressively Passive Permissioning (PPP) decision cards: `Needs you` (interrupted, failed, stopped, waiting for approval, or unanswered decision card), `Running`, `Drafting` (non-empty unsaved draft), and `Idle`.
    - **Harness**: Derived from `session.participantChoice`: `Local`, `Claude Code`, `Sample simulation`, `Unassigned`, expanding to additional engine lanes and multi-agent rooms in Stage 3.
    - **Space** (Stage 3): `Personal`, `Business`, `Family`, or `Unassigned`, following `packages/memory-spaces` (`spaces not projects`). Disabled with a plain note until folders or sessions carry space bindings.
    - **Workspace** (Stage 3): Attached local folder or repository path, once rooms or external harness bindings supply it.
    - **None**: Flat sorted list with no folder headers.
-   - In every non-folder Group By mode, a collapsible **Pinned** section appears at the top.
+   - In every non-folder Group By mode, a collapsible **Pinned** section appears at the top for pinned top-level sessions (with their nested side chats attached beneath them; see rule 3 below).
 
 2. **Sort By `>`** (single-select radio list with checkmark):
-   - **Last Updated** (default): Descending by `session.updatedAt`.
+   - **Last Updated** (default): Descending by derived `lastActivityAt`, defined as the newest timestamp among `session.updatedAt`, the session's `messages[].createdAt`, and the session's `conversationRuns[]` (`updatedAt`, or `closure.at` if later). This ensures real participant prompts and replies rise to the top even though `prepareConversationRun` and `saveConversationRunCheckpoint` do not advance `session.updatedAt`.
    - **Last Prompt** (Stage 1): Descending by the timestamp of the owner's latest sent message in `messages` or `conversationRuns`, ignoring renames or background updates.
    - **Created** (Stage 1): Descending by `session.createdAt`.
    - **Unread First** (Stage 2): Unread sessions first (sorted by `Last Updated`), followed by read sessions (sorted by `Last Updated`).
@@ -45,7 +45,7 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
 
 4. **Advanced** (collapsible disclosure, closed by default):
    - **Filters `>`** (nested flyout):
-     - **Last Activity `>`** (`Any time`, `7 days`, `14 days`, `21 days`, Stage 1 from `session.updatedAt`).
+     - **Last Activity `>`** (`Any time`, `7 days`, `14 days`, `21 days`, Stage 1 from derived `lastActivityAt` above).
      - **Show Side Chats** (toggle, default `On`, Stage 1): Hides nested `sideOf` chats when scanning top-level conversations.
      - **Pinned Only** (toggle, default `Off`, Stage 1).
      - **Unread Only** (toggle, default `Off`, Stage 2).
@@ -54,7 +54,7 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
    - **Subtitle `>`** (single muted line under each session title):
      - `None` (default), `Folder path` (Stage 1), `Session intent` (Stage 1, from `session.intent`), `Harness & model` (Stage 1, from `participantChoice`), `Last message` (Stage 1), `Space` (Stage 3), `Worktree / Workspace` (Stage 3).
    - **Decorations `>`** (independent toggles):
-     - `Timestamps` (compact right-aligned age such as `2m`, `1d`, `8mo`, Stage 1).
+     - `Timestamps` (compact right-aligned age such as `2m`, `1d`, `8mo`, derived from `lastActivityAt`, Stage 1).
      - `Status indicator` (shown only for `Running`, `Needs you`, or `Drafting`, Stage 1).
      - `Harness badge` (Stage 1).
      - `Pin icon` (default `On`, Stage 1).
@@ -70,7 +70,10 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
 
 1. **Right-edge density (owner choice D2, December 4, 2026):** At rest on desktop pointers, `Timestamps` and the `Unread dot` occupy the right edge of a session row so 260px rows stay uncluttered. The `Pin` and `...` buttons appear on row hover or keyboard `:focus-within`. Pinned sessions keep a subtle pinned marker when `Pin icon` is enabled, and coarse-pointer (`pointer: coarse`) or mobile drawer views keep row actions reachable without hover.
 2. **Keyboard access:** The Organize button, flyout menu, submenus, toggles, and `Auto Pin` info tooltip are fully reachable by keyboard (`Enter`, `Space`, `ArrowUp`, `ArrowDown`, `ArrowRight` / `ArrowLeft` to open/close submenus, `Escape` to step back or close and restore focus to the trigger).
-3. **Side chats stay attached:** When `Show Side Chats` is `Off`, side-chat rows (`session.sideOf`) are hidden from the sidebar. When `Show Side Chats` is `On`, side chats stay nested immediately under their parent session across `Group By` and `Sort By` modes; only if another filter (such as `Archived Only`) hides the parent while the side chat itself matches does the side chat appear on its own with a `Side chat of <parent>` subtitle.
+3. **Side chats stay attached (nesting overrides top-level pin placement):** When `Show Side Chats` is `Off`, side-chat rows (`session.sideOf`) are hidden from the sidebar. When `Show Side Chats` is `On`, nesting takes precedence over top-level pin placement so a side chat never detaches from its parent session:
+   - A pinned side chat whose parent is visible stays nested immediately beneath its parent, floats first among sibling side chats of that parent, and keeps its visible pin marker; it does not move into the top-level **Pinned** section or above unpinned top-level sessions on its own.
+   - Moving or pinning a parent session moves its nested side chats along with it.
+   - Only when `Show Side Chats` is `On` and an active filter (such as `Archived Only` or `Pinned Only`) hides the parent while the side chat itself matches does the side chat appear on its own with a `Side chat of <parent>` subtitle.
 4. **Folders, Spaces, and Canvas stay distinct:**
    - **Space** is the memory and privacy boundary (`Personal`, `Business`, `Family`).
    - **Navigator Folder** (`Goal`) is the owner's Finder-like organization tree and intent signal.
