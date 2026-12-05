@@ -175,7 +175,7 @@ sign-in shows `claude auth login`; an API key variable set in Terminal shows
 
 ## Revision, December 5, 2026
 
-Two owner decisions, given in the Claude thread "Fix first-run pull request"
+Two owner decisions, given in the Claude session that repaired pull request #338,
 on December 5, 2026, on decision cards. They change the text above only
 where they say so.
 
