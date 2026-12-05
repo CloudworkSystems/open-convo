@@ -1,6 +1,6 @@
 # Engine Join, Slices 1 And 2: The Engine Helper And A Read-Only Runs Screen
 
-Status: Built (Dec 5, 2026): all six pull requests are merged (#334, #335, #337, #343, #344, #345) and the owner's trial passed on December 3 and 5 ([results](engine-join-owner-trial.md)), with one variant not run (quitting with Command-Q). Kept for reference.
+Status: Built (Dec 5, 2026): all six pull requests are merged (#334, #335, #337, #343, #344, #345) and the owner's trial passed on December 3 and 5 ([results](engine-join-owner-trial.md)). Kept for reference.
 
 Builder: a Claude building session from the owner's CONVO-CORE project
 (`cloudwork-bot`). Reviewers: Codex on every pull request, plus the usual

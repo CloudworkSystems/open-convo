@@ -81,8 +81,7 @@ chats only). Scope:
   read-only helper, shows the "Engine:" line and the read-only Runs screen
   (#335, #337, #343, #344, #345); the real app is unchanged. The owner's
   trial passed on December 3 and 5
-  ([results](docs/plans/engine-join-owner-trial.md)), with one variant not
-  run (quitting with Command-Q). Plan:
+  ([results](docs/plans/engine-join-owner-trial.md)). Plan:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.

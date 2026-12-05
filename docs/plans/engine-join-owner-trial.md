@@ -1,8 +1,8 @@
 # Engine Join: The Owner's Trial
 
 Status: Built (Dec 5, 2026): the owner ran it on December 3 and 5, 2026 on a
-True Convo Test built from `main` at `33d09d6`; every check passed except one
-variant not run (quitting with Command-Q). See "Results".
+True Convo Test built from `main` at `33d09d6`; every check passed. See
+"Results".
 
 Builder: the Claude building session from the CONVO-CORE project. Reviewers:
 Codex, plus the independent review. Finish line: every check below passes on
@@ -140,7 +140,7 @@ Part 1, December 3, 2026: "everything was as you predicted".
 | Check | Result |
 | --- | --- |
 | 1. Running | Passed: "Engine: running (0.1.0)" with the Runs button. |
-| 2. Nothing left behind | Passed for quit from the menu (December 3) and for a force kill (December 5): no helper process was left ten seconds later. **Not run:** quitting with Command-Q. |
+| 2. Nothing left behind | Passed all three ways: quit from the menu (December 3), a force kill (December 5) and Command-Q with the Desk window in front (December 5, "did close the app instantly ... nothing printed when I ran the command"). No helper process was left ten seconds later. |
 | 3. A job shows up | Passed: "No jobs have run yet" first; then one invented job, run with the free echo worker, appeared by itself within seconds, with its one step marked failed (the echo worker cannot do the work, as expected). No prompt, reply or command output was shown. |
 
 Part 2, December 5, 2026: "all steps matched what you said", and for the
@@ -165,7 +165,9 @@ Two things the trial showed that the checklist above did not say:
 - While True Convo Test runs, two processes carry the helper's path: the
   supervisor and the helper. Both go when the app quits or is killed.
 
-Still open: quitting with Command-Q was not tried. The quit path it uses is
-the same one as quitting from the menu.
+One thing the owner met that is not part of this plan: on December 5 True
+Convo Test would not start while the real True Convo was running, and he had
+to force quit the real app in Activity Monitor first. On December 3 the two
+ran side by side. Not looked into here.
 
 — Claude, CONVO-CORE project, thread "Join slices 1 and 2"
