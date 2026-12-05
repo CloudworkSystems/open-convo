@@ -6,8 +6,8 @@ import { createContext, useCallback, useContext, useEffect, useReducer, useRef, 
 import { SampleFirstRunEngine } from '../adapters/sample-first-run-engine';
 import { DeskRuntimeContext } from '../app/runtime';
 import {
-  answerDestination, nextFlow, plainFailure, setupSummary, startFlow, toolLine,
-  type AnswerResult, type FirstQuestion, type FirstRunPort, type LaterQuestion, type RoomResult, type SetupReport, type SuggestedFact, type ToolFix,
+  LATER_DESTINATION, answerDestination, laterRefresh, nextFlow, plainFailure, roomDestination, setupSummary, startFlow, toolLine,
+  type AnswerResult, type FirstQuestion, type FirstRunFlow, type FirstRunPort, type LaterCard, type RoomResult, type SetupReport, type SuggestedFact, type ToolFix,
 } from '../domain/first-run';
 import { Icon } from '../ui/Icon';
 import './first-run.css';
@@ -39,6 +39,13 @@ export function FirstRunOpener({ onOpen }: { onOpen: () => void }) {
   return null;
 }
 
+// Facts kept in the questions and not yet asked about in the sharing
+// question, per engine. They outlive the Setup screens, so leaving Setup and
+// coming back still asks the one sharing question about them. A relaunch
+// starts empty (the page keeps nothing between launches): those facts stay
+// on this Mac until the person shares each one from memory.
+const keptWaiting = new WeakMap<FirstRunPort, FirstRunFlow['kept']>();
+
 // The settings switch and the card share one "on" value on this page.
 const laterListeners = new Set<() => void>();
 const laterChanged = () => laterListeners.forEach((listener) => listener());
@@ -53,7 +60,13 @@ function useRequest() {
     setBusy(true); setProblem(null);
     try { return await request(); } catch (error) { if (mounted.current) setProblem(plainFailure(error)); return undefined; } finally { if (mounted.current) setBusy(false); }
   }, []);
-  return { busy, problem, run, clear: () => setProblem(null) };
+  /** For a request with no reply fields: true only when the engine accepted it. */
+  const attempt = useCallback(async (request: () => Promise<unknown>): Promise<boolean> => {
+    let accepted = false;
+    await run(async () => { await request(); accepted = true; });
+    return accepted;
+  }, [run]);
+  return { busy, problem, run, attempt, clear: () => setProblem(null) };
 }
 
 function Problem({ text, onRetry }: { text: string | null; onRetry?: () => void }) {
@@ -149,15 +162,18 @@ function FactReview({ facts, note, decide, onDone }: {
 
 function FirstQuestions({ destination, onKept, onDone }: { destination: string; onKept: (memoryId: string, text: string) => void; onDone: () => void }) {
   const port = useFirstRun();
-  const { busy, problem, run } = useRequest();
+  const { busy, problem, run, attempt } = useRequest();
   const [intro, setIntro] = useState('');
   const [question, setQuestion] = useState<FirstQuestion | null | undefined>(undefined);
+  // The read of the next question failed: the screen offers that read again.
+  const [nextFailed, setNextFailed] = useState(false);
   const [answer, setAnswer] = useState('');
   const [suggested, setSuggested] = useState<AnswerResult | null>(null);
   const [nudge, setNudge] = useState<string | null>(null);
   const load = useCallback(() => {
+    setNextFailed(false);
     void run(() => port.interviewNext()).then((value) => {
-      if (!value) return;
+      if (!value) { setNextFailed(true); return; }
       setIntro(value.intro); setQuestion(value.question); setAnswer(''); setSuggested(null);
     });
   }, [port, run]);
@@ -183,7 +199,7 @@ function FirstQuestions({ destination, onKept, onDone }: { destination: string; 
     <h3 id="first-run-question-title">A few questions</h3>
     {intro && <p>{intro}</p>}
     <p className="first-run-privacy">{destination}</p>
-    <Problem text={problem} onRetry={question === undefined ? load : undefined} />
+    <Problem text={problem} onRetry={nextFailed ? load : undefined} />
     {question && !suggested && <form onSubmit={(event) => {
       event.preventDefault();
       if (!answer.trim() || busy) return;
@@ -195,7 +211,7 @@ function FirstQuestions({ destination, onKept, onDone }: { destination: string; 
       {busy && <p role="status">Thinking…</p>}
       <div className="first-run-actions">
         <button type="submit" className="primary-button" disabled={busy || !answer.trim()}>Answer</button>
-        <button type="button" className="text-button" disabled={busy} onClick={() => void run(() => port.interviewSkip(question.id)).then(() => load())}>Skip</button>
+        <button type="button" className="text-button" disabled={busy} onClick={() => void attempt(() => port.interviewSkip(question.id)).then((skipped) => { if (skipped) load(); })}>Skip</button>
         <button type="button" className="text-button" disabled={busy} onClick={() => void stop()}>Stop</button>
       </div>
     </form>}
@@ -205,10 +221,13 @@ function FirstQuestions({ destination, onKept, onDone }: { destination: string; 
 
 // ----------------------------------------------- 3. the sharing question
 
-function ShareQuestion({ kept, onDone }: { kept: { memoryId: string; text: string }[]; onDone: (allow: boolean) => void }) {
+function ShareQuestion({ kept, onDone }: { kept: { memoryId: string; text: string }[]; onDone: (allow: boolean, count: number) => void }) {
   const port = useFirstRun();
   const { busy, problem, run } = useRequest();
-  const answer = (allow: boolean) => void run(() => port.factsShare(kept.map((fact) => fact.memoryId), allow)).then((value) => { if (value) onDone(allow); });
+  // What the room is told comes from the engine's confirmed list, never from the button pressed.
+  const answer = (allow: boolean) => void run(() => port.factsShare(kept.map((fact) => fact.memoryId), allow)).then((value) => {
+    if (value) onDone(allow, allow ? kept.filter((fact) => value.allowed.includes(fact.memoryId)).length : 0);
+  });
   return <section className="first-run-step" aria-labelledby="first-run-share-title">
     <h3 id="first-run-share-title">One last question</h3>
     <p>May the AI tools you use see the {kept.length === 1 ? 'fact' : `${kept.length} facts`} you just kept, so their answers fit your situation?</p>
@@ -224,15 +243,24 @@ function ShareQuestion({ kept, onDone }: { kept: { memoryId: string; text: strin
 
 // ------------------------------------------------------- 4. the first room
 
-function FirstRoom({ shared, onDone }: { shared: boolean | null; onDone: () => void }) {
+function FirstRoom({ report, shared, sharedCount, onDone }: { report: SetupReport | null; shared: boolean | null; sharedCount: number; onDone: () => void }) {
   const port = useFirstRun();
   const { busy, problem, run } = useRequest();
   const [question, setQuestion] = useState('');
-  const [result, setResult] = useState<RoomResult | null>(null);
-  const ask = () => { if (question.trim() && !busy) void run(() => port.roomAsk(question)).then((value) => { if (value) setResult(value); }); };
+  const [result, setResult] = useState<{ asked: string; room: RoomResult } | null>(null);
+  // The answers on screen always belong to the question shown above them:
+  // a new question clears the last one's answers before it is sent.
+  const ask = () => {
+    if (!question.trim() || busy) return;
+    const asked = question.trim();
+    setResult(null);
+    void run(() => port.roomAsk(question)).then((value) => { if (value) setResult({ asked, room: value }); });
+  };
   return <section className="first-run-step" aria-labelledby="first-run-room-title">
     <h3 id="first-run-room-title">Your first room</h3>
-    <p>Ask anything. Two AI agents will talk it over{shared ? ', using the facts you shared' : ''}.</p>
+    <p>Ask anything. Two AI agents will talk it over{sharedCount > 0 ? `, using the ${sharedCount === 1 ? 'fact' : `${sharedCount} facts`} you shared` : ''}.</p>
+    {shared && sharedCount === 0 && <p className="first-run-note">The facts you kept couldn't be shared, so the room won't use them. They are still in your memory on this Mac.</p>}
+    <p className="first-run-privacy">{roomDestination(report, sharedCount)}</p>
     <form onSubmit={(event) => { event.preventDefault(); ask(); }}>
       <label htmlFor="first-run-room-question">Your question</label>
       <textarea id="first-run-room-question" value={question} maxLength={2000} disabled={busy} placeholder="For example: how should I plan my week?"
@@ -245,8 +273,9 @@ function FirstRoom({ shared, onDone }: { shared: boolean | null; onDone: () => v
     {busy && <p role="status">The two AIs are thinking. This can take a minute.</p>}
     <Problem text={problem} onRetry={ask} />
     {result && <div className="first-run-room" aria-label="Answers">
-      {result.replies.map((reply, index) => <article key={`${reply.from}-${index}`}><h4>{reply.from}</h4><p>{reply.body}</p></article>)}
-      {result.silent.map((seat) => <article key={seat.seat} className="silent"><h4>{seat.seat} didn't answer</h4><p>{seat.reason}</p>{seat.fix && <FixSteps fix={seat.fix} />}</article>)}
+      <p className="first-run-quote">You asked: “{result.asked}”</p>
+      {result.room.replies.map((reply, index) => <article key={`${reply.from}-${index}`}><h4>{reply.from}</h4><p>{reply.body}</p></article>)}
+      {result.room.silent.map((seat) => <article key={seat.seat} className="silent"><h4>{seat.seat} didn't answer</h4><p>{seat.reason}</p>{seat.fix && <FixSteps fix={seat.fix} />}</article>)}
       <div className="first-run-actions"><button type="button" className="primary-button" onClick={onDone}>Finish setup <Icon name="check" size={16} /></button></div>
     </div>}
   </section>;
@@ -257,9 +286,14 @@ function FirstRoom({ shared, onDone }: { shared: boolean | null; onDone: () => v
 const STEP_NAMES = ['Setup check', 'Questions', 'Sharing', 'First room'] as const;
 
 export function FirstRunFlowView({ onFinish }: { onFinish: () => void }) {
-  const [flow, dispatch] = useReducer(nextFlow, undefined, startFlow);
+  const port = useFirstRun();
+  const [flow, dispatch] = useReducer(nextFlow, undefined, () => startFlow(keptWaiting.get(port)));
   const [report, setReport] = useState<SetupReport | null>(null);
-  const onKept = useCallback((memoryId: string, text: string) => dispatch({ type: 'kept', memoryId, text }), []);
+  const onKept = useCallback((memoryId: string, text: string) => {
+    const waiting = keptWaiting.get(port) ?? [];
+    if (!waiting.some((fact) => fact.memoryId === memoryId)) keptWaiting.set(port, [...waiting, { memoryId, text }]);
+    dispatch({ type: 'kept', memoryId, text });
+  }, [port]);
   const questionsDone = useCallback(() => dispatch({ type: 'questions-done' }), []);
   const current = flow.step === 'setup' ? 0 : flow.step === 'questions' ? 1 : flow.step === 'share' ? 2 : 3;
   return <div className="first-run" data-first-run-step={flow.step}>
@@ -269,8 +303,8 @@ export function FirstRunFlowView({ onFinish }: { onFinish: () => void }) {
     </ol>}
     {flow.step === 'setup' && <SetupCheck onDone={(value) => { setReport(value); dispatch({ type: 'setup-done' }); }} />}
     {flow.step === 'questions' && <FirstQuestions destination={answerDestination(report)} onKept={onKept} onDone={questionsDone} />}
-    {flow.step === 'share' && <ShareQuestion kept={flow.kept} onDone={(allow) => dispatch({ type: 'shared', allow })} />}
-    {flow.step === 'room' && <FirstRoom shared={flow.shared} onDone={() => dispatch({ type: 'room-done' })} />}
+    {flow.step === 'share' && <ShareQuestion kept={flow.kept} onDone={(allow, count) => { keptWaiting.delete(port); dispatch({ type: 'shared', allow, count }); }} />}
+    {flow.step === 'room' && <FirstRoom report={report} shared={flow.shared} sharedCount={flow.sharedCount} onDone={() => dispatch({ type: 'room-done' })} />}
     {flow.step === 'done' && <section className="first-run-step"><h3>You're set up</h3>
       <p>Now and then an agent may ask one more question. You can turn that off in Help and application options.</p>
       <div className="first-run-actions"><button type="button" className="primary-button" onClick={onFinish}>Go to Nexus <Icon name="arrow" size={16} /></button></div>
@@ -285,31 +319,35 @@ const LATER_CHECK_MS = 60 * 60 * 1000;
 
 export function LaterQuestionCard() {
   const port = useFirstRun();
-  const { busy, problem, run } = useRequest();
-  const [question, setQuestion] = useState<LaterQuestion | null>(null);
-  const [answer, setAnswer] = useState('');
-  const [suggested, setSuggested] = useState<AnswerResult | null>(null);
+  const { busy, problem, run, attempt } = useRequest();
+  const [card, setCard] = useState<LaterCard>({ question: null, answer: '', suggested: null });
+  const { question, answer, suggested } = card;
+  const setAnswer = (value: string) => setCard((now) => ({ ...now, answer: value }));
+  const setSuggested = (value: AnswerResult) => setCard((now) => ({ ...now, suggested: value }));
   const [notNow, setNotNow] = useState(false);
   const [thanks, setThanks] = useState<string | null>(null);
+  // A check never erases a draft of the question still due, or facts under review.
   const ask = useCallback(async () => {
     try {
       const value = await port.laterNext();
-      setQuestion(value.question); setAnswer(''); setSuggested(null);
+      setCard((now) => laterRefresh(now, value.question));
     } catch { /* a later question is never worth an error message */ }
   }, [port]);
   useEffect(() => {
     void ask();
-    const timer = setInterval(() => void ask(), LATER_CHECK_MS);
+    // "Not now" puts the card away until the next hourly check, not for good.
+    const timer = setInterval(() => { setNotNow(false); void ask(); }, LATER_CHECK_MS);
     laterListeners.add(ask);
     return () => { clearInterval(timer); laterListeners.delete(ask); };
   }, [ask]);
   const decide = useCallback(async (fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string) => Boolean(await run(() => port.factDecide(fact.factId, decision, text))), [port, run]);
-  const finished = useCallback((words: string) => { setQuestion(null); setSuggested(null); setThanks(words); }, []);
+  const finished = useCallback((words: string) => { setCard({ question: null, answer: '', suggested: null }); setThanks(words); }, []);
   if (thanks) return <aside className="later-question" role="status"><p>{thanks}</p><button type="button" className="text-button" onClick={() => setThanks(null)}>Close</button></aside>;
   if (!question || notNow) return null;
   return <aside className="later-question" aria-labelledby="later-question-title">
     <h3 id="later-question-title">One quick question, if you have a moment</h3>
-    <p className="first-run-privacy">Your answer goes to the AI tool you use, so it can suggest what to remember. You decide what's kept.</p>
+    <p className="first-run-privacy">{LATER_DESTINATION}</p>
+    <Problem text={problem} />
     {!suggested ? <form onSubmit={(event) => {
       event.preventDefault();
       if (!answer.trim() || busy) return;
@@ -317,11 +355,10 @@ export function LaterQuestionCard() {
     }}>
       <label htmlFor="later-question-answer">{question.ask}</label>
       <textarea id="later-question-answer" value={answer} maxLength={2000} disabled={busy} onChange={(event) => setAnswer(event.target.value)} />
-      <Problem text={problem} />
       <div className="first-run-actions">
         <button type="submit" className="primary-button" disabled={busy || !answer.trim()}>Answer</button>
         <button type="button" className="text-button" disabled={busy}
-          onClick={() => void run(() => port.laterSkip(question.id)).then(() => finished("Skipped. I won't ask that one again."))}>Skip</button>
+          onClick={() => void attempt(() => port.laterSkip(question.id)).then((skipped) => { if (skipped) finished("Skipped. I won't ask that one again."); })}>Skip</button>
         <button type="button" className="text-button" disabled={busy}
           onClick={() => void run(() => port.laterSet(false)).then((value) => { if (value) { laterChanged(); finished('Okay, no more questions. You can turn them back on in Help and application options.'); } })}>Stop asking</button>
         <button type="button" className="text-button" disabled={busy} onClick={() => setNotNow(true)}>Not now</button>

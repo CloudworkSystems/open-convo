@@ -279,6 +279,8 @@ export class NativeProofCodec implements NativeHostCodec<NativeProofRequest, Nat
         result = { operation: reply.operation, outcome: 'unknown' };
       } else if (reply.outcome === 'refused') {
         if (!exact(reply, [...replyBase, 'reason']) || !reasons.includes(reply.reason as NativeProofRefusal)) return undefined;
+        // First-run reasons answer only `firstRun.ask`: on any other operation the reply is off the contract.
+        if ((FIRST_RUN_REASONS as readonly string[]).includes(reply.reason as string) && reply.operation !== FIRST_RUN_OPERATION) return undefined;
         result = { operation: reply.operation, outcome: 'refused', reason: reply.reason as NativeProofRefusal };
       } else if (reply.outcome === 'conflict') {
         if (isNativeParticipantOperation(reply.operation) || !exact(reply, [...replyBase, 'reason', 'revision']) || reply.reason !== 'revision-mismatch' || !integer(reply.revision)) return undefined;

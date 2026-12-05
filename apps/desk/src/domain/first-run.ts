@@ -84,18 +84,61 @@ export function toolLine(tool: ToolStatus): string {
 export function answerDestination(report: SetupReport | null): string {
   const tool = report?.prime ? report.tools.find((item) => item.id === report.prime) : undefined;
   if (!tool) return "No AI tool is ready, so your own words are suggested as the fact. Your answer stays on this Mac.";
-  const key = tool.signIn === 'api-key' || tool.signIn === 'both' ? ' An API key is set for it, so that account may be charged.' : '';
+  const key = usesKey(tool) ? ' An API key is set for it, so that account may be charged.' : '';
   return `Your answer goes to ${tool.name} (${toolLine(tool).toLowerCase()}), so it can suggest what to remember. You decide what's kept.${key}`;
 }
 
-/** What the setup check means for the first room. */
+/** The tools that can sit in a room (the contract's "The first room"). ChatGPT (Codex) can't. */
+export const ROOM_TOOL_IDS: readonly string[] = ['claude', 'gemini', 'grok'];
+
+/** The ready tools that can sit in the first room. */
+export const roomTools = (report: SetupReport): ToolStatus[] => report.tools.filter((tool) => tool.ready && ROOM_TOOL_IDS.includes(tool.id));
+
+const usesKey = (tool: ToolStatus) => tool.signIn === 'api-key' || tool.signIn === 'both';
+const listed = (names: string[]) => names.length <= 1 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+
+/** What the setup check means for the first room. `ready` counts only tools that can sit in it. */
 export function setupSummary(report: SetupReport): { ready: number; message: string } {
   const ready = report.tools.filter((tool) => tool.ready);
   if (!ready.length) {
     return { ready: 0, message: 'No AI tool is ready yet. The easiest start is free Gemini: it only needs a Google account. Claude, ChatGPT and Grok work too.' };
   }
-  if (ready.length === 1) return { ready: 1, message: `${ready[0].name} is ready. It will play both agents in your first room.` };
-  return { ready: ready.length, message: `${ready.length} AI tools are ready. Two different AIs will talk in your first room.` };
+  const room = roomTools(report);
+  if (!room.length) {
+    return { ready: 0, message: `${listed(ready.map((tool) => tool.name))} can help with the questions, but can't join a room. For your first room, set up Gemini (free, it only needs a Google account), Claude or Grok.` };
+  }
+  if (room.length === 1) return { ready: 1, message: `${room[0].name} is ready. It will play both agents in your first room.` };
+  return { ready: room.length, message: `${room.length} AI tools can join your first room. Two different AIs will talk in it.` };
+}
+
+/** Where a room question goes and who may be charged, said before it is sent. */
+export function roomDestination(report: SetupReport | null, sharedFacts: number): string {
+  const facts = sharedFacts > 0 ? ` and the ${sharedFacts === 1 ? 'fact' : `${sharedFacts} facts`} you shared` : '';
+  if (!report) return `Your question${facts} will go to the AI tools you use. A tool set up with an API key may charge that account.`;
+  const room = roomTools(report);
+  if (!room.length) return 'No AI tool that can join a room is ready (Claude, Gemini or Grok), so the room can\'t answer yet. Nothing is sent.';
+  const where = room.length === 1 ? `${room[0].name}, which plays both agents`
+    : room.length === 2 ? listed(room.map((tool) => tool.name)) : `two of these: ${listed(room.map((tool) => tool.name))}`;
+  const keyed = room.filter(usesKey);
+  const charge = keyed.length ? ` An API key is set for ${listed(keyed.map((tool) => tool.name))}, so ${keyed.length === 1 ? 'that account' : 'those accounts'} may be charged.` : '';
+  return `Your question${facts} will go to ${where}.${charge}`;
+}
+
+/** Where a later answer goes. The card has no setup report, so it says both cases. */
+export const LATER_DESTINATION = "If an AI tool is ready, your answer goes to it so it can suggest what to remember, and a tool set up with an API key may charge that account. With no tool ready, your answer stays on this Mac. You decide what's kept.";
+
+/** What the later-question card shows. */
+export interface LaterCard { question: LaterQuestion | null; answer: string; suggested: AnswerResult | null }
+
+/**
+ * A background check's answer, folded into the card. Facts under review stay
+ * until they are decided, and a draft stays while its question is still the
+ * one that is due.
+ */
+export function laterRefresh(card: LaterCard, due: LaterQuestion | null): LaterCard {
+  if (card.suggested) return card;
+  if (due && card.question?.id === due.id) return card;
+  return { question: due, answer: '', suggested: null };
 }
 
 /** Which first-run screen is showing. */
@@ -106,16 +149,19 @@ export interface FirstRunFlow {
   /** Facts kept in this run, for the one sharing question. */
   kept: { memoryId: string; text: string }[];
   shared: boolean | null;
+  /** How many kept facts the engine confirmed the AI tools may see. */
+  sharedCount: number;
 }
 
 export type FirstRunEvent =
   | { type: 'setup-done' }
   | { type: 'kept'; memoryId: string; text: string }
   | { type: 'questions-done' }
-  | { type: 'shared'; allow: boolean }
+  | { type: 'shared'; allow: boolean; count: number }
   | { type: 'room-done' };
 
-export const startFlow = (): FirstRunFlow => ({ step: 'setup', kept: [], shared: null });
+/** `kept`: facts kept earlier and not yet asked about, when Setup is opened again. */
+export const startFlow = (kept: FirstRunFlow['kept'] = []): FirstRunFlow => ({ step: 'setup', kept: [...kept], shared: null, sharedCount: 0 });
 
 /** The order of the screens. The sharing question only comes when something was kept. */
 export function nextFlow(flow: FirstRunFlow, event: FirstRunEvent): FirstRunFlow {
@@ -123,7 +169,7 @@ export function nextFlow(flow: FirstRunFlow, event: FirstRunEvent): FirstRunFlow
     case 'setup-done': return flow.step === 'setup' ? { ...flow, step: 'questions' } : flow;
     case 'kept': return flow.kept.some((fact) => fact.memoryId === event.memoryId) ? flow : { ...flow, kept: [...flow.kept, { memoryId: event.memoryId, text: event.text }] };
     case 'questions-done': return flow.step === 'questions' ? { ...flow, step: flow.kept.length ? 'share' : 'room' } : flow;
-    case 'shared': return flow.step === 'share' ? { ...flow, step: 'room', shared: event.allow } : flow;
+    case 'shared': return flow.step === 'share' ? { ...flow, step: 'room', kept: [], shared: event.allow, sharedCount: event.allow ? event.count : 0 } : flow;
     case 'room-done': return flow.step === 'room' ? { ...flow, step: 'done' } : flow;
   }
 }

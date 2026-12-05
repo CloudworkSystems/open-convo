@@ -3448,9 +3448,12 @@ helper.
 - `refused`: the base fields plus `reason`. The helper's own reason when it
   refused (one of contract v2's ten), otherwise one of:
   - `first-run-off`: not True Convo Test, or the four settings are missing
-    or refused (a real `~/.tca` folder included). Nothing was started.
+    or refused (a real `~/.tca` folder included). Nothing was started. The
+    app doesn't list `firstRun.ask` in these cases, so the page runs its
+    sample setup and meets this reason only if it asks anyway.
   - `first-run-stopped`: the helper couldn't start, crashed, sent a bad
-    reply or speaks another contract version, or the app is quitting. The
+    reply, speaks another contract version or leaves an operation out of
+    its `hello`, or the app is quitting. The
     helper was ended. The next request starts it again; nothing restarts by
     itself.
   - `first-run-timeout`: no reply within the request's waiting time (5

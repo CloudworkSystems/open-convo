@@ -113,12 +113,15 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
     await page.getByRole('button', { name: 'Yes', exact: true }).click();
 
     await expect(page.getByRole('heading', { name: 'Your first room' })).toBeVisible();
+    // Before anything is sent: where it goes, and which account may be charged.
+    await expect(page.getByText('Your question and the fact you shared will go to Claude (Claude Code) and Gemini (Gemini CLI). An API key is set for Gemini (Gemini CLI), so that account may be charged.')).toBeVisible();
     await page.getByRole('textbox', { name: 'Your question' }).fill('How should I plan my week?');
     await page.getByRole('button', { name: 'Ask the room' }).click();
     const answers = page.getByLabel('Answers');
     await expect(answers.getByRole('heading', { name: 'Sample practical one' })).toBeVisible();
     await expect(answers.getByText(/Using the 1 fact you shared/)).toBeVisible();
     await expect(answers.getByRole('heading', { name: 'Sample friendly challenger' })).toBeVisible();
+    await expect(answers.getByText('You asked: “How should I plan my week?”')).toBeVisible();
     await page.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: "You're set up" })).toBeVisible();
     await page.getByRole('button', { name: 'Go to Nexus' }).click();
@@ -155,6 +158,31 @@ test('FIRST RUN later questions can be turned off and on in Help and application
     await expect(toggle).not.toBeChecked();
     await toggle.check();
     await expect(toggle).toBeChecked();
+    verify();
+  } finally { await context.close(); }
+});
+
+test('FIRST RUN still asks the sharing question about a fact kept before Setup was left', async () => {
+  const { context, page, verify } = await isolatedPage();
+  try {
+    await openSetup(page);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByRole('textbox', { name: /Sample question 1/ }).fill('Invented Sam');
+    await page.getByRole('button', { name: 'Answer', exact: true }).click();
+    await page.getByRole('button', { name: 'Keep', exact: true }).click();
+    await expect(page.getByText('Question 2 of 4')).toBeVisible();
+    // Leave Setup midway and come back: it starts at the setup check again.
+    await page.getByRole('button', { name: 'DATA', exact: true }).click();
+    await page.getByRole('button', { name: 'View setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Your AI tools and this Mac' })).toBeVisible();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.getByText('Question 2 of 4')).toBeVisible();
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(page.getByRole('heading', { name: 'One last question' })).toBeVisible();
+    await expect(page.getByText('In your words: Invented Sam', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'No', exact: true }).click();
+    await expect(page.getByText('Ask anything. Two AI agents will talk it over.', { exact: true })).toBeVisible();
     verify();
   } finally { await context.close(); }
 });

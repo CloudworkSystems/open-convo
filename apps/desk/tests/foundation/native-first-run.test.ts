@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { initializeNativeProof } from '../../src/app/native-bootstrap';
+import { FIRST_RUN_REASONS } from '../../src/adapters/native-first-run-codec';
+import { NativeProofCodec, type NativeProofRequest } from '../../src/adapters/native-host-codec';
 import { FirstRunRefused, FirstRunTimeout, plainFailure, type FirstRunPort } from '../../src/domain/first-run';
 import type { DeskState } from '../../src/domain/types';
 
@@ -118,6 +120,23 @@ test('each screen request is one firstRun.ask carrying exactly the request and i
     { request: 'fact.decide', body: { factId: 'invented-fact-1', decision: 'edit', text: 'Invented wording' } },
     { request: 'interview.skip', body: { questionId: 'q-name' } },
   ]);
+});
+
+test('a first-run refusal reason answers only firstRun.ask: on a save it is a reply off the contract, not a refusal', () => {
+  const context = { connectionId: bootstrap.connectionId, documentGeneration: bootstrap.generation };
+  const decoded = (operation: 'workspace.read' | 'firstRun.ask', reason: string) => {
+    const codec = new NativeProofCodec(context, 4);
+    const payload = operation === 'firstRun.ask' ? { request: 'later.next', body: {} } : { workspaceHandle: 'invented-handle' };
+    const prepared = codec.prepare(context, { requestId: nextIds()(), operation, payload } as NativeProofRequest);
+    codec.register(prepared);
+    return codec.decode(JSON.stringify({ v: 1, connectionId: context.connectionId, generation: context.documentGeneration,
+      operation, requestId: prepared.requestId, outcome: 'refused', reason }));
+  };
+  for (const reason of FIRST_RUN_REASONS) {
+    assert.equal(decoded('workspace.read', reason), undefined, reason);
+    assert.equal(decoded('firstRun.ask', reason)?.result.outcome, 'refused', reason);
+  }
+  assert.equal(decoded('workspace.read', 'store-locked')?.result.outcome, 'refused', 'the workspace keeps its own reasons');
 });
 
 test('refusals become plain words, and a reply off the contract is never shown as data', async () => {

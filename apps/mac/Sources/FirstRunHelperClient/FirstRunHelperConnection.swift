@@ -120,12 +120,17 @@ public actor FirstRunHelperConnection: FirstRunAsking {
     private var groupCleared = false
     private var clearedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
-    /// The output allowance counts every byte over the process's life; a
-    /// helper lives for many replies, so it is lifted and the per-line limit
-    /// bounds memory instead (as for the engine helper).
+    /// A participant run's output allowance counts every byte over the
+    /// process's life; a helper lives for many replies, so here it counts the
+    /// output since the last request was written: room for one reply (the
+    /// limit plus its newline) per request, as for the engine helper.
+    /// Anything more, one endless line or endless short ones, is cut off in
+    /// the spawner's reader before it is queued in memory, and reported as
+    /// the limit reached, which ends the helper.
     static var limits: ParticipantProcessLimits {
         var limits = ParticipantProcessLimits()
-        limits.stdoutBytes = Int.max
+        limits.stdoutBytes = FirstRunHelperContract.maxReplyBytes + 1
+        limits.stdoutBytesPerInput = true
         return limits
     }
 
@@ -156,7 +161,11 @@ public actor FirstRunHelperConnection: FirstRunAsking {
         busy = true
         defer { busy = false }
         if process == nil {
-            guard await start() else { return .refused(.stopped) }
+            switch await start() {
+            case .ready: break
+            case .tookTooLong: return .refused(.timeout)
+            case .stopped: return .refused(.stopped)
+            }
         }
         let id = UUID().uuidString.lowercased()
         let line = FirstRunHelperCodec.requestLine(id: id, operation: request.rawValue, payload: body)
@@ -177,9 +186,18 @@ public actor FirstRunHelperConnection: FirstRunAsking {
         }
     }
 
-    /// Starts the helper and says hello; true when it answered as contract
-    /// version 2. Anything else leaves no process behind.
-    private func start() async -> Bool {
+    /// How a start ended.
+    private enum Started {
+        case ready
+        /// No answer to `hello` within the short wait.
+        case tookTooLong
+        case stopped
+    }
+
+    /// Starts the helper and says hello; `ready` when it answered as contract
+    /// version 2 with every operation the app sends. Anything else leaves no
+    /// process behind.
+    private func start() async -> Started {
         let spawned: SpawnedParticipant
         do {
             let made = try ParticipantWorkingFolder.create(under: workParent)
@@ -191,7 +209,7 @@ public actor FirstRunHelperConnection: FirstRunAsking {
         } catch {
             _ = folder?.remove()
             folder = nil
-            return false
+            return .stopped
         }
         generation += 1
         process = spawned
@@ -237,14 +255,18 @@ public actor FirstRunHelperConnection: FirstRunAsking {
             if case .ok(let fields) = FirstRunHelperCodec.read(reply, id: id, operation: "hello"),
                fields["contractVersion"]?.safeIntegerValue == FirstRunHelperContract.version,
                FirstRunHelperContract.offersEveryOperation(fields["operations"]) {
-                return true
+                return .ready
             }
+        } catch Failure.timeout {
+            // `send` already ended the process. The person is told it took
+            // too long, as for any later request.
+            return .tookTooLong
         } catch {}
         // A refusal, another version, a missing operation, a bad reply, a
         // crash or no reply: the
         // helper doesn't stay behind.
         await endProcess()
-        return false
+        return .stopped
     }
 
     /// Writes one request line and waits up to `wait` for its line. A

@@ -16,6 +16,14 @@ import TrueConvoIdentity
 
 final class ProductsMarker {}
 
+/// Log details, collected for a test.
+final class Recorded: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func add(_ item: String) { lock.withLock { items.append(item) } }
+    var all: [String] { lock.withLock { items } }
+}
+
 enum Built {
     static let directory = Bundle(for: ProductsMarker.self).bundleURL.deletingLastPathComponent()
     static var supervisor: String { directory.appendingPathComponent("ParticipantSupervisor").path }
@@ -30,7 +38,7 @@ enum Node {
 /// (docs/engine-helper-v2.json, copied beside it): the first case reply for
 /// the same operation and payload, else the first for the same operation,
 /// with the request's own id. The `--dir` folder's name picks a failure:
-/// `wrong-version` says contract 1 at hello, `missing-operation` leaves
+/// `silent-hello` never answers hello, `wrong-version` says contract 1 at hello, `missing-operation` leaves
 /// `room.ask` out of hello's operations, `no-operations` leaves the list
 /// out, `refuse-hello` refuses hello,
 /// `crash` exits right after hello, `fault` exits with code 1 and prints
@@ -60,6 +68,7 @@ enum FakeHelper {
     rl.on("line", (line) => {
       const req = JSON.parse(line);
       const head = { v: 2, requestId: req.requestId, operation: req.operation };
+      if (req.operation === "hello" && has("silent-hello")) return;
       if (req.operation === "hello" && has("refuse-hello")) return write({ ...head, outcome: "refused", reason: "unsupported-version" });
       if (req.operation !== "hello" && req.operation !== "bye") {
         if (has("hang")) return;
@@ -259,7 +268,8 @@ struct FirstRunHelperSettingsTests {
     func refusedSettings() throws {
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
-        let node = try #require(Node.path)
+        // Only "is this file executable" is checked here, so any executable does.
+        let node = Node.path ?? "/bin/sh"
         let good = FirstRunHelperSettings(nodePath: node, helperPath: setup.helper, dirPath: setup.dir("fine"), vaultPath: setup.vault)
         #expect(good.isAllowed(realDir: setup.realDir, realVault: setup.realVault))
         var bad: [FirstRunHelperSettings] = []
@@ -288,7 +298,8 @@ struct FirstRunHelperSettingsTests {
     func realFolderRefused() throws {
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
-        let node = try #require(Node.path)
+        // Only "is this file executable" is checked here, so any executable does.
+        let node = Node.path ?? "/bin/sh"
         let link = setup.root.appendingPathComponent("link-to-real")
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: setup.realDir)
         let vaultLink = setup.root.appendingPathComponent("link-to-vault")
@@ -335,9 +346,25 @@ struct FirstRunHelperSettingsTests {
         let executable = URL(fileURLWithPath: "/invented/True Convo Test.app/Contents/MacOS/True Convo Test")
         #expect(FirstRunTestSetup.make(for: .release, defaults: defaults, executable: executable, log: { _, _ in }) == nil)
         #expect(FirstRunTestSetup.make(for: .test, defaults: defaults, executable: nil, log: { _, _ in }) == nil)
-        let made = FirstRunTestSetup.make(for: .test, defaults: defaults, executable: executable, log: { _, _ in })
-        #expect(made != nil)
-        #expect(made?.isOn == false, "the invented paths don't exist, so it is off")
+        // The invented paths don't exist, so the settings are refused and
+        // no connection is made: the Desk isn't offered `firstRun.ask` and
+        // runs the sample setup.
+        let states = Recorded()
+        #expect(FirstRunTestSetup.make(for: .test, defaults: defaults, executable: executable, log: { states.add($1) }) == nil)
+        #expect(states.all == ["state=off"])
+        // With four settings that are accepted, Test gets its connection.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("invented-first-run-settings-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("helper.mjs")
+        try Data().write(to: helper)
+        defaults.set("/bin/sh", forKey: "FirstRunHelperNode")
+        defaults.set(helper.path, forKey: "FirstRunHelperScript")
+        defaults.set(root.appendingPathComponent("dir").path, forKey: "FirstRunHelperDir")
+        defaults.set(root.appendingPathComponent("vault").path, forKey: "FirstRunHelperVault")
+        let made = FirstRunTestSetup.make(for: .test, defaults: defaults, executable: executable, log: { states.add($1) })
+        #expect(made?.isOn == true)
+        #expect(states.all == ["state=off", "state=on"])
         #expect(FirstRunTestSetup.settings(from: UserDefaults(suiteName: "invented.empty.\(UUID().uuidString)")!)
                 == FirstRunHelperSettings(nodePath: "", helperPath: "", dirPath: "", vaultPath: ""))
     }
@@ -462,6 +489,22 @@ struct FirstRunHelperConnectionTests {
         #expect(Date().timeIntervalSince(started) >= 2)
         #expect(setup.processes().isEmpty, "the helper and the child it started are gone when the refusal comes back")
         await connection.stop()
+    }
+
+    @Test("A helper that never answers hello is first-run-timeout, like any request past its time, and leaves no process")
+    func silentHello() async throws {
+        let setup = try FakeHelper.setUp()
+        defer { setup.remove() }
+        let connection = setup.connection("silent-hello", waits: FirstRunHelperWaits(short: .seconds(2), setup: .seconds(2), asksAI: .seconds(2)))
+        #expect(await connection.ask(.interviewNext, body: [:]) == .refused(.timeout))
+        #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "nothing left")
+        await connection.stop()
+    }
+
+    @Test("Each request buys room for one reply and no more: output past it is cut off in the reader, before it is queued")
+    func outputAllowance() {
+        #expect(FirstRunHelperConnection.limits.stdoutBytesPerInput)
+        #expect(FirstRunHelperConnection.limits.stdoutBytes == FirstRunHelperContract.maxReplyBytes + 1)
     }
 
     @Test("A second request while one runs is first-run-busy")
