@@ -54,16 +54,21 @@ public struct FirstRunHelperSettings: Equatable, Sendable {
     /// True when the helper may be started with these settings: every path
     /// set, absolute and valid on the pinned command line; Node executable;
     /// the helper a `.js` or `.mjs` file that exists; and neither folder,
-    /// with links resolved, the engine's real first-run or memory folder or
-    /// anything inside them.
+    /// with links resolved, the engine's real first-run or memory folder,
+    /// anything inside them, or a folder that holds one of them.
     public func isAllowed(realDir: String = FirstRunHelperSettings.realDirPath,
                           realVault: String = FirstRunHelperSettings.realVaultPath,
                           fileManager: FileManager = .default) -> Bool {
         let paths = [nodePath, helperPath, dirPath, vaultPath]
         guard paths.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty && EngineHelperCommandLineRule.isValidPath($0) })
         else { return false }
-        for folder in [dirPath, vaultPath] where Self.isWithin(folder, realDir) || Self.isWithin(folder, realVault) {
-            return false
+        // Neither inside a real folder nor around one: the helper keeps its
+        // records beside the first-run folder's own files, so a folder that
+        // holds a real one (`~/.tca`, the home folder) would reach real data.
+        for folder in [dirPath, vaultPath] {
+            for real in [realDir, realVault] where Self.isWithin(folder, real) || Self.isWithin(real, folder) {
+                return false
+            }
         }
         guard fileManager.isExecutableFile(atPath: nodePath),
               helperPath.hasSuffix(".js") || helperPath.hasSuffix(".mjs"), fileManager.fileExists(atPath: helperPath) else {

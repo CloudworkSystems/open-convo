@@ -121,7 +121,7 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
     await expect(answers.getByRole('heading', { name: 'Sample practical one' })).toBeVisible();
     await expect(answers.getByText(/Using the 1 fact you shared/)).toBeVisible();
     await expect(answers.getByRole('heading', { name: 'Sample friendly challenger' })).toBeVisible();
-    await expect(answers.getByText('You asked: “How should I plan my week?”')).toBeVisible();
+    await expect(answers.getByText('You asked: “How should I plan my week?”. The agents were given 1 fact you have shared.')).toBeVisible();
     await page.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: "You're set up" })).toBeVisible();
     await page.getByRole('button', { name: 'Go to Nexus' }).click();

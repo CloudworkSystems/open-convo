@@ -83,9 +83,9 @@ export function toolLine(tool: ToolStatus): string {
 /** Where an answer goes, said before it is sent. Billing stays as the person set it up. */
 export function answerDestination(report: SetupReport | null): string {
   const tool = report?.prime ? report.tools.find((item) => item.id === report.prime) : undefined;
-  if (!tool) return "No AI tool is ready, so your own words are suggested as the fact. Your answer stays on this Mac.";
+  if (!tool) return "No AI tool is ready, so your own words are suggested as the fact. Your answer stays on this Mac, where it is saved as you wrote it.";
   const key = usesKey(tool) ? ' An API key is set for it, so that account may be charged.' : '';
-  return `Your answer goes to ${tool.name} (${toolLine(tool).toLowerCase()}), so it can suggest what to remember. You decide what's kept.${key}`;
+  return `Your answer goes to ${tool.name} (${toolLine(tool).toLowerCase()}), so it can suggest what to remember. Your answer is saved on this Mac as you wrote it. You decide which suggested facts are kept.${key}`;
 }
 
 /** The tools that can sit in a room (the contract's "The first room"). ChatGPT (Codex) can't. */
@@ -129,7 +129,7 @@ export function roomDestination(report: SetupReport | null): string {
 }
 
 /** Where a later answer goes. The card has no setup report, so it says both cases. */
-export const LATER_DESTINATION = "If an AI tool is ready, your answer goes to it so it can suggest what to remember, and a tool set up with an API key may charge that account. With no tool ready, your answer stays on this Mac. You decide what's kept.";
+export const LATER_DESTINATION = "If an AI tool is ready, your answer goes to it so it can suggest what to remember, and a tool set up with an API key may charge that account. With no tool ready, your answer stays on this Mac. Either way it is saved on this Mac as you wrote it, and you decide which suggested facts are kept.";
 
 /** What the later-question card shows. */
 export interface LaterCard { question: LaterQuestion | null; answer: string; suggested: AnswerResult | null }

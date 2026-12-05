@@ -304,8 +304,13 @@ struct FirstRunHelperSettingsTests {
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: setup.realDir)
         let vaultLink = setup.root.appendingPathComponent("link-to-vault")
         try FileManager.default.createSymbolicLink(atPath: vaultLink.path, withDestinationPath: setup.realVault)
+        // The last three hold a real folder: the engine's own folder, the home above it, and a link to it.
+        let engineFolder = URL(fileURLWithPath: setup.realDir).deletingLastPathComponent()
+        let engineLink = setup.root.appendingPathComponent("link-to-engine-folder")
+        try FileManager.default.createSymbolicLink(atPath: engineLink.path, withDestinationPath: engineFolder.path)
         for folder in [setup.realDir, setup.realVault, link.path, vaultLink.path, setup.realDir + "/inside",
-                       link.path + "/not-yet-made", setup.realDir + "/"] {
+                       link.path + "/not-yet-made", setup.realDir + "/",
+                       engineFolder.path, engineFolder.deletingLastPathComponent().path, engineLink.path] {
             let asDir = FirstRunHelperSettings(nodePath: node, helperPath: setup.helper, dirPath: folder, vaultPath: setup.vault)
             let asVault = FirstRunHelperSettings(nodePath: node, helperPath: setup.helper, dirPath: setup.dir("fine"), vaultPath: folder)
             #expect(!asDir.isAllowed(realDir: setup.realDir, realVault: setup.realVault), "\(folder)")

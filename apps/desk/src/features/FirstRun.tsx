@@ -302,7 +302,7 @@ function FirstRoom({ report, onReport, shared, sharedCount, onDone }: {
   };
   return <section className="first-run-step" aria-labelledby="first-run-room-title">
     <h3 id="first-run-room-title">Your first room</h3>
-    <p>Ask anything. Two AI agents will talk it over{sharedCount > 0 ? `, using the ${sharedCount === 1 ? 'fact' : `${sharedCount} facts`} you shared` : ''}.</p>
+    <p>Ask anything. Two AI agents will talk it over.{sharedCount > 0 ? ` They may use the ${sharedCount === 1 ? 'fact' : `${sharedCount} facts`} you shared.` : ''}</p>
     {shared === true && sharedCount === 0 && <p className="first-run-note">The facts you kept couldn't be shared, so the room won't use them. They are still in your memory on this Mac.</p>}
     {shared === false && sharedCount > 0 && <p className="first-run-note">{sharedCount === 1 ? 'One of those facts was' : `${sharedCount} of those facts were`} already shared with your AI tools, and No doesn't take that back.</p>}
     <p className="first-run-privacy">{unsure ? 'Checking again which AI tools would get your question. Asking is off until that is known.' : roomDestination(report)}</p>
@@ -319,7 +319,7 @@ function FirstRoom({ report, onReport, shared, sharedCount, onDone }: {
     <Problem text={problem} onRetry={unsure ? checkTool : ask} />
     {unsure && !problem && !busy && <div className="first-run-actions"><button type="button" className="text-button" onClick={checkTool}>Check again</button></div>}
     {result && <div className="first-run-room" aria-label="Answers">
-      <p className="first-run-quote">You asked: “{result.asked}”</p>
+      <p className="first-run-quote">You asked: “{result.asked}”. The agents were given {result.room.factsShared === 0 ? 'no facts about you' : result.room.factsShared === 1 ? '1 fact you have shared' : `${result.room.factsShared} facts you have shared`}.</p>
       {result.room.replies.map((reply, index) => <article key={`${reply.from}-${index}`}><h4>{reply.from}</h4><p>{reply.body}</p></article>)}
       {result.room.silent.map((seat) => <article key={seat.seat} className="silent"><h4>{seat.seat} didn't answer</h4><p>{seat.reason}</p>{seat.fix && <FixSteps fix={seat.fix} />}</article>)}
       <div className="first-run-actions"><button type="button" className="primary-button" onClick={onDone}>Finish setup <Icon name="check" size={16} /></button></div>
