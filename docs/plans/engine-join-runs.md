@@ -1,6 +1,6 @@
 # Engine Join, Slices 1 And 2: The Engine Helper And A Read-Only Runs Screen
 
-Status: In progress (Dec 2, 2026): plan merged (#334) on the owner's yes of Nov 29; the engine side (slice 1) is built in the engine's own repository; pull requests 2 to 5 are merged (#335, #337, #343, #344); pull request 6, switching it on in True Convo Test, is open; the owner's trial ([checklist](engine-join-owner-trial.md)) follows. The wait in "Where This Sits" was lifted by the owner on Nov 29 (see "Revision, November 29: The Wait Is Lifted").
+Status: Built (Dec 5, 2026): all six pull requests are merged (#334, #335, #337, #343, #344, #345) and the owner's trial passed on December 3 and 5 ([results](engine-join-owner-trial.md)). Kept for reference.
 
 Builder: a Claude building session from the owner's CONVO-CORE project
 (`cloudwork-bot`). Reviewers: Codex on every pull request, plus the usual

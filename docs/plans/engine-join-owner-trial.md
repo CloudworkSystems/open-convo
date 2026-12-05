@@ -1,8 +1,8 @@
 # Engine Join: The Owner's Trial
 
-Status: Approved (Dec 2, 2026): written for pull request 6 of
-[engine-join-runs.md](engine-join-runs.md), whose "Owner Trial Outline" it
-spells out; not run yet.
+Status: Built (Dec 5, 2026): the owner ran it on December 3 and 5, 2026 on a
+True Convo Test built from `main` at `33d09d6`; every check passed. See
+"Results".
 
 Builder: the Claude building session from the CONVO-CORE project. Reviewers:
 Codex, plus the independent review. Finish line: every check below passes on
@@ -125,8 +125,57 @@ Each line is one Terminal command. Press Return after each.
 10. **The real app is unchanged.** Open the real True Convo: its Desk window
     has no Engine line and no Runs button, and no `node` process starts.
 
+11. **Version mismatch** (added December 5, after the first ten ran: the
+    plan promises this behaviour, so it gets a check). Point Test at an
+    invented helper that says it speaks contract version 2, and open Test
+    and its Desk. The line reads "Engine: its version 2 doesn't match this
+    app's version 1", with a line under it saying to update the engine or
+    the app and that nothing was asked of the engine. No helper process is
+    left running. Put the real helper's path back and press Retry: running.
+
 ## Results
 
-Not run yet.
+Run by the owner on a True Convo Test built from `main` at `33d09d6` (the
+merge of pull request 6, #345) with the packaging script's test identity,
+opened from its own folder, never installed. The engine's helper was built
+from the engine's repository at `7c58958` into `~/.tca/engine-helper`, so
+check settings pointed there rather than at the path in "Before You Start".
+The builder did the "Before You Start" steps and gave the owner each command.
+The owner reported what he saw to the builder, who recorded it here.
+
+Part 1, December 3, 2026. The owner reported every check as expected.
+
+| Check | Result |
+| --- | --- |
+| 1. Running | Passed: "Engine: running (0.1.0)" with the Runs button. |
+| 2. Nothing left behind | Passed all three ways: quit from the menu (December 3), a force kill (December 5) and Command-Q with the Desk window in front (December 5; the app closed at once). No helper process was left ten seconds later. |
+| 3. A job shows up | Passed: "No jobs have run yet" first; then one invented job, run with the free echo worker, appeared by itself within seconds, with its one step marked failed (the echo worker cannot do the work, as expected). No prompt, reply or command output was shown. |
+
+Part 2, December 5, 2026. The owner reported every step as expected.
+
+| Check | Result |
+| --- | --- |
+| 4. The real diary is refused | Passed: "Engine: not started, set a test logbook", and no helper started. |
+| 5. Not found | Passed: "Engine: not found (tried /tmp/invented-missing/main.js)". |
+| 6. Stopped, old list kept | Passed: "Engine: stopped" with Retry; the Runs window kept its job under a line saying the list was from earlier; nothing restarted by itself. |
+| 7. Empty | Passed: with a diary that did not exist yet, "No jobs have run yet" with the sentence on what a job is. |
+| 8. Stuck | Passed: "Engine: starting", then "Engine: stopped" after about five seconds, and no helper left. |
+| 9. Plain words | Passed: the owner saw only plain sentences, never a raw error. |
+| 10. The real app is unchanged | Passed: the real True Convo's Desk had no Engine line and no Runs button, and no helper started. |
+| 11. Version mismatch | Passed: with an invented helper claiming contract version 2, the line read "Engine: its version 2 doesn't match this app's version 1" with its line on what to do; the helper was closed, not left running; with the real helper's path back, Retry returned to running. |
+
+Two things the trial showed that the checklist above did not say:
+
+- A Runs window opened while the engine is stopped, before any list has
+  loaded, says the engine isn't running and what to press. It does not claim
+  "No jobs have run yet". That is the intended behaviour; check 6 needs the
+  list loaded before the helper is stopped.
+- While True Convo Test runs, two processes carry the helper's path: the
+  supervisor and the helper. Both go when the app quits or is killed.
+
+One thing the owner met that is not part of this plan: on December 5 True
+Convo Test would not start while the real True Convo was running, and he had
+to force quit the real app in Activity Monitor first. On December 3 the two
+ran side by side. Not looked into here.
 
 — Claude, CONVO-CORE project, thread "Join slices 1 and 2"

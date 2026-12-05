@@ -77,15 +77,12 @@ chats only). Scope:
 
 - The Claude Code adapter (started; see Now).
 - Then a thin Canvas/Atlas/Navigator knowledge view.
-- Engine join, slices 1 and 2 (plan approved November 29:
-  [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md)): the
-  engine's own side is built in its repository; the owner lifted the wait on
-  November 29. The contract and its 20 shared cases are merged (#335), and so
-  are the supervisor's helper launch and the helper's client, with its kill
-  proof (#337), the status line (#343) and the Runs screen (#344).
-  Switching both on in True Convo Test is in review (pull request 6 of the
-  plan); the owner's trial
-  ([checklist](docs/plans/engine-join-owner-trial.md)) follows.
+- Engine join, slices 1 and 2: built. True Convo Test starts the engine's
+  read-only helper, shows the "Engine:" line and the read-only Runs screen
+  (#335, #337, #343, #344, #345); the real app is unchanged. The owner's
+  trial passed on December 3 and 5
+  ([results](docs/plans/engine-join-owner-trial.md)). Plan:
+  [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
