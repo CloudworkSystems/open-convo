@@ -199,8 +199,7 @@ was left is still asked about in the sharing question when Setup is opened
 again in the same run of the app. After the app is quit and reopened it
 isn't, because the page keeps nothing between launches and contract
 version 2 has no request that lists kept facts not yet asked about. Such a
-fact stays on this Mac, which is the safe side, until the person shares it
-from memory. Asking again after a relaunch needs a new engine request and
-is not in this plan.
+fact stays on this Mac, which is the safe side. Asking again after a
+relaunch needs a new engine request and is not in this plan.
 
 — Claude, first-run screens task (Mac session)
