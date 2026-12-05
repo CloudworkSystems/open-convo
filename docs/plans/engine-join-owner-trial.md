@@ -125,6 +125,14 @@ Each line is one Terminal command. Press Return after each.
 10. **The real app is unchanged.** Open the real True Convo: its Desk window
     has no Engine line and no Runs button, and no `node` process starts.
 
+11. **Version mismatch** (added December 5, after the first ten ran: the
+    plan promises this behaviour, so it gets a check). Point Test at an
+    invented helper that says it speaks contract version 2, and open Test
+    and its Desk. The line reads "Engine: its version 2 doesn't match this
+    app's version 1", with a line under it saying to update the engine or
+    the app and that nothing was asked of the engine. No helper process is
+    left running. Put the real helper's path back and press Retry: running.
+
 ## Results
 
 Run by the owner on a True Convo Test built from `main` at `33d09d6` (the
@@ -154,6 +162,7 @@ Part 2, December 5, 2026. The owner reported every step as expected.
 | 8. Stuck | Passed: "Engine: starting", then "Engine: stopped" after about five seconds, and no helper left. |
 | 9. Plain words | Passed: the owner saw only plain sentences, never a raw error. |
 | 10. The real app is unchanged | Passed: the real True Convo's Desk had no Engine line and no Runs button, and no helper started. |
+| 11. Version mismatch | Passed: with an invented helper claiming contract version 2, the line read "Engine: its version 2 doesn't match this app's version 1" with its line on what to do; the helper was closed, not left running; with the real helper's path back, Retry returned to running. |
 
 Two things the trial showed that the checklist above did not say:
 
