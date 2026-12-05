@@ -166,7 +166,7 @@ undo ops and omit `undoableOpIds`.
 
 | Operation | Payload (besides `expectedRevision`) | Fields added to an `ok` reply |
 | --- | --- | --- |
-| `memory.decide` | `{proposalId, action: "keep" \| "edit" \| "drop", text?, space?, subject?, save?}` | `vaultRevision`, `undoableOpIds`, `memory` (memory card, or `null` when dropped) |
+| `memory.decide` | `{proposalId, action: "keep" \| "edit" \| "drop", text?, space?, subject?, save?}` | `vaultRevision`, `undoableOpIds`, `memory` (memory card, or `null` when dropped or when a `retire` proposal is kept) |
 | `memory.correct` | `{memoryId, text}` | `vaultRevision`, `undoableOpIds` (`[opId]`), `memory` |
 | `memory.forget` | `{memoryId}` | `vaultRevision`, `undoableOpIds` (`[forgetOpId]`) |
 | `memory.restore` | `{memoryId}` | `vaultRevision`, `undoableOpIds: []`, `memory` |
@@ -181,7 +181,8 @@ undo ops and omit `undoableOpIds`.
 Payload rules enforced before opening the vault (`invalid-payload`):
 
 - IDs (`memoryId`, `proposalId`, `opId`): non-blank string, 1..128 chars, no
-  ASCII control characters.
+  ASCII control characters other than `\t`, `\n`, `\r`
+  (`[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]`).
 - `space` / `spaceId` / space `id`: matches `/^[a-z0-9-]{1,80}$/`.
 - `subject`: matches `/^[a-z][a-z0-9-]{0,63}$/` and is not `"index"`.
 - `text`: non-blank string, at most 2,000 chars, no NUL.
@@ -236,11 +237,14 @@ sequentially at fixed clock `2026-01-10T12:00:00.000Z` against four
 deterministic invented fixtures (`sample`, `missing`, `locked`, `unreadable`).
 They cover `hello`, `runs.list`, `runs.get`, `bye`, every one of the 17
 `memory.*` operations, multi-step `undoableOpIds` ordering, `daysRemaining` and
-`forgetOpId` in Trash, `memory.undo` on `allowCloud` and `forget`, every
-refusal reason (including `unsupported-version` for `v: 1`, `unknown-field` for
+`forgetOpId` in Trash, `memory.undo` on `allowCloud` and `forget`, 13 refusal
+reasons (including `unsupported-version` for `v: 1`, `unknown-field` for
 `actor`, `revision-conflict`, `sensitive-requires-save`, `vault-missing`,
 `vault-locked`, `vault-unreadable`, `proposal-not-found`, `memory-not-found`,
-and `rule-refused`), and `MUST-NOT-APPEAR` / secret hygiene.
+and `rule-refused` — covering every v2 memory refusal except multi-process
+`vault-busy`, which is covered by CONVO-CORE lock tests, while v1 logbook and
+line-size refusals remain covered in `engine-helper-v1.json`), and
+`MUST-NOT-APPEAR` / secret hygiene.
 
 - The engine replays every case through its helper and pins the file's SHA-256,
   so a change on one side fails the other's tests until both change together.

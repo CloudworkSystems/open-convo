@@ -334,9 +334,15 @@ database, and `--keys test-keychain` (`convo-core.memory-key.test`):
    history shows previous text; forget a memory and verify it moves to 30-day
    Trash with days remaining; undo a Forget directly from Trash; restore
    another trashed memory and confirm re-forgetting works.
-5. **Real-vault refusal:** Enter real `~/.tca/memory-vault`, a subfolder inside
-   it, or real `~/.tca/memory.db` in Test settings and verify True Convo Test
-   refuses to start the helper against them and leaves them untouched.
+5. **No connection and real-vault refusal:**
+   - Leave `EngineHelperVault` or `EngineHelperMemoryDb` unset while
+     `EngineHelperLogbook` is set (and also test a wrong helper path): verify
+     Memory shows "Not set up yet" (or "Engine memory is not connected"),
+     Runs keeps working cleanly when a test logbook is set, and nothing is
+     created at unknown paths.
+   - Enter real `~/.tca/memory-vault`, a subfolder inside it, or real
+     `~/.tca/memory.db` in Test settings and verify True Convo Test refuses to
+     start the helper against them and leaves them untouched.
 6. **Missing vault and empty vault:** Point at an empty folder (no `store.json`
    yet) and verify reads show the plain "initialize the test vault once"
    message and create no files; point at an initialized empty vault and verify
@@ -349,12 +355,16 @@ database, and `--keys test-keychain` (`convo-core.memory-key.test`):
    Memory window, update the test vault from another process, save in the
    window, and verify the typed draft stays in the box alongside the plain
    "Memory updated elsewhere" message.
-9. **Crash, stuck helper, and quit:** Kill the helper and verify the old list
-   stays marked old with one manual Retry button; hang the helper
-   (`--test-stop-answering`) and verify it stops after 5 seconds with no
-   process left; quit from the menu and with Command-Q and verify Activity
+9. **Crash, stuck helper, and quit:** Start typing an unsaved edit and kill
+   the helper: verify the old list stays marked old, the typed draft remains
+   in the edit box, and one manual Retry button recovers cleanly. Hang the
+   helper (`--test-stop-answering`) and verify it stops after 5 seconds with
+   no process left. Quit from the menu and with Command-Q and verify Activity
    Monitor shows no helper left.
-10. **Clean wording and real app untouched:** Confirm no error screen shows a
+10. **Version mismatch:** Point True Convo Test at a mismatched-contract
+    helper and verify the window shows the mismatched contract versions, asks
+    nothing else, and closes cleanly.
+11. **Clean wording and real app untouched:** Confirm no error screen shows a
     raw stack trace, SQLite error, or Keychain output, and confirm the real
     True Convo app and real `~/.tca/memory-vault` are completely unchanged.
 
