@@ -8,6 +8,16 @@ import Foundation
 
 public enum FirstRunHelperContract {
     public static let version = 2
+    /// Every operation the app sends. A helper whose `hello` leaves one out
+    /// isn't kept: setup would start and then break at that step.
+    public static let operations: Set<String> = Set(FirstRunRequest.allCases.map(\.rawValue)).union(["hello", "bye"])
+
+    /// Whether a `hello` reply's `operations` lists every operation the app
+    /// sends. Names the app doesn't know are allowed.
+    static func offersEveryOperation(_ value: JSONValue?) -> Bool {
+        guard case .array(let listed)? = value else { return false }
+        return operations.isSubset(of: Set(listed.compactMap(\.stringValue)))
+    }
     /// Longest reply line read, in bytes: the helper's 1 MiB limit plus
     /// 64 KiB. Anything longer is a bad reply.
     public static let maxReplyBytes = 1_048_576 + 65_536

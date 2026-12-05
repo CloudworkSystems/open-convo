@@ -235,11 +235,13 @@ public actor FirstRunHelperConnection: FirstRunAsking {
             let reply = try await send(FirstRunHelperCodec.requestLine(id: id, operation: "hello", payload: [:]),
                                        id: id, wait: waits.short)
             if case .ok(let fields) = FirstRunHelperCodec.read(reply, id: id, operation: "hello"),
-               fields["contractVersion"]?.safeIntegerValue == FirstRunHelperContract.version {
+               fields["contractVersion"]?.safeIntegerValue == FirstRunHelperContract.version,
+               FirstRunHelperContract.offersEveryOperation(fields["operations"]) {
                 return true
             }
         } catch {}
-        // A refusal, another version, a bad reply, a crash or no reply: the
+        // A refusal, another version, a missing operation, a bad reply, a
+        // crash or no reply: the
         // helper doesn't stay behind.
         await endProcess()
         return false

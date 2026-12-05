@@ -30,7 +30,9 @@ enum Node {
 /// (docs/engine-helper-v2.json, copied beside it): the first case reply for
 /// the same operation and payload, else the first for the same operation,
 /// with the request's own id. The `--dir` folder's name picks a failure:
-/// `wrong-version` says contract 1 at hello, `refuse-hello` refuses hello,
+/// `wrong-version` says contract 1 at hello, `missing-operation` leaves
+/// `room.ask` out of hello's operations, `no-operations` leaves the list
+/// out, `refuse-hello` refuses hello,
 /// `crash` exits right after hello, `fault` exits with code 1 and prints
 /// nothing on the first request after hello (the engine's unexpected
 /// fault), `garbage` answers with a line that isn't JSON, `odd-reason`
@@ -70,6 +72,8 @@ enum FakeHelper {
         ?? pairs.find((p) => p.request.operation === req.operation && p.reply.outcome === "ok");
       const reply = { ...found.reply, requestId: req.requestId };
       if (req.operation === "hello" && has("wrong-version")) reply.contractVersion = 1;
+      if (req.operation === "hello" && has("missing-operation")) reply.operations = reply.operations.filter((name) => name !== "room.ask");
+      if (req.operation === "hello" && has("no-operations")) delete reply.operations;
       if (req.operation === "setup.check" && has("environment")) {
         reply.seenEnvironment = { key: process.env.ANTHROPIC_API_KEY ?? null, path: process.env.PATH ?? null, home: process.env.HOME ?? null };
       }
@@ -422,11 +426,11 @@ struct FirstRunHelperConnectionTests {
         await connection.stop()
     }
 
-    @Test("Another contract version, a refused hello, a crash and an engine fault (exit 1, nothing printed) are first-run-stopped and leave no process")
+    @Test("Another contract version, a hello that leaves out an operation or the whole list, a refused hello, a crash and an engine fault (exit 1, nothing printed) are first-run-stopped and leave no process")
     func stoppedStarts() async throws {
         let setup = try FakeHelper.setUp()
         defer { setup.remove() }
-        for name in ["wrong-version", "refuse-hello", "crash", "fault"] {
+        for name in ["wrong-version", "missing-operation", "no-operations", "refuse-hello", "crash", "fault"] {
             let connection = setup.connection(name)
             #expect(await connection.ask(.interviewNext, body: [:]) == .refused(.stopped), "\(name)")
             #expect(await waitUntil(seconds: 15) { setup.processes().isEmpty }, "\(name) leaves nothing")
