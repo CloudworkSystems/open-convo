@@ -133,18 +133,17 @@ opened from its own folder, never installed. The engine's helper was built
 from the engine's repository at `7c58958` into `~/.tca/engine-helper`, so
 check settings pointed there rather than at the path in "Before You Start".
 The builder did the "Before You Start" steps and gave the owner each command.
-The owner reported what he saw in the build thread; his words are quoted.
+The owner reported what he saw to the builder, who recorded it here.
 
-Part 1, December 3, 2026: "everything was as you predicted".
+Part 1, December 3, 2026. The owner reported every check as expected.
 
 | Check | Result |
 | --- | --- |
 | 1. Running | Passed: "Engine: running (0.1.0)" with the Runs button. |
-| 2. Nothing left behind | Passed all three ways: quit from the menu (December 3), a force kill (December 5) and Command-Q with the Desk window in front (December 5, "did close the app instantly ... nothing printed when I ran the command"). No helper process was left ten seconds later. |
+| 2. Nothing left behind | Passed all three ways: quit from the menu (December 3), a force kill (December 5) and Command-Q with the Desk window in front (December 5; the app closed at once). No helper process was left ten seconds later. |
 | 3. A job shows up | Passed: "No jobs have run yet" first; then one invented job, run with the free echo worker, appeared by itself within seconds, with its one step marked failed (the echo worker cannot do the work, as expected). No prompt, reply or command output was shown. |
 
-Part 2, December 5, 2026: "all steps matched what you said", and for the
-last checks "everything is as you expected here".
+Part 2, December 5, 2026. The owner reported every step as expected.
 
 | Check | Result |
 | --- | --- |
@@ -153,7 +152,7 @@ last checks "everything is as you expected here".
 | 6. Stopped, old list kept | Passed: "Engine: stopped" with Retry; the Runs window kept its job under a line saying the list was from earlier; nothing restarted by itself. |
 | 7. Empty | Passed: with a diary that did not exist yet, "No jobs have run yet" with the sentence on what a job is. |
 | 8. Stuck | Passed: "Engine: starting", then "Engine: stopped" after about five seconds, and no helper left. |
-| 9. Plain words | Passed: "I never saw anything that looked like a raw computer error ... only plain sentences." |
+| 9. Plain words | Passed: the owner saw only plain sentences, never a raw error. |
 | 10. The real app is unchanged | Passed: the real True Convo's Desk had no Engine line and no Runs button, and no helper started. |
 
 Two things the trial showed that the checklist above did not say:
