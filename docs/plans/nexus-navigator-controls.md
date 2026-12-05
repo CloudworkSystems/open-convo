@@ -1,8 +1,8 @@
 # Nexus Navigator: Sidebar Organization Controls
 
-Status: Draft (December 4, 2026): proposed for owner review after design choices D1 to D3 were selected on December 4, 2026; not yet merged or started.
+Status: Draft (December 5, 2026): proposed for owner review after design choices D1 to D3 (December 4, 2026) and Codex round-1 P1 revisions (build-order gate at PLAN.md step 7, unread state transition rules, and full failure-path owner trial checks); not yet merged or started.
 
-Builder: a Desk building session, starting only after the active `apps/desk` and `apps/mac` claims clear and `main` is current. Reviewers: Codex on every push, plus an independent review (GrokBot, or a fresh Claude review standing in), and a coordinator check against this plan. Finish line: under "Finish Line" below.
+Builder: a Desk building session, starting only once the build reaches PLAN.md step 7 (or a separate owner-approved revision of PLAN.md moves sidebar organization earlier), active `apps/desk` and `apps/mac` claims clear, and `main` is current. Reviewers: Codex on every push, plus an independent review (GrokBot, or a fresh Claude review standing in), and a coordinator check against this plan. Finish line: under "Finish Line" below.
 
 ## In Plain Words
 
@@ -12,7 +12,7 @@ This plan adds one compact **Organize** button (a sliders icon beside the `+` cr
 
 ## Where This Sits
 
-- [PLAN.md](../../PLAN.md) stays the authority on build order. Navigator search and sorting sits at step 7; this plan defines the sidebar organization controls in three small, independent stages so view-only controls can land without touching `apps/mac`, shared native fixtures, or in-flight engine-join and first-run work.
+- [PLAN.md](../../PLAN.md) stays the authority on build order. Navigator search and sorting sits at step 7, and this plan does not alter `PLAN.md`: PR 2 (Stage 1) is gated on reaching step 7 unless the owner first approves a separate `PLAN.md` revision moving sidebar controls earlier. Splitting the build into three small, independent stages keeps Stage 1 and Stage 2 clear of `apps/mac`, shared native fixtures, and in-flight engine-join and first-run work.
 - Follows [docs/foundations.md](../foundations.md): view changes never widen permissions or move data between spaces (principles 9 and 15), session identities and provenance remain unchanged (principle 17), and corrupt view settings fail back to defaults cleanly without touching saved workspace data (principle 7).
 - Aligns with [docs/design-notes/thread-map.md](../design-notes/thread-map.md) (owner-named folders stay primary, `Needs you` rises first in status grouping, and pull request/output chips belong under optional row decorations).
 - Uses invented data only until step 2's owner trial passes, with no new outside hosts, network calls, or third-party dependencies.
@@ -25,7 +25,7 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
 
 1. **Group By `>`** (single-select radio list with checkmark):
    - **Folders** (default): Preserves the nested `Goal` folder tree plus `Ungrouped sessions`. Pinned items float to the top of their own folder without altering nesting.
-   - **Status**: Operational state derived from `conversationRuns`, `messages`, `drafts`, and later engine room `waitingForYou`: `Needs you` (interrupted, failed, stopped, or waiting for approval), `Running`, `Drafting` (non-empty unsaved draft), and `Idle`.
+   - **Status**: Operational state derived from `conversationRuns`, `messages`, `drafts`, and later engine room `waitingForYou` or pending Progressively Passive Permissioning (PPP) decision cards: `Needs you` (interrupted, failed, stopped, waiting for approval, or unanswered decision card), `Running`, `Drafting` (non-empty unsaved draft), and `Idle`.
    - **Harness**: Derived from `session.participantChoice`: `Local`, `Claude Code`, `Sample simulation`, `Unassigned`, expanding to additional engine lanes and multi-agent rooms in Stage 3.
    - **Space** (Stage 3): `Personal`, `Business`, `Family`, or `Unassigned`, following `packages/memory-spaces` (`spaces not projects`). Disabled with a plain note until folders or sessions carry space bindings.
    - **Workspace** (Stage 3): Attached local folder or repository path, once rooms or external harness bindings supply it.
@@ -78,6 +78,16 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
    - Changing `Group By` is strictly a view lens. It never moves `Goal` records or alters `Cloudwork Canvas` geometry (`NexusViews.tsx`).
    - Moving a session into another folder never silently changes an explicit `spaceId` or widens memory visibility.
 
+## Unread State Rules (Stage 2)
+
+1. **Unread-worthy event timestamp (`latestUnreadEventAt`):** Computed strictly from incoming content and run outcomes on a session: the newest `createdAt` among `assistant` messages in `state.messages`, and the newest `updatedAt` (or `closure.at`, if later) among `conversationRuns` whose phase is `completed`, `stopped`, `failed`, or `unknown` (plus incoming room messages or pending PPP decision cards in Stage 3). Derived unread state never reads `session.updatedAt` directly: typing a draft, renaming a session, moving it between folders, pinning or unpinning, archiving, editing session intent, or changing its participant choice never marks a session unread.
+2. **Unread predicate:** A session is unread if and only if it has a `latestUnreadEventAt` and either `session.lastReadAt` is absent or `latestUnreadEventAt > session.lastReadAt`. When a new session is created in Stage 2, its `lastReadAt` is initialized to the creation timestamp so an empty or user-only session never appears unread.
+3. **Read-on-view transition:**
+   - Selecting or opening an unread session while the Desk is writable and the document is visible automatically dispatches `mark-session-read` with `lastReadAt = latestUnreadEventAt` (clamped at or below logical command `now`), clearing the unread dot immediately.
+   - When an assistant reply or run finishes while that session is already selected and visible in the foreground, it records `lastReadAt` in the same commit so it does not flash unread. If it finishes while another session is selected or while the Desk is hidden/backgrounded, it remains unread until viewed or cleared.
+   - While the Desk is read-only (save failure), viewing a session does not attempt a durable `mark-session-read` write; the unread dot stays truthful until saving recovers.
+   - The per-row `...` context menu offers `Mark as read` whenever a session is unread so the owner can clear one session without opening it.
+
 ## Storage And Schema Boundaries
 
 1. **View preferences stay out of `DeskState`:** Grouping, sorting, filters, subtitle choice, decoration toggles, and the `Auto Pin` switch are stored in a dedicated browser-local adapter (`apps/desk/src/adapters/navigator-preferences.ts`, modeled on `browser-layout.ts`, using key `true-convo:desk:navigator:v1`, and visit-scoped memory in `native-proof` mode just like `runtime.layout`). This keeps `DeskState` compact and leaves `maximumViewBytes` in `apps/desk/src/domain/conversation-workspace.ts` and shared native fixtures untouched.
@@ -86,9 +96,9 @@ Clicking the sliders button in the `SESSIONS` header opens a portal-rendered cas
 
 ## Pull Requests, In Order
 
-1. **PR 1 — Plan (this document):** Merges on the owner's quoted yes. Touches no code or claimed files.
-2. **PR 2 — Stage 1 (view-only controls):** Starts after PR #338 (`first-run`) clears and local `main` is fast-forwarded. Adds `apps/desk/src/domain/navigator-view.ts` (pure grouping, sorting, filtering, timestamp formatting), `apps/desk/src/adapters/navigator-preferences.ts`, the sliders icon in `src/ui/Icon.tsx`, and the cascading Organize menu and row chrome in `Navigation.tsx` and `shell/nexus.css`. Zero changes to `DeskState`, `validation.ts`, `tests/fixtures/`, or `apps/mac`.
-3. **PR 3 — Stage 2 (archive, unread, auto-pin, manual order):** Adds optional `Session` fields, commands (`archive-session`, `unarchive-session`, `mark-session-read`, `mark-all-read`, `reorder-session`), strict validation, `Auto Pin` hook on send / `Needs you`, and browser plus unit tests. Zero changes to `apps/mac` or existing shared fixtures.
+1. **PR 1 — Plan (this document):** Merges on the owner's quoted yes. Touches no code, `PLAN.md`, or claimed files.
+2. **PR 2 — Stage 1 (view-only controls):** Gated on reaching [PLAN.md](../../PLAN.md) step 7 (or a separate owner-approved revision of `PLAN.md` moving sidebar controls ahead of step 7), plus active `apps/desk` and `apps/mac` claims clearing and local `main` being fast-forwarded. Adds `apps/desk/src/domain/navigator-view.ts` (pure grouping, sorting, filtering, timestamp formatting), `apps/desk/src/adapters/navigator-preferences.ts`, the sliders icon in `src/ui/Icon.tsx`, and the cascading Organize menu and row chrome in `Navigation.tsx` and `shell/nexus.css`. Zero changes to `DeskState`, `validation.ts`, `tests/fixtures/`, or `apps/mac`.
+3. **PR 3 — Stage 2 (archive, unread, auto-pin, manual order):** Follows PR 2. Adds optional `Session` fields (`archivedAt`, `lastReadAt`, `autoPinSuppressed`, `sortOrder`), commands (`archive-session`, `unarchive-session`, `mark-session-read`, `mark-all-read`, `reorder-session`), strict validation, the unread transition rules above, `Auto Pin` hook on send / `Needs you`, and browser plus unit tests. Zero changes to `apps/mac` or existing shared fixtures.
 4. **PR 4 — Stage 3 (Space, Workspace, Automations, External, Pull Requests):** Waits for Join Slices 3 to 5 (`memory-spaces`, unified lanes, and engine rooms) and Harness Connect. Wires live Space bindings, attached workspaces/worktrees, scheduled automations, imported external threads, and PR/output decorations.
 
 Each code pull request updates [STATUS.md](../../STATUS.md).
@@ -107,12 +117,15 @@ Answering the five questions of [when-it-goes-wrong.md](when-it-goes-wrong.md):
 
 1. `npm run check` (unit tests, type-check, build, and Playwright browser tests) passes in `apps/desk` for each stage, with zero changes required in `apps/mac` or `apps/desk/tests/fixtures/` for Stages 1 and 2.
 2. Owner trial checks (one check for every behavior promised above and in "When It Goes Wrong"):
-   - Open the Organize menu from the sliders button in `SESSIONS`; switch `Group By` (`Folders`, `Status`, `Harness`, `None`) and `Sort By` (`Last Updated`, `Last Prompt`, `Created`) and verify Cloudwork Canvas layout and folder hierarchy remain unchanged.
-   - Apply `Last Activity: 7 days` and `Show Side Chats: Off`; verify filtered-out sessions return immediately via **Reset filters** when an empty state appears.
-   - Verify right-edge `Timestamps` and `Unread dot` display cleanly at 260px rail width and that `Pin` and `...` buttons reveal on hover and keyboard focus.
-   - In `hover` and `hidden` rail modes, open Organize and its nested submenus; confirm the rail does not collapse and `Escape` closes the menu and restores focus.
-   - In Stage 2, archive a session, toggle `Archived Only`, unarchive it, trigger `Auto Pin`, manually unpin and confirm Auto Pin does not re-pin it, and run `Mark All as Read`.
-   - Corrupt `true-convo:desk:navigator:v1` in browser storage and reload; verify the Desk opens cleanly with default view settings, shows the plain warning, and leaves all sessions and drafts intact.
-   - Trigger a read-only save state; confirm view grouping and filtering still work while `Archive` and `Mark All as Read` are disabled with the plain message.
+   - **Organize & Canvas separation:** Open the Organize menu from the sliders button in `SESSIONS`; switch `Group By` (`Folders`, `Status`, `Harness`, `None`) and `Sort By` (`Last Updated`, `Last Prompt`, `Created`) and verify Cloudwork Canvas layout and folder hierarchy remain unchanged.
+   - **Empty / first run and Reset filters:** On a fresh workspace with no sessions, and again with active filters (`Archived Only`, `Last Activity: 7 days`, `Show Side Chats: Off`) matching zero sessions, verify the plain empty-state message appears with **Reset filters** and clicking **Reset filters** restores every session without deleting anything.
+   - **Right-edge density:** Verify `Timestamps` and `Unread dot` display cleanly at 260px rail width and that `Pin` and `...` buttons reveal on hover and keyboard focus.
+   - **Rail modes, Escape, and outside-click dismissal:** In `expanded`, `hover`, and `hidden` rail modes, open Organize and its nested submenus; confirm the rail does not collapse while interacting inside the menu, `Escape` closes the menu and restores focus, and clicking outside dismisses the menu cleanly.
+   - **No connection / offline model:** Take the network offline (or stop Ollama) while using the sidebar; verify grouping, sorting, filtering, archiving, and marking read still work and sessions keep their saved harness label (`Local`, `Claude Code`) and status without blocking the sidebar.
+   - **Interrupted (quit, crash, sleep) and atomic durable writes:** Open the Organize menu and quit, force-quit/reload, or sleep the Mac; verify the menu reopens closed, browser view settings persist in browser mode (and reset cleanly to defaults in `native-proof` mode), and durable archive, pin, read, and manual-order commits either land atomically or hold cleanly at the save barrier with no partial write.
+   - **Stage 2 individual unread transition:** Type a draft, rename, move folders, and pin a session and confirm it does **not** become unread; complete a reply or run in an unselected session and confirm its unread dot appears; open that session (and separately use `Mark as read` from the `...` menu on another unread session) and confirm the dot clears and stays cleared after reload.
+   - **Stage 2 archive, Auto Pin, and Mark All as Read:** Archive a session, toggle `Archived Only`, unarchive it, trigger `Auto Pin`, manually unpin and confirm Auto Pin does not re-pin it, and run `Mark All as Read`.
+   - **Corrupt, unavailable, or quota-full browser storage:** Test both (a) corrupt JSON in `true-convo:desk:navigator:v1` and (b) unavailable or quota-full `localStorage`, then reload; verify the Desk opens cleanly with default view settings (`Folders`, `Last Updated`, no filters), shows the plain warning (`"Sidebar view settings could not be saved. Your sessions and drafts are kept separately."`), and leaves all sessions and drafts intact.
+   - **Read-only save state:** Trigger a read-only save failure; confirm view grouping, sorting, and filtering still work while `Archive`, `Unarchive`, `Manual Order` drag, `Mark All as Read`, and `Auto Pin` writes stay disabled with the plain message (`"Archive and read changes are off until saving works again."`).
 
 — Antigravity (TCA Prime), Nexus Navigator sidebar controls design thread
