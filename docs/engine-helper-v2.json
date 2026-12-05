@@ -1,0 +1,1623 @@
+{
+  "description": "Invented shared test cases for the engine helper wire, contract v2 (Join Slice 3.3). Cases run sequentially against deterministic invented fixtures ('sample', 'missing', 'locked', 'unreadable') at fixed clock 2026-01-10T12:00:00.000Z. Strings containing MUST-NOT-APPEAR, recovery keys, raw key hex, sealed embeddings, and local paths must never appear in any reply.",
+  "contractVersion": 2,
+  "fixedNow": "2026-01-10T12:00:00.000Z",
+  "sampleLogbookSql": [
+    "CREATE TABLE runs (run_id TEXT PRIMARY KEY, kind TEXT, task TEXT, workdir TEXT, lanes_json TEXT, status TEXT, failure TEXT, started_at TEXT, ended_at TEXT)",
+    "CREATE TABLE phases (phase_id TEXT PRIMARY KEY, run_id TEXT, seq INTEGER, name TEXT, kind TEXT, owner TEXT, status TEXT DEFAULT 'fail', attempt INTEGER DEFAULT 0, error TEXT, started_at TEXT, ended_at TEXT)",
+    "CREATE TABLE events (event_id TEXT PRIMARY KEY, run_id TEXT, phase_id TEXT, type TEXT, name TEXT, payload_json TEXT, duration_ms INTEGER, created_at TEXT)",
+    "CREATE TABLE gate_results (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, phase_id TEXT, attempt INTEGER, gate TEXT, passed INTEGER, checks_json TEXT, created_at TEXT)",
+    "INSERT INTO runs VALUES ('invented-v2-run-1', 'plan-build', 'Write an invented greeting file', '/invented/workdir', '{\"plan\":\"invented-lane-a\",\"build\":\"invented-lane-b\"}', 'shipped', NULL, '2026-01-04T10:00:00.000Z', '2026-01-04T10:02:00.000Z')",
+    "INSERT INTO phases VALUES ('invented-v2-run-1:build', 'invented-v2-run-1', 0, 'build', 'agent', 'invented-lane-b', 'pass', 1, NULL, '2026-01-04T10:00:05.000Z', '2026-01-04T10:02:00.000Z')",
+    "INSERT INTO events VALUES ('e1', 'invented-v2-run-1', 'invented-v2-run-1:build', 'agent_call', 'build attempt 1', '{\"prompt\":\"INVENTED-PROMPT-MUST-NOT-APPEAR\"}', NULL, '2026-01-04T10:00:06.000Z')",
+    "INSERT INTO events VALUES ('e2', 'invented-v2-run-1', 'invented-v2-run-1:build', 'agent_reply', 'build attempt 1', '{\"reply\":\"INVENTED-REPLY-MUST-NOT-APPEAR\"}', 900, '2026-01-04T10:00:07.000Z')",
+    "INSERT INTO events VALUES ('e3', 'invented-v2-run-1', 'invented-v2-run-1:build', 'command', 'npm test', '{\"exit\":0,\"tail\":\"INVENTED-OUTPUT-MUST-NOT-APPEAR\"}', 300, '2026-01-04T10:01:00.000Z')",
+    "INSERT INTO gate_results VALUES (1, 'invented-v2-run-1', 'invented-v2-run-1:build', 1, 'exit_code', 1, '[{\"item\":\"npm test\",\"ok\":true,\"note\":\"exit 0\"}]', '2026-01-04T10:01:59.000Z')"
+  ],
+  "cases": [
+    {
+      "name": "hello, sample logbook and ready vault",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000001",
+        "operation": "hello",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000001",
+        "operation": "hello",
+        "outcome": "ok",
+        "name": "convo-core engine-helper",
+        "helperVersion": "0.1.0",
+        "contractVersion": 2,
+        "operations": [
+          "hello",
+          "runs.list",
+          "runs.get",
+          "bye",
+          "memory.overview",
+          "memory.list",
+          "memory.get",
+          "memory.inbox",
+          "memory.trash",
+          "memory.search",
+          "memory.decide",
+          "memory.correct",
+          "memory.forget",
+          "memory.restore",
+          "memory.undo",
+          "memory.allowCloud",
+          "memory.share",
+          "memory.move",
+          "memory.pin",
+          "memory.spaceAdd",
+          "memory.projectAssign"
+        ],
+        "logbook": "ready",
+        "memoryVault": "ready",
+        "vaultRevision": 15
+      }
+    },
+    {
+      "name": "hello, missing logbook and missing vault",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000002",
+        "operation": "hello",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000002",
+        "operation": "hello",
+        "outcome": "ok",
+        "name": "convo-core engine-helper",
+        "helperVersion": "0.1.0",
+        "contractVersion": 2,
+        "operations": [
+          "hello",
+          "runs.list",
+          "runs.get",
+          "bye",
+          "memory.overview",
+          "memory.list",
+          "memory.get",
+          "memory.inbox",
+          "memory.trash",
+          "memory.search",
+          "memory.decide",
+          "memory.correct",
+          "memory.forget",
+          "memory.restore",
+          "memory.undo",
+          "memory.allowCloud",
+          "memory.share",
+          "memory.move",
+          "memory.pin",
+          "memory.spaceAdd",
+          "memory.projectAssign"
+        ],
+        "logbook": "missing",
+        "memoryVault": "missing",
+        "vaultRevision": null
+      }
+    },
+    {
+      "name": "hello, locked vault",
+      "logbook": "sample",
+      "vault": "locked",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000003",
+        "operation": "hello",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000003",
+        "operation": "hello",
+        "outcome": "ok",
+        "name": "convo-core engine-helper",
+        "helperVersion": "0.1.0",
+        "contractVersion": 2,
+        "operations": [
+          "hello",
+          "runs.list",
+          "runs.get",
+          "bye",
+          "memory.overview",
+          "memory.list",
+          "memory.get",
+          "memory.inbox",
+          "memory.trash",
+          "memory.search",
+          "memory.decide",
+          "memory.correct",
+          "memory.forget",
+          "memory.restore",
+          "memory.undo",
+          "memory.allowCloud",
+          "memory.share",
+          "memory.move",
+          "memory.pin",
+          "memory.spaceAdd",
+          "memory.projectAssign"
+        ],
+        "logbook": "ready",
+        "memoryVault": "locked",
+        "vaultRevision": null
+      }
+    },
+    {
+      "name": "hello, unreadable vault",
+      "logbook": "sample",
+      "vault": "unreadable",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000004",
+        "operation": "hello",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000004",
+        "operation": "hello",
+        "outcome": "ok",
+        "name": "convo-core engine-helper",
+        "helperVersion": "0.1.0",
+        "contractVersion": 2,
+        "operations": [
+          "hello",
+          "runs.list",
+          "runs.get",
+          "bye",
+          "memory.overview",
+          "memory.list",
+          "memory.get",
+          "memory.inbox",
+          "memory.trash",
+          "memory.search",
+          "memory.decide",
+          "memory.correct",
+          "memory.forget",
+          "memory.restore",
+          "memory.undo",
+          "memory.allowCloud",
+          "memory.share",
+          "memory.move",
+          "memory.pin",
+          "memory.spaceAdd",
+          "memory.projectAssign"
+        ],
+        "logbook": "ready",
+        "memoryVault": "unreadable",
+        "vaultRevision": null
+      }
+    },
+    {
+      "name": "runs.list under v2",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000005",
+        "operation": "runs.list",
+        "payload": {
+          "limit": 10
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000005",
+        "operation": "runs.list",
+        "outcome": "ok",
+        "logbook": "ready",
+        "runs": [
+          {
+            "runId": "invented-v2-run-1",
+            "kind": "plan-build",
+            "task": "Write an invented greeting file",
+            "status": "shipped",
+            "failure": null,
+            "lanes": {
+              "plan": "invented-lane-a",
+              "build": "invented-lane-b"
+            },
+            "startedAt": "2026-01-04T10:00:00.000Z",
+            "endedAt": "2026-01-04T10:02:00.000Z",
+            "steps": {
+              "total": 1,
+              "passed": 1,
+              "failed": 0
+            }
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "runs.get under v2 (no MUST-NOT-APPEAR payloads)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000006",
+        "operation": "runs.get",
+        "payload": {
+          "runId": "invented-v2-run-1"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000006",
+        "operation": "runs.get",
+        "outcome": "ok",
+        "run": {
+          "runId": "invented-v2-run-1",
+          "kind": "plan-build",
+          "task": "Write an invented greeting file",
+          "status": "shipped",
+          "failure": null,
+          "lanes": {
+            "plan": "invented-lane-a",
+            "build": "invented-lane-b"
+          },
+          "startedAt": "2026-01-04T10:00:00.000Z",
+          "endedAt": "2026-01-04T10:02:00.000Z",
+          "steps": {
+            "total": 1,
+            "passed": 1,
+            "failed": 0
+          }
+        },
+        "steps": [
+          {
+            "name": "build",
+            "kind": "agent",
+            "owner": "invented-lane-b",
+            "status": "pass",
+            "attempt": 1,
+            "error": null,
+            "startedAt": "2026-01-04T10:00:05.000Z",
+            "endedAt": "2026-01-04T10:02:00.000Z",
+            "checks": [
+              {
+                "gate": "exit_code",
+                "attempt": 1,
+                "passed": true,
+                "items": [
+                  {
+                    "item": "npm test",
+                    "ok": true,
+                    "note": "exit 0"
+                  }
+                ],
+                "at": "2026-01-04T10:01:59.000Z"
+              }
+            ]
+          }
+        ],
+        "events": [
+          {
+            "type": "agent_call",
+            "name": "build attempt 1",
+            "step": "build",
+            "at": "2026-01-04T10:00:06.000Z",
+            "durationMs": null
+          },
+          {
+            "type": "agent_reply",
+            "name": "build attempt 1",
+            "step": "build",
+            "at": "2026-01-04T10:00:07.000Z",
+            "durationMs": 900
+          },
+          {
+            "type": "command",
+            "name": "npm test",
+            "step": "build",
+            "at": "2026-01-04T10:01:00.000Z",
+            "durationMs": 300
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.overview, missing vault",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000007",
+        "operation": "memory.overview",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000007",
+        "operation": "memory.overview",
+        "outcome": "ok",
+        "vaultStatus": "missing",
+        "vaultRevision": null,
+        "spaces": [],
+        "projects": {},
+        "counts": {
+          "memories": 0,
+          "inbox": 0,
+          "trash": 0,
+          "records": 0
+        }
+      }
+    },
+    {
+      "name": "memory.list, missing vault",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000008",
+        "operation": "memory.list",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000008",
+        "operation": "memory.list",
+        "outcome": "ok",
+        "vaultStatus": "missing",
+        "vaultRevision": null,
+        "memories": [],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.inbox, missing vault",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000009",
+        "operation": "memory.inbox",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000009",
+        "operation": "memory.inbox",
+        "outcome": "ok",
+        "vaultStatus": "missing",
+        "vaultRevision": null,
+        "proposals": [],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.trash, missing vault",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000010",
+        "operation": "memory.trash",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000010",
+        "operation": "memory.trash",
+        "outcome": "ok",
+        "vaultStatus": "missing",
+        "vaultRevision": null,
+        "items": [],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.search, missing vault",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000011",
+        "operation": "memory.search",
+        "payload": {
+          "query": "Tuesday"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000011",
+        "operation": "memory.search",
+        "outcome": "ok",
+        "vaultStatus": "missing",
+        "vaultRevision": null,
+        "abstained": true,
+        "hits": [],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.get, refused vault-missing",
+      "logbook": "missing",
+      "vault": "missing",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000012",
+        "operation": "memory.get",
+        "payload": {
+          "memoryId": "m-0001"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000012",
+        "operation": "memory.get",
+        "outcome": "refused",
+        "reason": "vault-missing"
+      }
+    },
+    {
+      "name": "memory.overview, ready sample vault",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000013",
+        "operation": "memory.overview",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000013",
+        "operation": "memory.overview",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "spaces": [
+          {
+            "id": "personal",
+            "name": "Personal",
+            "kind": "personal"
+          },
+          {
+            "id": "studio",
+            "name": "Invented Studio",
+            "kind": "business"
+          },
+          {
+            "id": "workshop",
+            "name": "Invented Workshop",
+            "kind": "business"
+          }
+        ],
+        "projects": {
+          "invented-app": "studio"
+        },
+        "counts": {
+          "memories": 2,
+          "inbox": 3,
+          "trash": 1,
+          "records": 7
+        }
+      }
+    },
+    {
+      "name": "memory.list, ready sample vault",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000014",
+        "operation": "memory.list",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000014",
+        "operation": "memory.list",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "memories": [
+          {
+            "id": "m-0001",
+            "text": "Invented Studio ships every Tuesday at 9am.",
+            "space": "studio",
+            "subject": "releases",
+            "shares": [],
+            "cloud": false,
+            "sensitive": false,
+            "label": {
+              "kind": "owner said",
+              "date": "2026-01-04"
+            },
+            "quote": "Invented Studio ships every Tuesday morning.",
+            "recordId": 1,
+            "keptAt": "2026-01-05T10:00:05.000Z",
+            "pinned": false,
+            "historyCount": 1,
+            "latestUndoableOpId": "op-0003"
+          },
+          {
+            "id": "m-0002",
+            "text": "Invented Studio prefers plain checklists.",
+            "space": "studio",
+            "subject": "style",
+            "shares": [],
+            "cloud": false,
+            "sensitive": false,
+            "label": {
+              "kind": "owner said",
+              "date": "2026-01-04"
+            },
+            "quote": "Invented Studio prefers plain checklists.",
+            "recordId": 2,
+            "keptAt": "2026-01-05T10:00:09.000Z",
+            "pinned": false,
+            "historyCount": 0,
+            "latestUndoableOpId": "op-0005"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.list, filtered by space studio with limit 1 (truncated)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000015",
+        "operation": "memory.list",
+        "payload": {
+          "space": "studio",
+          "limit": 1
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000015",
+        "operation": "memory.list",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "memories": [
+          {
+            "id": "m-0001",
+            "text": "Invented Studio ships every Tuesday at 9am.",
+            "space": "studio",
+            "subject": "releases",
+            "shares": [],
+            "cloud": false,
+            "sensitive": false,
+            "label": {
+              "kind": "owner said",
+              "date": "2026-01-04"
+            },
+            "quote": "Invented Studio ships every Tuesday morning.",
+            "recordId": 1,
+            "keptAt": "2026-01-05T10:00:05.000Z",
+            "pinned": false,
+            "historyCount": 1,
+            "latestUndoableOpId": "op-0003"
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "name": "memory.get, ready memory with history and recentUndoableOps",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000016",
+        "operation": "memory.get",
+        "payload": {
+          "memoryId": "m-0001"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000016",
+        "operation": "memory.get",
+        "outcome": "ok",
+        "vaultRevision": 15,
+        "memory": {
+          "id": "m-0001",
+          "text": "Invented Studio ships every Tuesday at 9am.",
+          "space": "studio",
+          "subject": "releases",
+          "shares": [],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio ships every Tuesday morning.",
+          "recordId": 1,
+          "keptAt": "2026-01-05T10:00:05.000Z",
+          "pinned": false,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0003",
+          "history": [
+            {
+              "text": "Invented Studio ships every Tuesday morning.",
+              "actor": "person",
+              "at": "2026-01-05T10:00:06.000Z"
+            }
+          ],
+          "recentUndoableOps": [
+            {
+              "opId": "op-0003",
+              "type": "correct",
+              "at": "2026-01-05T10:00:06.000Z"
+            },
+            {
+              "opId": "op-0002",
+              "type": "keep",
+              "at": "2026-01-05T10:00:05.000Z"
+            }
+          ]
+        },
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.inbox, ready sample vault",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000017",
+        "operation": "memory.inbox",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000017",
+        "operation": "memory.inbox",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "proposals": [
+          {
+            "id": "m-0004",
+            "kind": "new",
+            "text": "Invented medical allergy: peanuts.",
+            "targets": [],
+            "space": "personal",
+            "subject": "health",
+            "sensitive": true,
+            "proposedBy": "invented-agent",
+            "quote": "Invented medical allergy: peanuts.",
+            "recordId": 4,
+            "createdAt": "2026-01-05T10:00:14.000Z"
+          },
+          {
+            "id": "m-0005",
+            "kind": "new",
+            "text": "Invented Studio uses slate headers.",
+            "targets": [],
+            "space": "studio",
+            "subject": "design",
+            "sensitive": false,
+            "proposedBy": "invented-agent",
+            "quote": "Invented Studio uses slate headers.",
+            "recordId": 5,
+            "createdAt": "2026-01-05T10:00:16.000Z"
+          },
+          {
+            "id": "m-0006",
+            "kind": "new",
+            "text": "Temporary invented lunch note.",
+            "targets": [],
+            "space": "studio",
+            "subject": "misc",
+            "sensitive": false,
+            "proposedBy": "invented-agent",
+            "quote": "Temporary invented lunch note.",
+            "recordId": 6,
+            "createdAt": "2026-01-05T10:00:18.000Z"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.trash, ready sample vault with daysRemaining and forgetOpId",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000018",
+        "operation": "memory.trash",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000018",
+        "operation": "memory.trash",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "items": [
+          {
+            "id": "m-0003",
+            "text": "Old invented fax number 555-0100.",
+            "forgottenAt": "2026-01-05T10:00:13.000Z",
+            "daysRemaining": 25,
+            "forgetOpId": "op-0008"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.search, confirmed memory hit in space studio",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000019",
+        "operation": "memory.search",
+        "payload": {
+          "query": "Tuesday ships",
+          "space": "studio"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000019",
+        "operation": "memory.search",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "abstained": false,
+        "hits": [
+          {
+            "kind": "memory",
+            "id": "m-0001",
+            "text": "Invented Studio ships every Tuesday at 9am.",
+            "quote": "Invented Studio ships every Tuesday morning.",
+            "source": "room",
+            "sourceId": "invented-room-1",
+            "line": 1,
+            "at": "2026-01-04T09:00:00.000Z",
+            "author": "invented-owner",
+            "authorKind": "person",
+            "space": "studio",
+            "confirmed": true,
+            "cloud": false
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.search, unconfirmed record hit in space workshop",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000020",
+        "operation": "memory.search",
+        "payload": {
+          "query": "lantern prototype",
+          "space": "workshop"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000020",
+        "operation": "memory.search",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "abstained": false,
+        "hits": [
+          {
+            "kind": "record",
+            "id": "7",
+            "text": "Invented Workshop tested an unconfirmed lantern prototype.",
+            "quote": "Invented Workshop tested an unconfirmed lantern prototype.",
+            "source": "room",
+            "sourceId": "invented-room-1",
+            "line": 7,
+            "at": "2026-01-04T09:30:00.000Z",
+            "author": "invented-owner",
+            "authorKind": "person",
+            "space": "workshop",
+            "confirmed": false,
+            "cloud": false
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.search, abstain on NO_VERIFIED_RECORD",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000021",
+        "operation": "memory.search",
+        "payload": {
+          "query": "xylophone submarine"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000021",
+        "operation": "memory.search",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 15,
+        "abstained": true,
+        "hits": [],
+        "truncated": false
+      }
+    },
+    {
+      "name": "memory.decide, refused sensitive-requires-save",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000022",
+        "operation": "memory.decide",
+        "payload": {
+          "expectedRevision": 15,
+          "proposalId": "m-0004",
+          "action": "keep"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000022",
+        "operation": "memory.decide",
+        "outcome": "refused",
+        "reason": "sensitive-requires-save"
+      }
+    },
+    {
+      "name": "memory.decide, keep sensitive proposal with save: true",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000023",
+        "operation": "memory.decide",
+        "payload": {
+          "expectedRevision": 15,
+          "proposalId": "m-0004",
+          "action": "keep",
+          "save": true
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000023",
+        "operation": "memory.decide",
+        "outcome": "ok",
+        "vaultRevision": 16,
+        "undoableOpIds": [
+          "op-0013"
+        ],
+        "memory": {
+          "id": "m-0004",
+          "text": "Invented medical allergy: peanuts.",
+          "space": "personal",
+          "subject": "health",
+          "shares": [],
+          "cloud": false,
+          "sensitive": true,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented medical allergy: peanuts.",
+          "recordId": 4,
+          "keptAt": "2026-01-05T10:00:21.000Z",
+          "pinned": false,
+          "historyCount": 0,
+          "latestUndoableOpId": "op-0013"
+        }
+      }
+    },
+    {
+      "name": "memory.decide, edit proposal returns newest-first undoableOpIds",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000024",
+        "operation": "memory.decide",
+        "payload": {
+          "expectedRevision": 16,
+          "proposalId": "m-0005",
+          "action": "edit",
+          "text": "Invented Studio uses dark slate headers."
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000024",
+        "operation": "memory.decide",
+        "outcome": "ok",
+        "vaultRevision": 17,
+        "undoableOpIds": [
+          "op-0015",
+          "op-0014"
+        ],
+        "memory": {
+          "id": "m-0005",
+          "text": "Invented Studio uses dark slate headers.",
+          "space": "studio",
+          "subject": "design",
+          "shares": [],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio uses slate headers.",
+          "recordId": 5,
+          "keptAt": "2026-01-05T10:00:22.000Z",
+          "pinned": false,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0015"
+        }
+      }
+    },
+    {
+      "name": "memory.decide, drop proposal returns empty undoableOpIds",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000025",
+        "operation": "memory.decide",
+        "payload": {
+          "expectedRevision": 17,
+          "proposalId": "m-0006",
+          "action": "drop"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000025",
+        "operation": "memory.decide",
+        "outcome": "ok",
+        "vaultRevision": 18,
+        "undoableOpIds": [],
+        "memory": null
+      }
+    },
+    {
+      "name": "memory.correct, updates memory text and history",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000026",
+        "operation": "memory.correct",
+        "payload": {
+          "expectedRevision": 18,
+          "memoryId": "m-0002",
+          "text": "Invented Studio prefers short plain checklists."
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000026",
+        "operation": "memory.correct",
+        "outcome": "ok",
+        "vaultRevision": 19,
+        "undoableOpIds": [
+          "op-0017"
+        ],
+        "memory": {
+          "id": "m-0002",
+          "text": "Invented Studio prefers short plain checklists.",
+          "space": "studio",
+          "subject": "style",
+          "shares": [],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio prefers plain checklists.",
+          "recordId": 2,
+          "keptAt": "2026-01-05T10:00:09.000Z",
+          "pinned": false,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0017"
+        }
+      }
+    },
+    {
+      "name": "memory.pin, pins memory",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000027",
+        "operation": "memory.pin",
+        "payload": {
+          "expectedRevision": 19,
+          "memoryId": "m-0001",
+          "pinned": true
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000027",
+        "operation": "memory.pin",
+        "outcome": "ok",
+        "vaultRevision": 20,
+        "memory": {
+          "id": "m-0001",
+          "text": "Invented Studio ships every Tuesday at 9am.",
+          "space": "studio",
+          "subject": "releases",
+          "shares": [],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio ships every Tuesday morning.",
+          "recordId": 1,
+          "keptAt": "2026-01-05T10:00:05.000Z",
+          "pinned": true,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0003"
+        }
+      }
+    },
+    {
+      "name": "memory.share, shares one memory with workshop",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000028",
+        "operation": "memory.share",
+        "payload": {
+          "expectedRevision": 20,
+          "memoryId": "m-0001",
+          "spaceId": "workshop"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000028",
+        "operation": "memory.share",
+        "outcome": "ok",
+        "vaultRevision": 21,
+        "undoableOpIds": [
+          "op-0018"
+        ],
+        "memory": {
+          "id": "m-0001",
+          "text": "Invented Studio ships every Tuesday at 9am.",
+          "space": "studio",
+          "subject": "releases",
+          "shares": [
+            "workshop"
+          ],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio ships every Tuesday morning.",
+          "recordId": 1,
+          "keptAt": "2026-01-05T10:00:05.000Z",
+          "pinned": true,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0018"
+        }
+      }
+    },
+    {
+      "name": "memory.move, moves memory to workshop/workflow",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000029",
+        "operation": "memory.move",
+        "payload": {
+          "expectedRevision": 21,
+          "memoryId": "m-0002",
+          "spaceId": "workshop",
+          "subject": "workflow"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000029",
+        "operation": "memory.move",
+        "outcome": "ok",
+        "vaultRevision": 22,
+        "undoableOpIds": [
+          "op-0019"
+        ],
+        "memory": {
+          "id": "m-0002",
+          "text": "Invented Studio prefers short plain checklists.",
+          "space": "workshop",
+          "subject": "workflow",
+          "shares": [],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio prefers plain checklists.",
+          "recordId": 2,
+          "keptAt": "2026-01-05T10:00:09.000Z",
+          "pinned": false,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0019"
+        }
+      }
+    },
+    {
+      "name": "memory.allowCloud, enables cloud on one memory",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000030",
+        "operation": "memory.allowCloud",
+        "payload": {
+          "expectedRevision": 22,
+          "memoryId": "m-0001"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000030",
+        "operation": "memory.allowCloud",
+        "outcome": "ok",
+        "vaultRevision": 23,
+        "undoableOpIds": [
+          "op-0020"
+        ],
+        "memory": {
+          "id": "m-0001",
+          "text": "Invented Studio ships every Tuesday at 9am.",
+          "space": "studio",
+          "subject": "releases",
+          "shares": [
+            "workshop"
+          ],
+          "cloud": true,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Invented Studio ships every Tuesday morning.",
+          "recordId": 1,
+          "keptAt": "2026-01-05T10:00:05.000Z",
+          "pinned": true,
+          "historyCount": 1,
+          "latestUndoableOpId": "op-0020"
+        }
+      }
+    },
+    {
+      "name": "memory.undo, reverses allowCloud op",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000031",
+        "operation": "memory.undo",
+        "payload": {
+          "expectedRevision": 23,
+          "opId": "op-0020"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000031",
+        "operation": "memory.undo",
+        "outcome": "ok",
+        "vaultRevision": 24,
+        "undoneOpId": "op-0020"
+      }
+    },
+    {
+      "name": "memory.forget, moves memory to Trash",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000032",
+        "operation": "memory.forget",
+        "payload": {
+          "expectedRevision": 24,
+          "memoryId": "m-0002"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000032",
+        "operation": "memory.forget",
+        "outcome": "ok",
+        "vaultRevision": 25,
+        "undoableOpIds": [
+          "op-0022"
+        ]
+      }
+    },
+    {
+      "name": "memory.restore, restores memory from Trash with empty undoableOpIds",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000033",
+        "operation": "memory.restore",
+        "payload": {
+          "expectedRevision": 25,
+          "memoryId": "m-0003"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000033",
+        "operation": "memory.restore",
+        "outcome": "ok",
+        "vaultRevision": 26,
+        "undoableOpIds": [],
+        "memory": {
+          "id": "m-0003",
+          "text": "Old invented fax number 555-0100.",
+          "space": "studio",
+          "subject": "contacts",
+          "shares": [],
+          "cloud": false,
+          "sensitive": false,
+          "label": {
+            "kind": "owner said",
+            "date": "2026-01-04"
+          },
+          "quote": "Old invented fax number 555-0100.",
+          "recordId": 3,
+          "keptAt": "2026-01-05T10:00:12.000Z",
+          "pinned": false,
+          "historyCount": 0,
+          "latestUndoableOpId": "op-0007"
+        }
+      }
+    },
+    {
+      "name": "memory.spaceAdd, adds a family space",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000034",
+        "operation": "memory.spaceAdd",
+        "payload": {
+          "expectedRevision": 26,
+          "id": "family-hub",
+          "name": "Invented Family",
+          "kind": "family"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000034",
+        "operation": "memory.spaceAdd",
+        "outcome": "ok",
+        "vaultRevision": 27,
+        "space": {
+          "id": "family-hub",
+          "name": "Invented Family",
+          "kind": "family"
+        }
+      }
+    },
+    {
+      "name": "memory.projectAssign, maps project to family-hub",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000035",
+        "operation": "memory.projectAssign",
+        "payload": {
+          "expectedRevision": 27,
+          "project": "invented-home",
+          "spaceId": "family-hub"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000035",
+        "operation": "memory.projectAssign",
+        "outcome": "ok",
+        "vaultRevision": 28,
+        "projects": {
+          "invented-app": "studio",
+          "invented-home": "family-hub"
+        }
+      }
+    },
+    {
+      "name": "bye under v2",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000036",
+        "operation": "bye",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000036",
+        "operation": "bye",
+        "outcome": "ok"
+      }
+    },
+    {
+      "name": "refused: unsupported-version (v1 sent to v2)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 1,
+        "requestId": "00000000-0000-4000-8002-000000000037",
+        "operation": "hello",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000037",
+        "operation": "hello",
+        "outcome": "refused",
+        "reason": "unsupported-version"
+      }
+    },
+    {
+      "name": "refused: unknown-operation (memory.purge)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000038",
+        "operation": "memory.purge",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000038",
+        "operation": "memory.purge",
+        "outcome": "refused",
+        "reason": "unknown-operation"
+      }
+    },
+    {
+      "name": "refused: unknown-field (actor injected in payload)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000039",
+        "operation": "memory.forget",
+        "payload": {
+          "expectedRevision": 28,
+          "memoryId": "m-0001",
+          "actor": "person"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000039",
+        "operation": "memory.forget",
+        "outcome": "refused",
+        "reason": "unknown-field"
+      }
+    },
+    {
+      "name": "refused: invalid-payload (spaceAdd kind personal)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000040",
+        "operation": "memory.spaceAdd",
+        "payload": {
+          "expectedRevision": 28,
+          "id": "p2",
+          "name": "Personal 2",
+          "kind": "personal"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000040",
+        "operation": "memory.spaceAdd",
+        "outcome": "refused",
+        "reason": "invalid-payload"
+      }
+    },
+    {
+      "name": "refused: invalid-payload (projectAssign __proto__)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000041",
+        "operation": "memory.projectAssign",
+        "payload": {
+          "expectedRevision": 28,
+          "project": "__proto__",
+          "spaceId": "personal"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000041",
+        "operation": "memory.projectAssign",
+        "outcome": "refused",
+        "reason": "invalid-payload"
+      }
+    },
+    {
+      "name": "refused: malformed-envelope (not JSON)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": null,
+      "requestLine": "this is not json",
+      "reply": {
+        "v": 2,
+        "requestId": null,
+        "operation": null,
+        "outcome": "refused",
+        "reason": "malformed-envelope"
+      }
+    },
+    {
+      "name": "refused: vault-locked",
+      "logbook": "sample",
+      "vault": "locked",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000042",
+        "operation": "memory.overview",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000042",
+        "operation": "memory.overview",
+        "outcome": "refused",
+        "reason": "vault-locked"
+      }
+    },
+    {
+      "name": "refused: vault-unreadable",
+      "logbook": "sample",
+      "vault": "unreadable",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000043",
+        "operation": "memory.overview",
+        "payload": {}
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000043",
+        "operation": "memory.overview",
+        "outcome": "refused",
+        "reason": "vault-unreadable"
+      }
+    },
+    {
+      "name": "refused: revision-conflict (stale expectedRevision)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000044",
+        "operation": "memory.pin",
+        "payload": {
+          "expectedRevision": 15,
+          "memoryId": "m-0001",
+          "pinned": false
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000044",
+        "operation": "memory.pin",
+        "outcome": "refused",
+        "reason": "revision-conflict"
+      }
+    },
+    {
+      "name": "refused: memory-not-found",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000045",
+        "operation": "memory.get",
+        "payload": {
+          "memoryId": "m-404"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000045",
+        "operation": "memory.get",
+        "outcome": "refused",
+        "reason": "memory-not-found"
+      }
+    },
+    {
+      "name": "refused: proposal-not-found",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000046",
+        "operation": "memory.decide",
+        "payload": {
+          "expectedRevision": 28,
+          "proposalId": "m-404",
+          "action": "keep"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000046",
+        "operation": "memory.decide",
+        "outcome": "refused",
+        "reason": "proposal-not-found"
+      }
+    },
+    {
+      "name": "refused: rule-refused (unknown space filter)",
+      "logbook": "sample",
+      "vault": "sample",
+      "request": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000047",
+        "operation": "memory.list",
+        "payload": {
+          "space": "no-such-space"
+        }
+      },
+      "reply": {
+        "v": 2,
+        "requestId": "00000000-0000-4000-8002-000000000047",
+        "operation": "memory.list",
+        "outcome": "refused",
+        "reason": "rule-refused"
+      }
+    }
+  ]
+}
