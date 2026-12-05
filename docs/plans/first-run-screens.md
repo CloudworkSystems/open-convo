@@ -1,6 +1,6 @@
 # First-Run Screens And The Engine's First-Run Requests
 
-Status: Approved (Nov 30, 2026), on the owner's yes in the first-run screens thread: "Yes to D1, D2 and D3. The Nov 29 hold is lifted. Go ahead with the real connection." Parts 1 to 3 are being built on local branches, nothing pushed.
+Status: Approved (Nov 30, 2026), on the owner's yes in the first-run screens thread: "Yes to D1, D2 and D3. The Nov 29 hold is lifted. Go ahead with the real connection." Parts 1 to 3 are in review as pull request #338. Revised December 5, 2026 (see the end).
 
 **Builder:** Claude (Mac session, first-run screens task). **Reviewers:**
 Codex, plus the usual independent review. **Finish line:** see below.
@@ -172,5 +172,35 @@ them off. The real app is unchanged.
 One check for each "When it goes wrong" answer, plus: an expired Claude
 sign-in shows `claude auth login`; an API key variable set in Terminal shows
 "set up with an API key" and is still set after the run.
+
+## Revision, December 5, 2026
+
+Two owner decisions, given in the Claude thread "Fix first-run pull request"
+on December 5, 2026, on decision cards. They change the text above only
+where they say so.
+
+- **The wait for an AI is four minutes, not two.** "When it goes wrong",
+  answer 4, said two minutes. The app, both contracts and the owner's
+  November 30 trial use four, because the first room asks two AIs in one
+  request. The owner chose "Four minutes": a request that asks an AI
+  (`interview.answer`, `later.answer`, `room.ask`) gives up after four
+  minutes with "That took too long" and Try again. Short requests stay at
+  five seconds and `setup.check` at 30.
+- **No spending cap in the app for first-run requests.** A review asked for
+  a cap on requests that can charge an account set up with an API key. The
+  owner chose "Accept as built": each such request is sent only when the
+  person presses a button, nothing repeats by itself, and the screen names
+  the tool and says the account may be charged before sending (the question
+  screen for answers, the room screen for the room, the card for later
+  questions). The app sets no cap and never changes how a tool is billed.
+
+One limit, written down so it isn't a surprise: a fact kept before Setup
+was left is still asked about in the sharing question when Setup is opened
+again in the same run of the app. After the app is quit and reopened it
+isn't, because the page keeps nothing between launches and contract
+version 2 has no request that lists kept facts not yet asked about. Such a
+fact stays on this Mac, which is the safe side, until the person shares it
+from memory. Asking again after a relaunch needs a new engine request and
+is not in this plan.
 
 — Claude, first-run screens task (Mac session)
