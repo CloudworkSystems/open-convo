@@ -54,6 +54,30 @@ public struct EngineHelperSettings: Equatable, Sendable {
     }
 }
 
+/// Where the helper's process pieces live on disk, so the app's wiring needs
+/// nothing of the participant modules.
+public enum EngineHelperPlaces {
+    /// The supervisor bundled beside the app's `executable`.
+    public static func supervisorPath(besides executable: URL) -> String {
+        ParticipantSupervisorLocation.besides(executable: executable)
+    }
+
+    /// A private folder named `engine-helper` inside `base`, made if absent:
+    /// a real directory (not a link), owned by this user, mode 0700. Each
+    /// helper start gets its own new, empty folder under it. Nil when it
+    /// can't be made or isn't private.
+    public static func prepareWorkParent(in base: URL) -> URL? {
+        let url = base.appendingPathComponent("engine-helper", isDirectory: true)
+        if mkdir(url.path, 0o700) != 0, errno != EEXIST { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else { return nil }
+        if (info.st_mode & 0o7777) != 0o700 {
+            guard chmod(url.path, 0o700) == 0, lstat(url.path, &info) == 0, (info.st_mode & 0o7777) == 0o700 else { return nil }
+        }
+        return url
+    }
+}
+
 /// The status line's states (docs/plans/engine-join-runs.md, "When It Goes Wrong").
 public enum EngineHelperStatus: Equatable, Sendable {
     case notStarted
@@ -85,9 +109,18 @@ public enum EngineHelperStatus: Equatable, Sendable {
 /// One helper process: started, asked one request at a time, stopped. Every
 /// failure ends the process and reads as `stopped`; nothing restarts by itself.
 public actor EngineHelperConnection {
-    public private(set) var status: EngineHelperStatus = .notStarted
+    public private(set) var status: EngineHelperStatus = .notStarted {
+        didSet { if status != oldValue { statusContinuation.yield(status) } }
+    }
 
-    private let settings: EngineHelperSettings
+    /// Every change of `status`, in order, for the one reader that shows it
+    /// (the Desk window's status line). Only the newest few are kept.
+    public nonisolated let statusChanges: AsyncStream<EngineHelperStatus>
+    private nonisolated let statusContinuation: AsyncStream<EngineHelperStatus>.Continuation
+
+    /// Read afresh at every start, so a setting the owner corrects is used
+    /// by the next Retry.
+    private let currentSettings: @Sendable () -> EngineHelperSettings
     private let supervisorPath: String
     private let workParent: URL
     private let timeout: Duration
@@ -134,11 +167,20 @@ public actor EngineHelperConnection {
     /// `timeout` is how long one reply may take (five seconds in the app).
     public init(settings: EngineHelperSettings, supervisorPath: String, workParent: URL,
                 timeout: Duration = .seconds(5), realLogbook: String = EngineHelperSettings.realLogbookPath) {
-        self.settings = settings
+        self.init(currentSettings: { settings }, supervisorPath: supervisorPath, workParent: workParent,
+                  timeout: timeout, realLogbook: realLogbook)
+    }
+
+    /// `currentSettings` is asked at every start (the app reads True Convo
+    /// Test's settings there); `timeout` is how long one reply may take.
+    public init(currentSettings: @escaping @Sendable () -> EngineHelperSettings, supervisorPath: String, workParent: URL,
+                timeout: Duration = .seconds(5), realLogbook: String = EngineHelperSettings.realLogbookPath) {
+        self.currentSettings = currentSettings
         self.supervisorPath = supervisorPath
         self.workParent = workParent
         self.timeout = timeout
         self.realLogbook = realLogbook
+        (statusChanges, statusContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
     }
 
     /// Starts the helper and says hello. Returns the status it ends in.
@@ -174,6 +216,7 @@ public actor EngineHelperConnection {
             status = .stopped
             return status
         }
+        let settings = currentSettings()
         if let refusal = settings.refusal(realLogbook: realLogbook) {
             status = refusal
             return status

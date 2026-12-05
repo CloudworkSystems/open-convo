@@ -132,7 +132,7 @@ has one, checked at step 4.
 ### Requests
 
 A request is a small file the agent drops in the gate's waiting folder. It
-names its kind, the agent (`claude`, `codex` or `grokbot`), its thread or
+names its kind, the agent (`antigravity`, `claude`, `codex` or `grokbot`), its thread or
 task, and the details below. Kinds in this step:
 
 - **Push:** the branch, the exact commit, and a git bundle file holding that

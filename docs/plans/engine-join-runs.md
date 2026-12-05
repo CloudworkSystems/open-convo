@@ -1,6 +1,6 @@
 # Engine Join, Slices 1 And 2: The Engine Helper And A Read-Only Runs Screen
 
-Status: In progress (Nov 30, 2026): plan merged (#334) on the owner's yes of Nov 29; the engine side (slice 1) is built in the engine's own repository; pull request 2, the contract, is merged (#335); pull request 3 (the supervisor's helper launch, the client and the kill proof) is open; 4 to 6 follow. The wait in "Where This Sits" was lifted by the owner on Nov 29 (see "Revision, November 29: The Wait Is Lifted").
+Status: Built (Dec 5, 2026): all six pull requests are merged (#334, #335, #337, #343, #344, #345) and the owner's trial passed on December 3 and 5 ([results](engine-join-owner-trial.md)). Kept for reference.
 
 Builder: a Claude building session from the owner's CONVO-CORE project
 (`cloudwork-bot`). Reviewers: Codex on every pull request, plus the usual
@@ -278,3 +278,20 @@ adapter's live check has not passed. So:
 - If the adapter's live check is run while pull request 3 is open or newly
   merged and it fails, the supervisor change is the first thing ruled out:
   the check is re-run on the commit before it.
+
+## Revision, December 2: The Status Line And The Runs Screen Are Native
+
+"In And Out" says "a status line and a read-only Runs screen in the Desk".
+Building pull request 4 settled where in the Desk: both are native parts of
+the Desk window, like the paid-usage and Anthropic-approval rows, not views
+inside the Desk's web page.
+
+- The status line is its own row in the Desk window. It shows whatever the
+  Desk's lock state is, because it holds no private text.
+- The Runs screen (pull request 5) opens from that row as a native window.
+- Why: nothing new crosses the Desk host's wire, so the page's operation
+  list and its shared vectors don't change, the page can't ask the helper
+  anything, and the helper's replies never reach web content.
+- The window shows these only when it is given the helper's controls, which
+  the app does only in True Convo Test, at pull request 6. Until then, and
+  always in the real app, the window is unchanged.

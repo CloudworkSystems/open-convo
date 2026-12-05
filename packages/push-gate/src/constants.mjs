@@ -11,7 +11,7 @@ export const FULL_NAME = `${OWNER}/${REPO}`;
 export const API_BASE = 'https://api.github.com';
 export const GIT_URL = `https://github.com/${FULL_NAME}.git`;
 
-export const AGENTS = { claude: 'Claude', codex: 'Codex', grokbot: 'GrokBot' };
+export const AGENTS = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', grokbot: 'GrokBot' };
 export const REPORT_ISSUE = 52;
 
 const MINUTE = 60 * 1000;

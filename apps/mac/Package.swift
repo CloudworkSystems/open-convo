@@ -200,6 +200,27 @@ let package = Package(
             name: "EngineHelperClient",
             dependencies: ["ParticipantProcess", "ParticipantSupervisorCore"]
         ),
+        // The engine helper behind the Desk window's status line (the plan's
+        // pull request 4). Not linked by the app until pull request 6.
+        .target(
+            name: "EngineHelperDeskControls",
+            dependencies: ["DeskWindowKit", "EngineHelperClient"]
+        ),
+        .testTarget(
+            name: "EngineHelperDeskControlsTests",
+            dependencies: ["EngineHelperDeskControls", "EngineHelperClient", "DeskWindowKit"]
+        ),
+        // The plan's pull request 6: the engine join as the app wires it, in
+        // True Convo Test only (nil for the real app).
+        .target(
+            name: "EngineHelperAppWiring",
+            dependencies: ["DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "TrueConvoIdentity"]
+        ),
+        .testTarget(
+            name: "EngineHelperAppWiringTests",
+            dependencies: ["EngineHelperAppWiring", "EngineHelperClient", "EngineHelperDeskControls", "DeskWindowKit",
+                           "TrueConvoIdentity"]
+        ),
         // Test-only, never bundled: plays the app so the kill proof can SIGKILL it.
         .executableTarget(
             name: "EngineHelperTestHost",
@@ -272,7 +293,7 @@ let package = Package(
         .executableTarget(
             name: "VoiceCursorMac",
             dependencies: ["VoiceCursorCore", "CorrectionMemory", "ArchiveProtection", "DeskHost", "DeskHostWebKit", "DeskWindowKit", "TrueConvoIdentity",
-                           "ParticipantAppWiring", "CalendarReader", "FirstRunHelperClient"]
+                           "ParticipantAppWiring", "CalendarReader", "EngineHelperAppWiring", "FirstRunHelperClient"]
         ),
         .executableTarget(
             name: "VoiceCursorPolicyCheck",

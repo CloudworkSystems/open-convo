@@ -94,7 +94,7 @@ differs. Read the full section before you act on it.
   process text, `.github/`, `.claude/`, `PLAN.md` and `docs/decisions.md`
   stay protected on GitHub.
 - **Independent reviews.** No agent reviews its own work. GrokBot or Gemini
-  reviews Claude-built and Codex-built work. Codex reviews GrokBot's work, and
+  reviews Antigravity-built, Claude-built and Codex-built work. Codex reviews GrokBot's work, and
   the coordinator checks it against the plan. A fresh Claude review stands in
   after 60 minutes. Gemini is not set up. The review counts only for the
   commit it reviewed, and it ends with the privacy and security checklist
@@ -144,6 +144,7 @@ these checks only report.
 | Codex review (GitHub app) | Reviews every pull request | Set up |
 | Gemini review | Independent review | **Not set up**; GrokBot, then a fresh Claude review, run instead |
 | Claude (cloud and Mac) | Builds, coordinates, independent reviews | Set up |
+| Antigravity (Mac) | Builds, coordinates, independent reviews | Set up |
 | Codex builds (cloud and local CLI) | Builds Codex modules | Set up |
 | GrokBot teams (Cursor) | Build GrokBot modules | Set up |
 | Claude coordinator and PR keeper | Switch on auto-merge; run the hourly checks | Set up |
@@ -161,9 +162,9 @@ these checks only report.
   the move is done, a comment, review or pull request from either counts
   wherever this repo trusts agents' work. Codex's app and GitHub Actions
   workflows keep their own identities.
-- Each pull request has a builder label (`agent: claude`, `agent: grokbot` or
-  `agent: codex`). The last line of every comment, review and pull request
-  description names the agent and its thread or task.
+- Each pull request has a builder label (`agent: antigravity`, `agent: claude`,
+  `agent: grokbot` or `agent: codex`). The last line of every comment, review
+  and pull request description names the agent and its thread or task.
 
 ## Review Guidelines (For Codex And Every Reviewer, Owner Decision, October 24, 2026)
 
@@ -240,7 +241,8 @@ judge that isn't there (owner decision, October 25, 2026).
 | The owner | `CloudworkSystems` | Decisions, approvals on protected paths, the 8 AM list |
 | Claude coordinator (thread "261012 OC Coordinator") | `cloudwork-agents[bot]` or `cloudwork-bot` | The planning session in plans and earlier decisions: checks outside builders' pull requests against their plans, switches on auto-merge once the independent review and any plan check are clean on the latest commit, answers builders' plan questions, keeps this table current |
 | Claude building sessions | `cloudwork-agents[bot]` or `cloudwork-bot` | Build on a named branch; open the pull request with auto-merge off (the coordinator switches it on) |
-| GrokBot teams (Cursor) | `cloudwork-agents[bot]` or `cloudwork-bot` | Each builds one module from its plan and fixes findings on its own pull request; on request, reviews Claude-built and Codex-built pull requests as the independent reviewer |
+| Antigravity sessions (Mac) | `cloudwork-agents[bot]` | Build on a named branch through the push gate; open the pull request with auto-merge off (the coordinator or PR keeper switches it on); independent reviews of other builders' pull requests |
+| GrokBot teams (Cursor) | `cloudwork-agents[bot]` or `cloudwork-bot` | Each builds one module from its plan and fixes findings on its own pull request; on request, reviews Antigravity-built, Claude-built and Codex-built pull requests as the independent reviewer |
 | Codex | its own app | Reviews every pull request; builds Codex modules |
 | Gemini review | GitHub Actions, once built | Independent reviewer of Codex-built and Claude-built pull requests, alongside GrokBot (advisory for now; not set up yet: the Gemini Code Assist app is gone for individual accounts, see Agent Setup And Silence) |
 | PR steward (scheduled, 8:41 AM and 5:41 PM) | `cloudwork-agents[bot]` or `cloudwork-bot` | Reviews Codex-built pull requests; flags stuck ones in its comment on issue #52 ([instructions](docs/scheduled-tasks/pr-steward.md)) |

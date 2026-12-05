@@ -138,12 +138,17 @@ reads from and writes to `CloudworkSystems/open-convo`.
     check. Codex never counts as the independent review of its own work.
   - Claude builds: GrokBot or Gemini reviews. Codex also reviews every pull
     request by itself, as above.
+  - Antigravity builds: GrokBot (using a non-Gemini model) or a fresh Claude
+    review stands in after 60 minutes. Codex also reviews every pull request
+    by itself, as above. Antigravity never counts as the independent review of
+    its own work.
   - The first review of the latest commit from GrokBot or Gemini counts.
     The coordinator asks GrokBot with one `@cursor` comment from
     `cloudwork-agents[bot]` or `cloudwork-bot` per commit, naming the pull request, this section and
     the Review Guidelines, and saying: post one review comment, push
     nothing, change nothing. On a Claude-built pull request the request
-    names a non-Claude model. GrokBot's review ends with the line
+    names a non-Claude model, and on an Antigravity-built pull request it
+    names a non-Gemini model. GrokBot's review ends with the line
     `— GrokBot review`, so it can be told apart from GrokBot's builds, which
     post from the same account. A GrokBot review that pushes a commit doesn't
     count: the coordinator switches auto-merge off at once, reverts that
@@ -407,6 +412,7 @@ nothing said so. The same rule for True Convo's own agents is in
   | Codex review (GitHub app) | Reviews every pull request | Set up |
   | Gemini review | Independent review | **Not set up**: Google ended the Gemini Code Assist GitHub app for individual accounts on June 18, 2026, and the replacement workflow isn't built yet; GrokBot, then a fresh Claude review, run instead |
   | Claude (cloud and Mac) | Builds, coordinates, independent reviews | Set up |
+  | Antigravity (Mac) | Builds, coordinates, independent reviews | Set up |
   | Codex builds (cloud and local CLI) | Builds Codex modules | Set up |
   | GrokBot teams (Cursor) | Build GrokBot modules | Set up |
   | Claude coordinator and PR keeper | Switch on auto-merge; run the hourly checks | Set up |
@@ -458,7 +464,7 @@ nothing said so. The same rule for True Convo's own agents is in
   `owner-accepts-findings` note or a dismissed Codex review from that account
   therefore means the owner did it.
 - Every agent that writes to GitHub signs in as `cloudwork-bot`: Claude in
-  the cloud and on the Mac, local Codex on the Mac, GrokBot's builders and the
+  the cloud and on the Mac, Antigravity on the Mac, local Codex on the Mac, GrokBot's builders and the
   Claude scheduled tasks. They are moving to the agents' GitHub App,
   Cloudwork Agents (login `cloudwork-agents[bot]`, App ID 5665711), owned by
   `CloudworkSystems` and installed on this repo only
@@ -497,8 +503,8 @@ nothing said so. The same rule for True Convo's own agents is in
   the owner instead of acting.
 - Agents share one identity (the bot, or the app while they move to it), so
   each marks its own work:
-  - Each pull request carries a label naming its builder: `agent: claude`,
-    `agent: grokbot` or `agent: codex`. The coordinator adds it when a
+  - Each pull request carries a label naming its builder: `agent: antigravity`,
+    `agent: claude`, `agent: grokbot` or `agent: codex`. The coordinator adds it when a
     builder can't.
   - The last line of every comment, review and pull request description names
     the agent and its thread or task, for example

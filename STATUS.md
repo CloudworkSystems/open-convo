@@ -77,13 +77,12 @@ chats only). Scope:
 
 - The Claude Code adapter (started; see Now).
 - Then a thin Canvas/Atlas/Navigator knowledge view.
-- Engine join, slices 1 and 2 (plan approved November 29:
-  [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md)): the
-  engine's own side is built in its repository; the owner lifted the wait on
-  November 29. The contract and its 20 shared cases are merged (#335); the
-  supervisor's helper launch and the helper's client, with its kill proof,
-  are in review (pull request 3 of the plan). The status line and the Runs
-  screen follow; nothing is linked into the app yet.
+- Engine join, slices 1 and 2: built. True Convo Test starts the engine's
+  read-only helper, shows the "Engine:" line and the read-only Runs screen
+  (#335, #337, #343, #344, #345); the real app is unchanged. The owner's
+  trial passed on December 3 and 5
+  ([results](docs/plans/engine-join-owner-trial.md)). Plan:
+  [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
 - First-run screens ([docs/plans/first-run-screens.md](docs/plans/first-run-screens.md),
   owner's yes to D1 to D3 on November 30): the Desk's Setup page runs the
   five screens. In True Convo Test they reach the engine's first-run helper
@@ -91,8 +90,7 @@ chats only). Scope:
   with invented data. The owner's trial on November 30 passed: the
   questions opened by themselves once, the setup check read his real tools,
   and all four questions were answered through Gemini into the test memory.
-  In review (#338); the Runs helper's client it builds on merged on
-  December 2 (#337).
+  In review (#338), with the finished engine join merged in on December 5.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
