@@ -44,6 +44,8 @@ function setup(value: Obj): SetupReport | undefined {
     || !strOrNull(value.prime, 40) || !strOrNull(value.macProblem, 1_000) || !strOrNull(value.localOffer, 1_000)) return undefined;
   const mac = value.mac;
   if (mac !== null && !(object(mac) && exact(mac, ['summary', 'checks']) && str(mac.summary, 1_000) && list(mac.checks, macCheck, 40))) return undefined;
+  // The tool the answers go to has to be one of the tools reported, or the screens couldn't name it.
+  if (value.prime !== null && !(value.tools as unknown as { id: string }[]).some((item) => item.id === value.prime)) return undefined;
   return value as unknown as SetupReport;
 }
 function answer(value: Obj): AnswerResult | undefined {

@@ -80,6 +80,9 @@ export function toolLine(tool: ToolStatus): string {
   return `${SIGN_IN_WORDS[tool.signIn]}${tool.version ? ` (${tool.version})` : ''}`;
 }
 
+/** What the sample engine does with anything typed, said in place of the real tool and billing lines. */
+export const SAMPLE_DESTINATION = 'Sample run: what you type stays on this page. Nothing is saved and no AI is asked.';
+
 /** Where an answer goes, said before it is sent. Billing stays as the person set it up. */
 export function answerDestination(report: SetupReport | null): string {
   const tool = report?.prime ? report.tools.find((item) => item.id === report.prime) : undefined;

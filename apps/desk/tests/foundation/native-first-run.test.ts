@@ -139,6 +139,11 @@ test('a first-run refusal reason answers only firstRun.ask: on a save it is a re
   assert.equal(decoded('workspace.read', 'store-locked')?.result.outcome, 'refused', 'the workspace keeps its own reasons');
 });
 
+test('a setup reply that names a tool it does not report is off the contract, so no screen says the answer stays on this Mac', async () => {
+  const { port } = await engineFor(() => ({ outcome: 'ok', reply: { ...invented.setup, prime: 'grok' } }));
+  await assert.rejects(port.setupCheck(), (error: Error) => !(error instanceof FirstRunRefused) && /contract/.test(error.message));
+});
+
 test('refusals become plain words, and a reply off the contract is never shown as data', async () => {
   const replies: Record<string, Wire> = {
     'setup.check': { outcome: 'ok', reply: { ...invented.setup, tokenPath: '/Users/invented/.secret' } },

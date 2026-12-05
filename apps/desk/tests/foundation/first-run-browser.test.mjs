@@ -91,6 +91,8 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
 
     await expect(page.getByText('Question 1 of 4')).toBeVisible();
     await page.getByRole('textbox', { name: /Sample question 1/ }).fill('Invented Sam, short and to the point');
+    // Typed and not sent: closing the Desk asks first.
+    assert.equal(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }))), true);
     await page.getByRole('button', { name: 'Answer', exact: true }).click();
     await expect(page.getByText('Should I remember this? (1 of 1)')).toBeVisible();
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -114,7 +116,8 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
 
     await expect(page.getByRole('heading', { name: 'Your first room' })).toBeVisible();
     // Before anything is sent: where it goes, and which account may be charged.
-    await expect(page.getByText('Your question, with any facts you have allowed AI tools to see, will go to Claude (Claude Code) and Gemini (Gemini CLI). An API key is set for Gemini (Gemini CLI), so that account may be charged.')).toBeVisible();
+    // On the sample engine the line says nothing leaves the page; the real line is checked in first-run.test.ts.
+    await expect(page.getByText('Sample run: what you type stays on this page. Nothing is saved and no AI is asked.')).toBeVisible();
     await page.getByRole('textbox', { name: 'Your question' }).fill('How should I plan my week?');
     await page.getByRole('button', { name: 'Ask the room' }).click();
     const answers = page.getByLabel('Answers');
@@ -130,7 +133,7 @@ test('FIRST RUN walks setup check, questions, sharing and the first room on the 
     const card = page.getByRole('complementary', { name: 'One quick question, if you have a moment' });
     await expect(card).toBeVisible();
     // On the sample engine the card says so, and warns of no charge that can't happen.
-    await expect(card.getByText('Sample run: your answer stays on this page. Nothing is saved and no AI is asked.')).toBeVisible();
+    await expect(card.getByText('Sample run: what you type stays on this page. Nothing is saved and no AI is asked.')).toBeVisible();
     await card.getByRole('button', { name: 'Stop asking' }).click();
     await expect(page.getByText(/no more questions/)).toBeVisible();
     await page.getByRole('button', { name: 'Close', exact: true }).click();

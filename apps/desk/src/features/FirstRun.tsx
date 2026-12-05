@@ -6,7 +6,7 @@ import { createContext, useCallback, useContext, useEffect, useReducer, useRef, 
 import { SampleFirstRunEngine } from '../adapters/sample-first-run-engine';
 import { DeskRuntimeContext } from '../app/runtime';
 import {
-  LATER_DESTINATION, answerDestination, laterRefresh, nextFlow, plainFailure, roomDestination, setupSummary, startFlow, toolLine,
+  LATER_DESTINATION, SAMPLE_DESTINATION, FirstRunRefused, answerDestination, laterRefresh, nextFlow, plainFailure, roomDestination, setupSummary, startFlow, toolLine,
   type AnswerResult, type FirstQuestion, type FirstRunFlow, type FirstRunPort, type LaterCard, type RoomResult, type SetupReport, type SuggestedFact, type ToolFix,
 } from '../domain/first-run';
 import { Icon } from '../ui/Icon';
@@ -69,6 +69,28 @@ function useRequest() {
   return { busy, problem, run, attempt, clear: () => setProblem(null) };
 }
 
+/** While `unsent` is true, closing or reloading the Desk asks first, as it does for other unsaved work. Nothing is saved or sent. */
+function useUnsentWarning(unsent: boolean) {
+  useEffect(() => {
+    if (!unsent) return;
+    const leaving = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', leaving);
+    return () => window.removeEventListener('beforeunload', leaving);
+  }, [unsent]);
+}
+
+/**
+ * One Keep, Edit or Drop. `gone`: the engine says this fact was already
+ * decided (a choice whose reply was lost), so the review moves on without
+ * claiming which choice was saved.
+ */
+async function decideFact(port: FirstRunPort, fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string): Promise<{ memoryId: string | null } | 'gone'> {
+  try { return await port.factDecide(fact.factId, decision, text); } catch (error) {
+    if (error instanceof FirstRunRefused && error.message === 'unknown-fact') return 'gone';
+    throw error;
+  }
+}
+
 function Problem({ text, onRetry }: { text: string | null; onRetry?: () => void }) {
   if (!text) return null;
   return <div className="first-run-problem" role="alert"><p>{text}</p>{onRetry && <button type="button" className="text-button" onClick={onRetry}>Try again</button>}</div>;
@@ -129,12 +151,14 @@ function SetupCheck({ onDone }: { onDone: (report: SetupReport) => void }) {
 
 function FactReview({ facts, note, decide, onDone }: {
   facts: SuggestedFact[]; note: string | null;
-  decide: (fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string) => Promise<boolean>;
+  decide: (fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string) => Promise<boolean | 'gone'>;
   onDone: () => void;
 }) {
   const [index, setIndex] = useState(0);
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [gone, setGone] = useState(false);
+  useUnsentWarning(editing !== null);
   const fact = facts[index];
   useEffect(() => { if (!fact) onDone(); }, [fact, onDone]);
   if (!fact) return null;
@@ -142,10 +166,12 @@ function FactReview({ facts, note, decide, onDone }: {
     setBusy(true);
     const ok = await decide(fact, decision, text);
     setBusy(false);
+    if (ok === 'gone') setGone(true);
     if (ok) { setEditing(null); setIndex((value) => value + 1); }
   };
   return <div className="first-run-facts" aria-label="Suggested fact">
     {note && <p className="first-run-note">{note}</p>}
+    {gone && <p className="first-run-note">The last fact was already decided earlier, so I've moved on. If it was kept, it stays on this Mac.</p>}
     <p className="first-run-count">Should I remember this? ({index + 1} of {facts.length})</p>
     {editing === null ? <blockquote>{fact.text}</blockquote>
       : <><label htmlFor="first-run-fact-edit">Your wording</label>
@@ -178,6 +204,7 @@ function FirstQuestions({ report, onReport, onKept, onDone }: {
   const [answer, setAnswer] = useState('');
   const [suggested, setSuggested] = useState<AnswerResult | null>(null);
   const [nudge, setNudge] = useState<string | null>(null);
+  useUnsentWarning(answer.trim() !== '' && !suggested);
   // An answer the AI didn't help with (an expired sign-in, say) can make the
   // engine use another tool next. The setup check is read again before the
   // next question, so the line above the answer box names the tool that will
@@ -205,8 +232,9 @@ function FirstQuestions({ report, onReport, onKept, onDone }: {
   useEffect(load, [load]);
   useEffect(() => { if (question === null) onDone(); }, [question, onDone]);
   const decide = useCallback(async (fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string) => {
-    const value = await run(() => port.factDecide(fact.factId, decision, text));
+    const value = await run(() => decideFact(port, fact, decision, text));
     if (!value) return false;
+    if (value === 'gone') return 'gone';
     if (value.memoryId) onKept(value.memoryId, decision === 'edit' && text ? text.trim() : fact.text);
     return true;
   }, [port, run, onKept]);
@@ -223,7 +251,7 @@ function FirstQuestions({ report, onReport, onKept, onDone }: {
   return <section className="first-run-step" aria-labelledby="first-run-question-title">
     <h3 id="first-run-question-title">A few questions</h3>
     {intro && <p>{intro}</p>}
-    <p className="first-run-privacy">{unsure ? 'Checking again which AI tool would get your answer. Answer is off until that is known.' : answerDestination(report)}</p>
+    <p className="first-run-privacy">{port.sample ? SAMPLE_DESTINATION : unsure ? 'Checking again which AI tool would get your answer. Answer is off until that is known.' : answerDestination(report)}</p>
     <Problem text={problem} onRetry={nextFailed ? load : unsure ? checkTool : undefined} />
     {question && !suggested && <form onSubmit={(event) => {
       event.preventDefault();
@@ -282,6 +310,7 @@ function FirstRoom({ report, onReport, shared, sharedCount, onDone }: {
   const { busy, problem, run } = useRequest();
   const [question, setQuestion] = useState('');
   const [result, setResult] = useState<{ asked: string; room: RoomResult } | null>(null);
+  useUnsentWarning(question.trim() !== '' && question.trim() !== result?.asked);
   // The answers on screen always belong to the question shown above them:
   // a new question clears the last one's answers before it is sent.
   // As for an answer: after a failed request the tools are read again before another can be sent.
@@ -305,7 +334,7 @@ function FirstRoom({ report, onReport, shared, sharedCount, onDone }: {
     <p>Ask anything. Two AI agents will talk it over.{sharedCount > 0 ? ` They may use the ${sharedCount === 1 ? 'fact' : `${sharedCount} facts`} you shared.` : ''}</p>
     {shared === true && sharedCount === 0 && <p className="first-run-note">The facts you kept couldn't be shared, so the room won't use them. They are still in your memory on this Mac.</p>}
     {shared === false && sharedCount > 0 && <p className="first-run-note">{sharedCount === 1 ? 'One of those facts was' : `${sharedCount} of those facts were`} already shared with your AI tools, and No doesn't take that back.</p>}
-    <p className="first-run-privacy">{unsure ? 'Checking again which AI tools would get your question. Asking is off until that is known.' : roomDestination(report)}</p>
+    <p className="first-run-privacy">{port.sample ? SAMPLE_DESTINATION : unsure ? 'Checking again which AI tools would get your question. Asking is off until that is known.' : roomDestination(report)}</p>
     <form onSubmit={(event) => { event.preventDefault(); ask(); }}>
       <label htmlFor="first-run-room-question">Your question</label>
       <textarea id="first-run-room-question" value={question} maxLength={2000} disabled={busy} placeholder="For example: how should I plan my week?"
@@ -390,7 +419,7 @@ export function LaterQuestionCard() {
     // A question that has come due takes the place of an old "Thanks" or "Skipped" line.
     setThanks(null);
     setDestination(null);
-    if (port.sample) { setDestination('Sample run: your answer stays on this page. Nothing is saved and no AI is asked.'); return; }
+    if (port.sample) { setDestination(SAMPLE_DESTINATION); return; }
     port.setupCheck().then((value) => { if (current) setDestination(answerDestination(value)); },
       () => { if (current) setToolCheck((now) => ({ ...now, failed: true })); });
     return () => { current = false; };
@@ -409,7 +438,11 @@ export function LaterQuestionCard() {
     laterListeners.add(ask);
     return () => { clearInterval(timer); laterListeners.delete(ask); };
   }, [ask]);
-  const decide = useCallback(async (fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string) => Boolean(await run(() => port.factDecide(fact.factId, decision, text))), [port, run]);
+  const decide = useCallback(async (fact: SuggestedFact, decision: 'keep' | 'edit' | 'drop', text?: string) => {
+    const value = await run(() => decideFact(port, fact, decision, text));
+    return value === 'gone' ? 'gone' : Boolean(value);
+  }, [port, run]);
+  useUnsentWarning(answer.trim() !== '' && !suggested);
   const finished = useCallback((words: string) => { setCard({ question: null, answer: '', suggested: null }); setThanks(words); }, []);
   if (thanks) return <aside className="later-question" role="status"><p>{thanks}</p><button type="button" className="text-button" onClick={() => setThanks(null)}>Close</button></aside>;
   if (!question || notNow) return null;
