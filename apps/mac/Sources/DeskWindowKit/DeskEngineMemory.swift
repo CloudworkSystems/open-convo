@@ -776,18 +776,27 @@ public final class DeskEngineMemoryModel {
         }
 
         let overviewResult = await provider.overview()
+        let ov: DeskEngineMemoryOverview
         switch overviewResult {
         case .failure(let error):
-            applyError(error, preserveDraft: preserveDraft)
+            applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
             return
-        case .success(let ov):
+        case .success(let loaded):
+            ov = loaded
+        }
+
+        let effectiveSpaceId: String? = (ov.vaultState == .ready
+            && selectedSpaceId != nil
+            && !ov.spaces.contains(where: { $0.id == selectedSpaceId }))
+            ? nil
+            : selectedSpaceId
+
+        func commitOverview() {
             vaultState = ov.vaultState
             vaultRevision = ov.vaultRevision
             spaces = ov.spaces
             counts = ov.counts
-            if ov.vaultState == .ready, let selSpace = selectedSpaceId, !ov.spaces.contains(where: { $0.id == selSpace }) {
-                selectedSpaceId = nil
-            }
+            selectedSpaceId = effectiveSpaceId
             hasLoaded = true
             isStale = false
             hasVersionMismatch = false
@@ -800,6 +809,7 @@ public final class DeskEngineMemoryModel {
         case .inbox:
             switch await provider.inbox() {
             case .success(let res):
+                commitOverview()
                 let previousText = selectedId.flatMap { id in proposals.first(where: { $0.id == id })?.text }
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
@@ -825,12 +835,13 @@ public final class DeskEngineMemoryModel {
                     hasOrphanedDraft = false
                 }
             case .failure(let error):
-                applyError(error, preserveDraft: preserveDraft)
+                applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
                 return
             }
         case .memories:
-            switch await provider.listMemories(space: selectedSpaceId) {
+            switch await provider.listMemories(space: effectiveSpaceId) {
             case .success(let res):
+                commitOverview()
                 let previousText = selectedId.flatMap { id in memories.first(where: { $0.id == id })?.text }
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
@@ -858,12 +869,13 @@ public final class DeskEngineMemoryModel {
                     hasOrphanedDraft = false
                 }
             case .failure(let error):
-                applyError(error, preserveDraft: preserveDraft)
+                applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
                 return
             }
         case .trash:
             switch await provider.trash() {
             case .success(let res):
+                commitOverview()
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
                 trashItems = res.items
@@ -872,18 +884,20 @@ public final class DeskEngineMemoryModel {
                     selectedId = nil
                 }
             case .failure(let error):
-                applyError(error, preserveDraft: preserveDraft)
+                applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
                 return
             }
         case .search:
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
+                commitOverview()
                 searchResult = nil
                 selectedId = nil
                 listTruncated = false
             } else {
-                switch await provider.search(query: trimmed, space: selectedSpaceId) {
+                switch await provider.search(query: trimmed, space: effectiveSpaceId) {
                 case .success(let res):
+                    commitOverview()
                     vaultState = res.vaultState
                     vaultRevision = res.vaultRevision
                     searchResult = res
@@ -892,7 +906,7 @@ public final class DeskEngineMemoryModel {
                         selectedId = nil
                     }
                 case .failure(let error):
-                    applyError(error, preserveDraft: preserveDraft)
+                    applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
                     return
                 }
             }
@@ -1161,7 +1175,9 @@ public final class DeskEngineMemoryModel {
         }
     }
 
-    private func applyError(_ error: DeskEngineMemoryError, preserveDraft: Bool) {
+    private func applyError(_ error: DeskEngineMemoryError,
+                            preserveDraft: Bool,
+                            markStaleOnRefreshFailure: Bool = false) {
         if !preserveDraft {
             draftText = ""
             hasOrphanedDraft = false
@@ -1216,6 +1232,9 @@ public final class DeskEngineMemoryModel {
             notice = DeskEngineMemoryWording.ruleRefused
         case .couldNotAnswer:
             notice = DeskEngineMemoryWording.couldNotAnswer
+        }
+        if markStaleOnRefreshFailure && hasLoaded && vaultState == .ready {
+            isStale = true
         }
     }
 }

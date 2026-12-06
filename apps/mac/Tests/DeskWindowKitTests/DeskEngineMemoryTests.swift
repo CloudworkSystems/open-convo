@@ -621,4 +621,52 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertFalse(window.model.hasOrphanedDraft, "switching to Search via runSearch must clear hasOrphanedDraft")
         XCTAssertTrue(window.draftField.isHidden, "Search tab must never display a stray editable draft field")
     }
+
+    func testPartialRefreshFailureKeepsOldRevisionAndDisablesWritesUntilFullRefresh() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        var correctCalled = false
+        fake.correctHandler = { _, _, _ in
+            correctCalled = true
+            return .success(DeskEngineMemoryWriteOutcome(vaultRevision: 17, undoableOpIds: ["op-bad"], memory: FakeEngineMemory.sampleMemory))
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        XCTAssertEqual(window.model.vaultRevision, 15)
+        XCTAssertTrue(window.model.writesEnabled)
+        window.model.setDraftText("Draft typed before partial refresh failure")
+
+        // Overview advances to revision 16, but listMemories fails with couldNotAnswer.
+        fake.overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready,
+            vaultRevision: 16,
+            spaces: FakeEngineMemory.spaces,
+            counts: DeskEngineMemoryCounts(memories: 1, inbox: 2, trash: 1, records: 7)
+        ))
+        fake.listResult = .failure(.couldNotAnswer)
+        await window.model.refresh(preserveDraft: true)
+
+        XCTAssertEqual(window.model.vaultRevision, 15, "must not adopt newer overview revision when active list refresh fails")
+        XCTAssertTrue(window.model.isStale, "retained list must be marked stale when refresh fails")
+        XCTAssertFalse(window.model.writesEnabled, "writes must stay disabled until a complete refresh succeeds")
+        XCTAssertFalse(window.saveEditButton.isEnabled)
+        XCTAssertEqual(window.model.draftText, "Draft typed before partial refresh failure")
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.couldNotAnswer)
+
+        // Attempting a write while stale must be a no-op (cannot silently overwrite rev 16).
+        await window.model.correctSelectedMemory(text: "Draft typed before partial refresh failure")
+        XCTAssertFalse(correctCalled)
+
+        // Full refresh succeeds at revision 16 -> clears stale and re-enables writes.
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 16, memories: [FakeEngineMemory.sampleMemory]))
+        await window.model.refresh(preserveDraft: true)
+        XCTAssertEqual(window.model.vaultRevision, 16)
+        XCTAssertFalse(window.model.isStale)
+        XCTAssertTrue(window.model.writesEnabled)
+        XCTAssertTrue(window.saveEditButton.isEnabled)
+    }
 }
