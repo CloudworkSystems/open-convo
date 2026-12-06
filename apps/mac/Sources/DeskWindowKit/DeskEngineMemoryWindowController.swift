@@ -279,7 +279,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
             draftField.stringValue = model.draftText
         }
 
-        let showDraft = (model.activeTab == .inbox && model.selectedProposal != nil)
+        let showDraft = (model.activeTab == .inbox && model.selectedProposal != nil && model.selectedProposal?.kind != "retire")
             || (model.activeTab == .memories && model.selectedMemory != nil)
             || model.hasOrphanedDraft
         draftField.isHidden = !showDraft
@@ -293,10 +293,14 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
 
         if let proposal = model.selectedProposal {
             inboxActions.isHidden = false
-            keepButton.title = proposal.sensitive ? DeskEngineMemoryWording.saveSensitiveButton : DeskEngineMemoryWording.keepButton
+            let isRetire = proposal.kind == "retire"
+            keepButton.title = isRetire
+                ? (proposal.sensitive ? DeskEngineMemoryWording.retireSensitiveButton : DeskEngineMemoryWording.retireButton)
+                : (proposal.sensitive ? DeskEngineMemoryWording.saveSensitiveButton : DeskEngineMemoryWording.keepButton)
             editKeepButton.title = proposal.sensitive ? DeskEngineMemoryWording.editSaveSensitiveButton : DeskEngineMemoryWording.editKeepButton
+            editKeepButton.isHidden = isRetire
             keepButton.isEnabled = model.canAcceptSelectedProposal
-            editKeepButton.isEnabled = model.canAcceptSelectedProposal && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            editKeepButton.isEnabled = !isRetire && model.canAcceptSelectedProposal && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             dropButton.isEnabled = canWrite
         } else {
             inboxActions.isHidden = true

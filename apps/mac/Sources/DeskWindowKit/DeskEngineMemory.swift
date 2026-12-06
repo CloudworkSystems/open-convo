@@ -460,6 +460,8 @@ public enum DeskEngineMemoryWording {
 
     public static let keepButton = "Keep"
     public static let saveSensitiveButton = "Save Sensitive"
+    public static let retireButton = "Retire"
+    public static let retireSensitiveButton = "Retire Sensitive"
     public static let editKeepButton = "Edit & Keep"
     public static let editSaveSensitiveButton = "Edit & Save Sensitive"
     public static let dropButton = "Drop"
@@ -504,8 +506,12 @@ public enum DeskEngineMemoryWording {
     public static func proposalRow(_ proposal: DeskEngineMemoryProposal) -> String {
         var prefix = ""
         if proposal.sensitive { prefix += "[Sensitive] " }
-        if proposal.kind == "correct" { prefix += "[Correction] " }
-        else if proposal.kind == "retire" { prefix += "[Retire] " }
+        switch proposal.kind {
+        case "update", "correct": prefix += "[Update] "
+        case "merge": prefix += "[Merge] "
+        case "retire": prefix += "[Retire] "
+        default: break
+        }
         let whereWhen = provenanceLine(source: proposal.source, sourceId: proposal.sourceId, line: proposal.line, at: proposal.sourceAt ?? proposal.createdAt)
         return "\(prefix)\(singleLine(proposal.text))\n\(whereWhen)"
     }
@@ -687,6 +693,8 @@ public final class DeskEngineMemoryModel {
     public var onChange: (@MainActor () -> Void)?
 
     private var draftBaseText: String = ""
+    /// Monotonic token so stale in-flight target lookups from an earlier selection never overwrite newer state.
+    private var proposalTargetLoadToken = 0
     /// Op IDs already undone, superseded by restore, or refused as non-undoable so loaded lists never offer them again.
     private var unavailableUndoOpIds: Set<String> = []
     private let provider: DeskEngineMemoryProviding
@@ -725,12 +733,14 @@ public final class DeskEngineMemoryModel {
         writesEnabled && nextUndoableOpId != nil
     }
 
-    /// True only when writes are enabled and, for correction/retirement proposals that name
-    /// target memories, the affected saved memories have been loaded for review.
+    /// True only when writes are enabled and, for update/merge/retire proposals that affect
+    /// existing memories, all named target memories have been loaded (and none are missing) for review.
     public var canAcceptSelectedProposal: Bool {
         guard writesEnabled, let proposal = selectedProposal else { return false }
-        if proposal.targets.isEmpty { return true }
-        if case .loaded = selectedProposalTargetsState { return true }
+        if proposal.targets.isEmpty { return proposal.kind == "new" }
+        if case .loaded(_, let missingIds) = selectedProposalTargetsState {
+            return missingIds.isEmpty
+        }
         return false
     }
 
@@ -794,7 +804,7 @@ public final class DeskEngineMemoryModel {
         activeTab = tab
         selectedId = nil
         selectedMemoryDetail = nil
-        selectedProposalTargetsState = .none
+        resetProposalTargets()
         clearDraft()
         onChange?()
         await refresh(preserveDraft: false)
@@ -806,7 +816,7 @@ public final class DeskEngineMemoryModel {
         if activeTab == .memories || activeTab == .search {
             selectedId = nil
             selectedMemoryDetail = nil
-            selectedProposalTargetsState = .none
+            resetProposalTargets()
             clearDraft()
         }
         onChange?()
@@ -817,16 +827,20 @@ public final class DeskEngineMemoryModel {
         guard selectedId != id else { return }
         selectedId = id
         selectedMemoryDetail = nil
-        selectedProposalTargetsState = .none
+        resetProposalTargets()
         hasOrphanedDraft = false
         if let id {
             switch activeTab {
             case .inbox:
                 let proposal = proposals.first { $0.id == id }
-                let loaded = proposal?.text ?? ""
-                draftText = loaded
-                draftBaseText = loaded
-                draftBaseRevision = vaultRevision
+                if proposal?.kind == "retire" {
+                    clearDraft()
+                } else {
+                    let loaded = proposal?.text ?? ""
+                    draftText = loaded
+                    draftBaseText = loaded
+                    draftBaseRevision = vaultRevision
+                }
                 if let proposal, !proposal.targets.isEmpty {
                     await loadProposalTargets(for: proposal)
                     return
@@ -901,18 +915,22 @@ public final class DeskEngineMemoryModel {
                 if let sel = selectedId {
                     if let current = proposals.first(where: { $0.id == sel }) {
                         hasOrphanedDraft = false
-                        let isDirty = draftText != draftBaseText
-                        if !preserveDraft || !isDirty {
-                            draftText = current.text
-                            draftBaseText = current.text
-                            draftBaseRevision = vaultRevision
-                        } else if keepNotice == DeskEngineMemoryWording.revisionConflict {
-                            // Owner just saw the conflict notice and latest item; rebase so an intentional retry uses the new revision.
-                            draftBaseText = current.text
-                            draftBaseRevision = vaultRevision
+                        if current.kind == "retire" {
+                            clearDraft()
+                        } else {
+                            let isDirty = draftText != draftBaseText
+                            if !preserveDraft || !isDirty {
+                                draftText = current.text
+                                draftBaseText = current.text
+                                draftBaseRevision = vaultRevision
+                            } else if keepNotice == DeskEngineMemoryWording.revisionConflict {
+                                // Owner just saw the conflict notice and latest item; rebase so an intentional retry uses the new revision.
+                                draftBaseText = current.text
+                                draftBaseRevision = vaultRevision
+                            }
                         }
                         if current.targets.isEmpty {
-                            selectedProposalTargetsState = .none
+                            resetProposalTargets()
                         } else {
                             await loadProposalTargets(for: current)
                         }
@@ -922,7 +940,7 @@ public final class DeskEngineMemoryModel {
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
                         selectedId = nil
-                        selectedProposalTargetsState = .none
+                        resetProposalTargets()
                         if keepOrphan {
                             hasOrphanedDraft = true
                             draftBaseRevision = nil
@@ -931,7 +949,7 @@ public final class DeskEngineMemoryModel {
                         }
                     }
                 } else if !preserveDraft {
-                    selectedProposalTargetsState = .none
+                    resetProposalTargets()
                     clearDraft()
                 }
             case .failure(let error):
@@ -1033,7 +1051,7 @@ public final class DeskEngineMemoryModel {
             activeTab = .search
             selectedId = nil
             selectedMemoryDetail = nil
-            selectedProposalTargetsState = .none
+            resetProposalTargets()
             clearDraft()
         } else {
             hasOrphanedDraft = false
@@ -1068,6 +1086,7 @@ public final class DeskEngineMemoryModel {
     }
 
     public func editProposal(id: String, text: String, space: String? = nil, subject: String? = nil, explicitSave: Bool = false) async {
+        guard proposals.first(where: { $0.id == id })?.kind != "retire" else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let rev = (selectedId == id ? draftExpectedRevision() : readyRevision())
         guard !trimmed.isEmpty, let rev, proposalTargetsReady(for: id) else { return }
@@ -1270,20 +1289,29 @@ public final class DeskEngineMemoryModel {
         undoStack.insert(contentsOf: ids, at: 0)
     }
 
+    private func resetProposalTargets() {
+        proposalTargetLoadToken += 1
+        selectedProposalTargetsState = .none
+    }
+
     private func proposalTargetsReady(for proposalId: String) -> Bool {
         guard let proposal = proposals.first(where: { $0.id == proposalId }) else { return true }
-        if proposal.targets.isEmpty { return true }
+        if proposal.targets.isEmpty { return proposal.kind == "new" }
         guard activeTab == .inbox, selectedId == proposalId else { return false }
-        if case .loaded = selectedProposalTargetsState { return true }
+        if case .loaded(_, let missingIds) = selectedProposalTargetsState {
+            return missingIds.isEmpty
+        }
         return false
     }
 
     private func loadProposalTargets(for proposal: DeskEngineMemoryProposal) async {
         guard !proposal.targets.isEmpty else {
-            selectedProposalTargetsState = .none
+            resetProposalTargets()
             onChange?()
             return
         }
+        proposalTargetLoadToken += 1
+        let token = proposalTargetLoadToken
         selectedProposalTargetsState = .loading
         onChange?()
 
@@ -1296,13 +1324,13 @@ public final class DeskEngineMemoryModel {
             case .failure(.memoryNotFound):
                 missingIds.append(targetId)
             case .failure(let error):
-                guard activeTab == .inbox && selectedId == proposal.id else { return }
+                guard token == proposalTargetLoadToken, activeTab == .inbox, selectedId == proposal.id else { return }
                 selectedProposalTargetsState = .failed
                 applyError(error, preserveDraft: true)
                 onChange?()
                 return
             }
-            guard activeTab == .inbox && selectedId == proposal.id else { return }
+            guard token == proposalTargetLoadToken, activeTab == .inbox, selectedId == proposal.id else { return }
         }
         selectedProposalTargetsState = .loaded(loaded, missingIds: missingIds)
         onChange?()

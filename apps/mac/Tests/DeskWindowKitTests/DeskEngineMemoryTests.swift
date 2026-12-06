@@ -402,6 +402,8 @@ final class DeskEngineMemoryTests: XCTestCase {
             DeskEngineMemoryWording.couldNotAnswer,
             DeskEngineMemoryWording.truncatedNote,
             DeskEngineMemoryWording.pickAnItem,
+            DeskEngineMemoryWording.retireButton,
+            DeskEngineMemoryWording.retireSensitiveButton,
             DeskEngineMemoryWording.versionMismatch(seen: 1, expected: 2),
         ]
         for text in fixed {
@@ -786,9 +788,9 @@ final class DeskEngineMemoryTests: XCTestCase {
             decideCalls += 1
             return .success(DeskEngineMemoryDecideOutcome(vaultRevision: rev + 1, undoableOpIds: ["op-decide"]))
         }
-        let correctionProposal = DeskEngineMemoryProposal(
-            id: "p-corr",
-            kind: "correct",
+        let updateProposal = DeskEngineMemoryProposal(
+            id: "p-upd",
+            kind: "update",
             text: "Invented Studio ships every Wednesday at 10am.",
             targets: ["m-1"],
             space: "studio",
@@ -802,7 +804,42 @@ final class DeskEngineMemoryTests: XCTestCase {
             sourceAt: "2026-01-05T11:00:00Z",
             createdAt: "2026-01-05T11:05:00Z"
         )
-        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 15, proposals: [correctionProposal]))
+        let retireProposal = DeskEngineMemoryProposal(
+            id: "p-ret",
+            kind: "retire",
+            text: "Retire old schedule.",
+            targets: ["m-1"],
+            space: "studio",
+            subject: "releases",
+            sensitive: false,
+            proposedBy: "invented-agent",
+            quote: "Stop tracking Tuesday releases.",
+            source: "room",
+            sourceId: "invented-room-1",
+            line: 10,
+            sourceAt: "2026-01-05T11:10:00Z",
+            createdAt: "2026-01-05T11:15:00Z"
+        )
+        let mergeProposal = DeskEngineMemoryProposal(
+            id: "p-mrg",
+            kind: "merge",
+            text: "Merged release note.",
+            targets: ["m-1", "m-missing"],
+            space: "studio",
+            subject: "releases",
+            sensitive: false,
+            proposedBy: "invented-agent",
+            quote: "Combine release notes.",
+            source: "room",
+            sourceId: "invented-room-1",
+            line: 11,
+            sourceAt: "2026-01-05T11:20:00Z",
+            createdAt: "2026-01-05T11:25:00Z"
+        )
+        XCTAssertTrue(DeskEngineMemoryWording.proposalRow(updateProposal).hasPrefix("[Update] "))
+        XCTAssertTrue(DeskEngineMemoryWording.proposalRow(retireProposal).hasPrefix("[Retire] "))
+        XCTAssertTrue(DeskEngineMemoryWording.proposalRow(mergeProposal).hasPrefix("[Merge] "))
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 15, proposals: [updateProposal, retireProposal, mergeProposal]))
 
         // 1. If target lookup fails, Keep/Edit & Keep stay disabled (Drop remains available) and keepProposal is refused.
         fake.details["m-1"] = .failure(.couldNotAnswer)
@@ -810,7 +847,7 @@ final class DeskEngineMemoryTests: XCTestCase {
         defer { window.shutDown() }
 
         await window.model.refresh()
-        await window.model.selectItem("p-corr")
+        await window.model.selectItem("p-upd")
         XCTAssertEqual(window.model.selectedProposalTargetsState, .failed)
         XCTAssertFalse(window.model.canAcceptSelectedProposal)
         XCTAssertFalse(window.keepButton.isEnabled, "Keep must stay disabled when target memory failed to load")
@@ -818,7 +855,7 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertTrue(window.dropButton.isEnabled)
         XCTAssertTrue(window.detailText.string.contains("Could not load affected saved memory"))
 
-        await window.model.keepProposal(id: "p-corr")
+        await window.model.keepProposal(id: "p-upd")
         XCTAssertEqual(decideCalls, 0, "model must refuse accepting a targeted proposal before its targets load")
 
         // 2. Once target lookup succeeds on refresh, detail shows the affected saved memory and enables Keep/Edit & Keep.
@@ -833,10 +870,31 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertTrue(window.model.canAcceptSelectedProposal)
         XCTAssertTrue(window.keepButton.isEnabled)
         XCTAssertTrue(window.editKeepButton.isEnabled)
+        XCTAssertFalse(window.draftField.isHidden)
         XCTAssertTrue(window.detailText.string.contains("Affects saved memory:"))
         XCTAssertTrue(window.detailText.string.contains(FakeEngineMemory.sampleMemory.text))
 
-        await window.model.keepProposal(id: "p-corr")
+        await window.model.keepProposal(id: "p-upd")
+        XCTAssertEqual(decideCalls, 1)
+
+        // 3. Retire proposal shows Retire button, hides draftField & Edit & Keep, and refuses editProposal.
+        await window.model.selectItem("p-ret")
+        XCTAssertEqual(window.keepButton.title, DeskEngineMemoryWording.retireButton)
+        XCTAssertTrue(window.keepButton.isEnabled)
+        XCTAssertTrue(window.editKeepButton.isHidden)
+        XCTAssertFalse(window.editKeepButton.isEnabled)
+        XCTAssertTrue(window.draftField.isHidden, "retire proposal must not show an editable wording box")
+        await window.model.editProposal(id: "p-ret", text: "Should not be accepted as an edit")
+        XCTAssertEqual(decideCalls, 1, "editProposal must refuse retire proposals")
+
+        // 4. Proposal with any missing target disables Accept while keeping Drop enabled.
+        await window.model.selectItem("p-mrg")
+        XCTAssertEqual(window.model.selectedProposalTargetsState, .loaded([FakeEngineMemory.sampleMemory], missingIds: ["m-missing"]))
+        XCTAssertFalse(window.model.canAcceptSelectedProposal, "missing target must disable Accept")
+        XCTAssertFalse(window.keepButton.isEnabled)
+        XCTAssertFalse(window.editKeepButton.isEnabled)
+        XCTAssertTrue(window.dropButton.isEnabled)
+        await window.model.keepProposal(id: "p-mrg")
         XCTAssertEqual(decideCalls, 1)
     }
 }
