@@ -371,6 +371,17 @@ public enum EngineHelperCodecV2 {
         return data
     }
 
+    /// Reads the envelope `v` on a reply line whose `requestId` and `operation` match,
+    /// even when `v != 2` (for example, a Contract v1 helper replying `{"v":1,...,"outcome":"refused","reason":"unsupported-version"}`).
+    public static func envelopeVersion(_ line: Data, id: String, operation: String) -> Int? {
+        guard line.count <= EngineHelperContractV2.maxReplyBytes,
+              let head = try? JSONDecoder().decode(EngineHelperReplyHead.self, from: line),
+              head.requestId == id,
+              head.operation == operation,
+              head.outcome == "ok" || head.outcome == "refused" else { return nil }
+        return head.v
+    }
+
     /// Reads and validates a Contract v2 reply envelope against the request it answers.
     static func head(_ line: Data, id: String, operation: String) -> Result<EngineHelperReplyHead, EngineHelperError> {
         guard line.count <= EngineHelperContractV2.maxReplyBytes else { return .failure(.badReply) }
@@ -499,8 +510,26 @@ public actor EngineHelperMemoryClient {
 
     /// Performs `hello` and reports a `contractVersion` mismatch explicitly so callers
     /// can show which versions were seen (docs/plans/engine-join-memory.md, "When It Goes Wrong").
+    /// Checks envelope `v` first so an older Contract v1 helper replying `unsupported-version`
+    /// surfaces `.versionMismatch(seen: 1)` instead of `.badReply`.
     public func handshake() async throws -> EngineHelperV2Handshake {
-        let reply = try await ask(EngineHelperHelloV2.self, "hello", [:])
+        await acquireTurn()
+        defer { releaseTurn() }
+
+        let id = idGenerator()
+        guard let line = EngineHelperCodecV2.requestLine(id: id, operation: "hello", payload: [:]) else {
+            throw EngineHelperError.badReply
+        }
+        let replyLine = try await transport.exchange(line)
+        if let seenVersion = EngineHelperCodecV2.envelopeVersion(replyLine, id: id, operation: "hello"),
+           seenVersion != EngineHelperContractV2.version {
+            return .versionMismatch(seen: seenVersion)
+        }
+        let reply: EngineHelperHelloV2
+        switch EngineHelperCodecV2.decode(EngineHelperHelloV2.self, replyLine, id: id, operation: "hello") {
+        case .success(let value): reply = value
+        case .failure(let error): throw error
+        }
         guard reply.contractVersion == EngineHelperContractV2.version else {
             return .versionMismatch(seen: reply.contractVersion)
         }

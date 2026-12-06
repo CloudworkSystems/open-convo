@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 @testable import EngineHelperClient
+import ParticipantProcess
+import ParticipantSupervisorCore
 import Testing
 
 // Contract v2 Swift types, codec, settings guards, and full 48-vector replay
@@ -562,5 +564,128 @@ struct EngineHelperMemorySettingsTests {
         // Invalid reference realVaultDir fails closed
         #expect(EngineHelperMemorySettings(vaultDir: testVault.path, memoryDbPath: testDb.path)
             .refusal(realVaultDir: "relative-invalid", realMemoryDbPath: missingRealDb.path) == .invalidPath)
+    }
+
+    @Test("Contract v1 helper replying unsupported-version on hello reports versionMismatch(seen: 1)")
+    func v1UnsupportedVersionHandshakeReportsMismatch() async throws {
+        final class V1ReplyTransport: EngineHelperV2Transport, @unchecked Sendable {
+            func exchange(_ requestLine: Data) async throws -> Data {
+                let req = try JSONSerialization.jsonObject(with: requestLine) as? [String: Any]
+                let id = req?["requestId"] as? String ?? "req-unknown"
+                let reply: [String: Any] = [
+                    "v": 1,
+                    "requestId": id,
+                    "operation": "hello",
+                    "outcome": "refused",
+                    "reason": "unsupported-version",
+                ]
+                return try JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys])
+            }
+        }
+        let client = EngineHelperMemoryClient(transport: V1ReplyTransport(), idGenerator: { "req-v1-mismatch" })
+        let result = try await client.handshake()
+        #expect(result == .versionMismatch(seen: 1))
+    }
+
+    @Test("LaunchRules pins Contract v2 argv, preserves v1, and refuses --keys keychain")
+    func contractV2LaunchRulePinsAllowedArgsAndRefusesRealKeychain() {
+        let v1 = EngineHelperCommandLineRule.arguments(
+            nodePath: "/usr/local/bin/node",
+            helperPath: "/opt/invented/main.js",
+            logbookPath: "/tmp/invented/trace.db"
+        )
+        #expect(EngineHelperCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: v1))
+
+        let v2 = EngineHelperCommandLineRule.argumentsV2(
+            nodePath: "/usr/local/bin/node",
+            helperPath: "/opt/invented/main.js",
+            logbookPath: "/tmp/invented/trace.db",
+            vaultDir: "/tmp/invented/vault",
+            memoryDbPath: "/tmp/invented/memory.db",
+            keysMode: "test-keychain"
+        )
+        #expect(EngineHelperCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: v2))
+
+        let v2Stop = EngineHelperCommandLineRule.argumentsV2(
+            nodePath: "/usr/local/bin/node",
+            helperPath: "/opt/invented/main.js",
+            logbookPath: "/tmp/invented/trace.db",
+            vaultDir: "/tmp/invented/vault",
+            memoryDbPath: "/tmp/invented/memory.db",
+            keysMode: "memory",
+            stopAnswering: true
+        )
+        #expect(EngineHelperCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: v2Stop))
+
+        let badKeychain = EngineHelperCommandLineRule.argumentsV2(
+            nodePath: "/usr/local/bin/node",
+            helperPath: "/opt/invented/main.js",
+            logbookPath: "/tmp/invented/trace.db",
+            vaultDir: "/tmp/invented/vault",
+            memoryDbPath: "/tmp/invented/memory.db",
+            keysMode: "keychain"
+        )
+        #expect(!EngineHelperCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: badKeychain))
+
+        let badTraversal = EngineHelperCommandLineRule.argumentsV2(
+            nodePath: "/usr/local/bin/node",
+            helperPath: "/opt/invented/main.js",
+            logbookPath: "/tmp/invented/trace.db",
+            vaultDir: "/tmp/invented/../real-vault",
+            memoryDbPath: "/tmp/invented/memory.db",
+            keysMode: "test-keychain"
+        )
+        #expect(!EngineHelperCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: badTraversal))
+    }
+
+    @Test("EngineHelperSettings allows v1 fallback when memory unset, and refuses starting against real vault/db")
+    func engineHelperSettingsMemoryRefusalAndFallback() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("invented-settings-\(UUID().uuidString.lowercased())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let fakeNode = root.appendingPathComponent("node")
+        try Data("#!/bin/sh\n".utf8).write(to: fakeNode)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNode.path)
+        let fakeHelper = root.appendingPathComponent("main.js")
+        try Data("// invented\n".utf8).write(to: fakeHelper)
+
+        let realLogbook = root.appendingPathComponent("real-trace.db").path
+        let realVault = root.appendingPathComponent("real-vault").path
+        let realMemDb = root.appendingPathComponent("real-memory.db").path
+        let testLogbook = root.appendingPathComponent("test-trace.db").path
+        let testVault = root.appendingPathComponent("test-vault").path
+        let testMemDb = root.appendingPathComponent("test-memory.db").path
+
+        // Unset memory -> helper allowed in v1 mode (validatedMemoryLaunch == nil).
+        let unset = EngineHelperSettings(nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook, memory: nil)
+        #expect(unset.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+        #expect(unset.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+
+        // Half-set memory -> helper still allowed in v1 mode (validatedMemoryLaunch == nil).
+        let halfSet = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: testVault, memoryDbPath: "", keysMode: .testKeychain)
+        )
+        #expect(halfSet.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+        #expect(halfSet.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+
+        // Real vault -> refuses to start helper at all.
+        let hitRealVault = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: realVault + "/sub", memoryDbPath: testMemDb, keysMode: .testKeychain)
+        )
+        #expect(hitRealVault.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+        #expect(hitRealVault.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+
+        // Valid isolated test paths -> allowed in Contract v2 with --keys test-keychain.
+        let validV2 = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: testVault, memoryDbPath: testMemDb, keysMode: .testKeychain)
+        )
+        #expect(validV2.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+        let launch = validV2.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb)
+        #expect(launch == EngineHelperMemoryLaunch(vaultDir: testVault, memoryDbPath: testMemDb, keysMode: "test-keychain"))
     }
 }

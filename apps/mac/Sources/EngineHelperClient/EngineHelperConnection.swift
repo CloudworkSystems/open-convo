@@ -9,13 +9,19 @@ public struct EngineHelperSettings: Equatable, Sendable {
     public var helperPath: String
     /// A separate logbook of invented jobs, never the engine's real one.
     public var logbookPath: String
+    /// Optional Contract v2 test memory vault and read-only memory database settings.
+    /// Nil (or either path empty) keeps the helper on Contract v1 (Runs only).
+    public var memory: EngineHelperMemorySettings?
     /// Owner trial only: start the helper so it never answers.
     public var stopAnswering: Bool
 
-    public init(nodePath: String, helperPath: String, logbookPath: String, stopAnswering: Bool = false) {
+    public init(nodePath: String, helperPath: String, logbookPath: String,
+                memory: EngineHelperMemorySettings? = nil,
+                stopAnswering: Bool = false) {
         self.nodePath = nodePath
         self.helperPath = helperPath
         self.logbookPath = logbookPath
+        self.memory = memory
         self.stopAnswering = stopAnswering
     }
 
@@ -38,12 +44,23 @@ public struct EngineHelperSettings: Equatable, Sendable {
     }
 
     /// Nil when the helper may be started; otherwise the status to show.
+    /// When `memory` is set to a disallowed path (real vault, real `memory.db`, real Keychain,
+    /// or invalid path), refuses to start the helper at all so real data is never touched.
+    /// When `memory` is nil or has an empty path (`.notSet`), Runs continues in Contract v1.
     public func refusal(realLogbook: String = EngineHelperSettings.realLogbookPath,
+                        realVaultDir: String = EngineHelperMemorySettings.realVaultDir,
+                        realMemoryDbPath: String = EngineHelperMemorySettings.realMemoryDbPath,
                         fileManager: FileManager = .default) -> EngineHelperStatus? {
         let logbook = logbookPath.trimmingCharacters(in: .whitespaces)
         guard !logbook.isEmpty, let mine = Self.resolved(logbook),
               EngineHelperCommandLineRule.isValidPath(logbook) else { return .notSet }
         if let real = Self.resolved(realLogbook), real == mine { return .notSet }
+        if let memory, let memoryRefusal = memory.refusal(allowRealKeychain: false,
+                                                          realVaultDir: realVaultDir,
+                                                          realMemoryDbPath: realMemoryDbPath),
+           memoryRefusal != .notSet {
+            return .notSet
+        }
         guard EngineHelperCommandLineRule.isValidPath(nodePath), fileManager.isExecutableFile(atPath: nodePath) else {
             return .notFound(path: nodePath)
         }
@@ -51,6 +68,21 @@ public struct EngineHelperSettings: Equatable, Sendable {
               helperPath.hasSuffix(".js") || helperPath.hasSuffix(".mjs"),
               fileManager.fileExists(atPath: helperPath) else { return .notFound(path: helperPath) }
         return nil
+    }
+
+    /// Validated Contract v2 memory launch configuration, or nil when memory paths are unset
+    /// or refused (never returns a disallowed path or real Keychain mode).
+    public func validatedMemoryLaunch(realVaultDir: String = EngineHelperMemorySettings.realVaultDir,
+                                      realMemoryDbPath: String = EngineHelperMemorySettings.realMemoryDbPath) -> EngineHelperMemoryLaunch? {
+        guard let memory,
+              memory.refusal(allowRealKeychain: false,
+                             realVaultDir: realVaultDir,
+                             realMemoryDbPath: realMemoryDbPath) == nil else {
+            return nil
+        }
+        return EngineHelperMemoryLaunch(vaultDir: memory.vaultDir,
+                                        memoryDbPath: memory.memoryDbPath,
+                                        keysMode: memory.keysMode.rawValue)
     }
 }
 
@@ -112,6 +144,12 @@ public actor EngineHelperConnection {
     public private(set) var status: EngineHelperStatus = .notStarted {
         didSet { if status != oldValue { statusContinuation.yield(status) } }
     }
+    /// Contract version negotiated on the current live helper (1 or 2).
+    public private(set) var activeContractVersion: Int = EngineHelperContract.version
+    /// Contract version requested on the latest start attempt (2 when valid memory paths are set, else 1).
+    public private(set) var expectedContractVersion: Int = EngineHelperContract.version
+    /// Last memory-settings refusal observed at start, if any.
+    public private(set) var memorySettingsRefusal: EngineHelperMemorySettingsRefusal? = nil
 
     /// Every change of `status`, in order, for the one reader that shows it
     /// (the Desk window's status line). Only the newest few are kept.
@@ -125,6 +163,8 @@ public actor EngineHelperConnection {
     private let workParent: URL
     private let timeout: Duration
     private let realLogbook: String
+    private let realVaultDir: String
+    private let realMemoryDbPath: String
 
     private var process: SpawnedParticipant?
     private var folder: ParticipantWorkingFolder?
@@ -166,20 +206,29 @@ public actor EngineHelperConnection {
 
     /// `timeout` is how long one reply may take (five seconds in the app).
     public init(settings: EngineHelperSettings, supervisorPath: String, workParent: URL,
-                timeout: Duration = .seconds(5), realLogbook: String = EngineHelperSettings.realLogbookPath) {
+                timeout: Duration = .seconds(5),
+                realLogbook: String = EngineHelperSettings.realLogbookPath,
+                realVaultDir: String = EngineHelperMemorySettings.realVaultDir,
+                realMemoryDbPath: String = EngineHelperMemorySettings.realMemoryDbPath) {
         self.init(currentSettings: { settings }, supervisorPath: supervisorPath, workParent: workParent,
-                  timeout: timeout, realLogbook: realLogbook)
+                  timeout: timeout, realLogbook: realLogbook, realVaultDir: realVaultDir,
+                  realMemoryDbPath: realMemoryDbPath)
     }
 
     /// `currentSettings` is asked at every start (the app reads True Convo
     /// Test's settings there); `timeout` is how long one reply may take.
     public init(currentSettings: @escaping @Sendable () -> EngineHelperSettings, supervisorPath: String, workParent: URL,
-                timeout: Duration = .seconds(5), realLogbook: String = EngineHelperSettings.realLogbookPath) {
+                timeout: Duration = .seconds(5),
+                realLogbook: String = EngineHelperSettings.realLogbookPath,
+                realVaultDir: String = EngineHelperMemorySettings.realVaultDir,
+                realMemoryDbPath: String = EngineHelperMemorySettings.realMemoryDbPath) {
         self.currentSettings = currentSettings
         self.supervisorPath = supervisorPath
         self.workParent = workParent
         self.timeout = timeout
         self.realLogbook = realLogbook
+        self.realVaultDir = realVaultDir
+        self.realMemoryDbPath = realMemoryDbPath
         (statusChanges, statusContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
     }
 
@@ -217,10 +266,20 @@ public actor EngineHelperConnection {
             return status
         }
         let settings = currentSettings()
-        if let refusal = settings.refusal(realLogbook: realLogbook) {
+        memorySettingsRefusal = settings.memory?.refusal(allowRealKeychain: false,
+                                                         realVaultDir: realVaultDir,
+                                                         realMemoryDbPath: realMemoryDbPath) ?? .notSet
+        if let refusal = settings.refusal(realLogbook: realLogbook,
+                                          realVaultDir: realVaultDir,
+                                          realMemoryDbPath: realMemoryDbPath) {
             status = refusal
             return status
         }
+        let memoryLaunch = settings.validatedMemoryLaunch(realVaultDir: realVaultDir,
+                                                          realMemoryDbPath: realMemoryDbPath)
+        let targetContractVersion = memoryLaunch != nil ? EngineHelperContractV2.version : EngineHelperContract.version
+        expectedContractVersion = targetContractVersion
+        activeContractVersion = targetContractVersion
         status = .starting
         let spawned: SpawnedParticipant
         do {
@@ -228,7 +287,7 @@ public actor EngineHelperConnection {
             folder = made
             spawned = try ParticipantProcessSpawner(limits: Self.limits).spawn(EngineHelperProcessLaunch(
                 supervisorPath: supervisorPath, nodePath: settings.nodePath, helperPath: settings.helperPath,
-                logbookPath: settings.logbookPath, stopAnswering: settings.stopAnswering,
+                logbookPath: settings.logbookPath, memory: memoryLaunch, stopAnswering: settings.stopAnswering,
                 environment: ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" },
                 workingFolder: made))
         } catch {
@@ -284,12 +343,49 @@ public actor EngineHelperConnection {
         }
 
         do {
-            let hello = try await ask(EngineHelperHello.self, "hello", [:])
-            guard hello.contractVersion == EngineHelperContract.version else {
-                status = .versionMismatch(seen: hello.contractVersion)
-                await endProcess()
-                status = .versionMismatch(seen: hello.contractVersion)
-                return status
+            let helperVersion: String
+            if targetContractVersion == EngineHelperContractV2.version {
+                let id = UUID().uuidString.lowercased()
+                guard let reqLine = EngineHelperCodecV2.requestLine(id: id, operation: "hello", payload: [:]) else {
+                    throw EngineHelperError.badReply
+                }
+                let replyLine = try await exchangeLine(id: id, line: reqLine)
+                if let seenVersion = EngineHelperCodecV2.envelopeVersion(replyLine, id: id, operation: "hello"),
+                   seenVersion != EngineHelperContractV2.version {
+                    status = .versionMismatch(seen: seenVersion)
+                    await endProcess()
+                    status = .versionMismatch(seen: seenVersion)
+                    return status
+                }
+                let helloV2: EngineHelperHelloV2
+                switch EngineHelperCodecV2.decode(EngineHelperHelloV2.self, replyLine, id: id, operation: "hello") {
+                case .success(let value): helloV2 = value
+                case .failure(let error): throw error
+                }
+                guard helloV2.contractVersion == EngineHelperContractV2.version else {
+                    status = .versionMismatch(seen: helloV2.contractVersion)
+                    await endProcess()
+                    status = .versionMismatch(seen: helloV2.contractVersion)
+                    return status
+                }
+                guard Set(EngineHelperContractV2.operations).isSubset(of: Set(helloV2.operations)) else {
+                    throw EngineHelperError.badReply
+                }
+                helperVersion = helloV2.helperVersion
+            } else {
+                let hello = try await ask(EngineHelperHello.self, "hello", [:])
+                guard hello.contractVersion == EngineHelperContract.version else {
+                    status = .versionMismatch(seen: hello.contractVersion)
+                    await endProcess()
+                    status = .versionMismatch(seen: hello.contractVersion)
+                    return status
+                }
+                // Version 1 means all four operations; a helper that says
+                // otherwise can't be asked what the app needs.
+                guard Set(EngineHelperContract.operations).isSubset(of: Set(hello.operations)) else {
+                    throw EngineHelperError.badReply
+                }
+                helperVersion = hello.helperVersion
             }
             guard epoch == stopEpoch else {
                 await endProcess()
@@ -303,12 +399,7 @@ public actor EngineHelperConnection {
                 status = .stopped
                 return status
             }
-            // Version 1 means all four operations; a helper that says
-            // otherwise can't be asked what the app needs.
-            guard Set(EngineHelperContract.operations).isSubset(of: Set(hello.operations)) else {
-                throw EngineHelperError.badReply
-            }
-            status = .running(version: hello.helperVersion)
+            status = .running(version: helperVersion)
         } catch {
             // Whatever ended the handshake (a refusal included), the helper
             // doesn't stay behind.
@@ -318,16 +409,158 @@ public actor EngineHelperConnection {
         return status
     }
 
-    /// The newest runs, at most `limit` (1 to 200).
+    /// The newest runs, at most `limit` (1 to 200). Works in both Contract v1 and v2.
     public func listRuns(limit: Int = 50) async throws -> EngineHelperRunList {
         guard case .running = status else { throw EngineHelperError.notRunning }
-        return try await ask(EngineHelperRunList.self, "runs.list", ["limit": max(1, min(200, limit))])
+        let clamped = max(1, min(200, limit))
+        if activeContractVersion == EngineHelperContractV2.version {
+            return try await askV2(EngineHelperRunList.self, "runs.list", ["limit": clamped])
+        }
+        return try await ask(EngineHelperRunList.self, "runs.list", ["limit": clamped])
     }
 
-    /// One run with its steps and checks.
+    /// One run with its steps and checks. Works in both Contract v1 and v2.
     public func run(id runId: String) async throws -> EngineHelperRunDetail {
         guard case .running = status else { throw EngineHelperError.notRunning }
+        if activeContractVersion == EngineHelperContractV2.version {
+            return try await askV2(EngineHelperRunDetail.self, "runs.get", ["runId": runId])
+        }
         return try await ask(EngineHelperRunDetail.self, "runs.get", ["runId": runId])
+    }
+
+    // MARK: Contract v2 Memory Operations
+
+    public func memoryOverview() async throws -> EngineHelperMemoryOverview {
+        try await askMemory(EngineHelperMemoryOverview.self, "memory.overview", [:])
+    }
+
+    public func memoryList(space: String? = nil, subject: String? = nil, limit: Int? = nil) async throws -> EngineHelperMemoryList {
+        var payload: [String: Any] = [:]
+        if let space { payload["space"] = space }
+        if let subject { payload["subject"] = subject }
+        if let limit { payload["limit"] = max(1, min(500, limit)) }
+        return try await askMemory(EngineHelperMemoryList.self, "memory.list", payload)
+    }
+
+    public func memoryGet(id: String) async throws -> EngineHelperMemoryDetail {
+        try await askMemory(EngineHelperMemoryDetail.self, "memory.get", ["id": id])
+    }
+
+    public func memoryInbox(limit: Int? = nil) async throws -> EngineHelperMemoryInbox {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(500, limit)) }
+        return try await askMemory(EngineHelperMemoryInbox.self, "memory.inbox", payload)
+    }
+
+    public func memoryTrash(limit: Int? = nil) async throws -> EngineHelperMemoryTrash {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(500, limit)) }
+        return try await askMemory(EngineHelperMemoryTrash.self, "memory.trash", payload)
+    }
+
+    public func memorySearch(query: String, space: String? = nil, limit: Int? = nil) async throws -> EngineHelperMemorySearch {
+        var payload: [String: Any] = ["query": query]
+        if let space { payload["space"] = space }
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await askMemory(EngineHelperMemorySearch.self, "memory.search", payload)
+    }
+
+    public func memoryDecide(expectedRevision: Int,
+                             proposalId: String,
+                             action: EngineHelperDecideAction,
+                             text: String? = nil,
+                             space: String? = nil,
+                             subject: String? = nil,
+                             save: Bool = false) async throws -> EngineHelperMemoryDecideReply {
+        var payload: [String: Any] = [
+            "expectedRevision": expectedRevision,
+            "proposalId": proposalId,
+            "action": action.rawValue,
+        ]
+        if let text { payload["text"] = text }
+        if let space { payload["space"] = space }
+        if let subject { payload["subject"] = subject }
+        if save { payload["save"] = true }
+        return try await askMemory(EngineHelperMemoryDecideReply.self, "memory.decide", payload)
+    }
+
+    public func memoryCorrect(expectedRevision: Int, memoryId: String, text: String) async throws -> EngineHelperMemoryMutationReply {
+        try await askMemory(EngineHelperMemoryMutationReply.self, "memory.correct", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "text": text,
+        ])
+    }
+
+    public func memoryForget(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryForgetReply {
+        try await askMemory(EngineHelperMemoryForgetReply.self, "memory.forget", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func memoryRestore(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await askMemory(EngineHelperMemoryMutationReply.self, "memory.restore", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func memoryUndo(expectedRevision: Int, opId: String) async throws -> EngineHelperMemoryUndoReply {
+        try await askMemory(EngineHelperMemoryUndoReply.self, "memory.undo", [
+            "expectedRevision": expectedRevision,
+            "opId": opId,
+        ])
+    }
+
+    public func memoryAllowCloud(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await askMemory(EngineHelperMemoryMutationReply.self, "memory.allowCloud", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func memoryShare(expectedRevision: Int, memoryId: String, spaceId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await askMemory(EngineHelperMemoryMutationReply.self, "memory.share", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "spaceId": spaceId,
+        ])
+    }
+
+    public func memoryMove(expectedRevision: Int, memoryId: String, spaceId: String, subject: String? = nil) async throws -> EngineHelperMemoryMutationReply {
+        var payload: [String: Any] = [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "spaceId": spaceId,
+        ]
+        if let subject { payload["subject"] = subject }
+        return try await askMemory(EngineHelperMemoryMutationReply.self, "memory.move", payload)
+    }
+
+    public func memoryPin(expectedRevision: Int, memoryId: String, pinned: Bool) async throws -> EngineHelperMemoryPinReply {
+        try await askMemory(EngineHelperMemoryPinReply.self, "memory.pin", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "pinned": pinned,
+        ])
+    }
+
+    public func memorySpaceAdd(expectedRevision: Int, name: String, kind: EngineHelperSpaceKind) async throws -> EngineHelperMemorySpaceAddReply {
+        try await askMemory(EngineHelperMemorySpaceAddReply.self, "memory.spaceAdd", [
+            "expectedRevision": expectedRevision,
+            "name": name,
+            "kind": kind.rawValue,
+        ])
+    }
+
+    public func memoryProjectAssign(expectedRevision: Int, project: String, spaceId: String?) async throws -> EngineHelperMemoryProjectAssignReply {
+        let spaceValue: Any = spaceId ?? NSNull()
+        return try await askMemory(EngineHelperMemoryProjectAssignReply.self, "memory.projectAssign", [
+            "expectedRevision": expectedRevision,
+            "project": project,
+            "spaceId": spaceValue,
+        ])
     }
 
     /// Says goodbye and makes sure no process is left: `bye`, then closing
@@ -351,8 +584,11 @@ public actor EngineHelperConnection {
 
     /// One stop, run in its turn, after any start that was ahead of it.
     private func stopInOrder() async {
-        if let process,
-           let line = EngineHelperCodec.requestLine(id: UUID().uuidString.lowercased(), operation: "bye", payload: [:]) {
+        let byeId = UUID().uuidString.lowercased()
+        let byeLine = activeContractVersion == EngineHelperContractV2.version
+            ? EngineHelperCodecV2.requestLine(id: byeId, operation: "bye", payload: [:])
+            : EngineHelperCodec.requestLine(id: byeId, operation: "bye", payload: [:])
+        if let process, let line = byeLine {
             // The bye reply is not waited for: the helper exits after it, and
             // the group clearing is what counts.
             if process.writeInput(line) { _ = await waitCleared(for: .seconds(2)) }
@@ -368,15 +604,11 @@ public actor EngineHelperConnection {
 
     // MARK: Requests
 
-    private func ask<T: Decodable>(_ type: T.Type, _ operation: String, _ payload: [String: Any]) async throws -> T {
+    private func exchangeLine(id: String, line: Data) async throws -> Data {
         guard pending == nil, !stopping, let process else { throw EngineHelperError.notRunning }
-        let id = UUID().uuidString.lowercased()
-        guard let line = EngineHelperCodec.requestLine(id: id, operation: operation, payload: payload) else {
-            throw EngineHelperError.badReply
-        }
         let mine = generation
         let limit = timeout
-        let reply: Data = try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             pending = (id, continuation)
             guard process.writeInput(line) else {
                 fail(.stopped)
@@ -387,7 +619,39 @@ public actor EngineHelperConnection {
                 await self?.timedOut(id: id, generation: mine)
             }
         }
+    }
+
+    private func ask<T: Decodable>(_ type: T.Type, _ operation: String, _ payload: [String: Any]) async throws -> T {
+        let id = UUID().uuidString.lowercased()
+        guard let line = EngineHelperCodec.requestLine(id: id, operation: operation, payload: payload) else {
+            throw EngineHelperError.badReply
+        }
+        let reply = try await exchangeLine(id: id, line: line)
         switch EngineHelperCodec.decode(type, reply, id: id, operation: operation) {
+        case .success(let value): return value
+        case .failure(.refused(let reason)): throw EngineHelperError.refused(reason)
+        case .failure(let error):
+            fail(error)
+            await endProcess()
+            throw error
+        }
+    }
+
+    private func askMemory<T: Decodable>(_ type: T.Type, _ operation: String, _ payload: [String: Any]) async throws -> T {
+        guard case .running = status else { throw EngineHelperError.notRunning }
+        guard activeContractVersion == EngineHelperContractV2.version else {
+            throw EngineHelperError.refused("memory-not-set")
+        }
+        return try await askV2(type, operation, payload)
+    }
+
+    private func askV2<T: Decodable>(_ type: T.Type, _ operation: String, _ payload: [String: Any]) async throws -> T {
+        let id = UUID().uuidString.lowercased()
+        guard let line = EngineHelperCodecV2.requestLine(id: id, operation: operation, payload: payload) else {
+            throw EngineHelperError.badReply
+        }
+        let reply = try await exchangeLine(id: id, line: line)
+        switch EngineHelperCodecV2.decode(type, reply, id: id, operation: operation) {
         case .success(let value): return value
         case .failure(.refused(let reason)): throw EngineHelperError.refused(reason)
         case .failure(let error):

@@ -23,6 +23,10 @@ public final class EngineJoin {
         public static let helper = "EngineHelperScript"
         /// A logbook of invented jobs, absolute; never the engine's real one.
         public static let logbook = "EngineHelperLogbook"
+        /// An isolated invented test memory vault folder, absolute; never `~/.tca/memory-vault`.
+        public static let vault = "EngineHelperVault"
+        /// An isolated invented test memory database, absolute; never `~/.tca/memory.db`.
+        public static let memoryDb = "EngineHelperMemoryDb"
         /// Owner trial only: start the helper so it never answers.
         public static let stopAnswering = "EngineHelperStopAnswering"
     }
@@ -49,8 +53,13 @@ public final class EngineJoin {
         func path(_ key: String) -> String {
             (defaults.string(forKey: key) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let vault = path(SettingsKey.vault)
+        let memoryDb = path(SettingsKey.memoryDb)
+        let memory: EngineHelperMemorySettings? = (vault.isEmpty && memoryDb.isEmpty)
+            ? nil
+            : EngineHelperMemorySettings(vaultDir: vault, memoryDbPath: memoryDb, keysMode: .testKeychain)
         return EngineHelperSettings(nodePath: path(SettingsKey.node), helperPath: path(SettingsKey.helper),
-                                    logbookPath: path(SettingsKey.logbook),
+                                    logbookPath: path(SettingsKey.logbook), memory: memory,
                                     stopAnswering: defaults.bool(forKey: SettingsKey.stopAnswering))
     }
 

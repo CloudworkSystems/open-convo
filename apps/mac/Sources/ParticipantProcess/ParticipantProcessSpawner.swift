@@ -39,6 +39,20 @@ public struct ParticipantProcessLaunch: Sendable {
 /// participant launch, standard input stays open: the client writes one
 /// request line at a time (`SpawnedParticipant.writeInput`) and closes it
 /// with `closeInput`.
+/// Isolated Contract v2 memory arguments passed to `engine-helper` in True Convo Test
+/// (docs/plans/engine-join-memory.md). Nil means Contract v1 (Runs only).
+public struct EngineHelperMemoryLaunch: Equatable, Sendable {
+    public var vaultDir: String
+    public var memoryDbPath: String
+    public var keysMode: String
+
+    public init(vaultDir: String, memoryDbPath: String, keysMode: String = "test-keychain") {
+        self.vaultDir = vaultDir
+        self.memoryDbPath = memoryDbPath
+        self.keysMode = keysMode
+    }
+}
+
 public struct EngineHelperProcessLaunch: Sendable {
     /// The bundled supervisor (`ParticipantSupervisorLocation`).
     public var supervisorPath: String
@@ -48,6 +62,8 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var helperPath: String
     /// The test logbook, always passed: the helper's own default is never used.
     public var logbookPath: String
+    /// Optional Contract v2 memory paths + key mode; nil starts Contract v1.
+    public var memory: EngineHelperMemoryLaunch?
     /// Owner trial only: the helper reads and never answers.
     public var stopAnswering: Bool
     /// `NAME=value` entries; the supervisor's environment rule applies.
@@ -56,11 +72,13 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var workingFolder: ParticipantWorkingFolder
 
     public init(supervisorPath: String, nodePath: String, helperPath: String, logbookPath: String,
+                memory: EngineHelperMemoryLaunch? = nil,
                 stopAnswering: Bool = false, environment: [String], workingFolder: ParticipantWorkingFolder) {
         self.supervisorPath = supervisorPath
         self.nodePath = nodePath
         self.helperPath = helperPath
         self.logbookPath = logbookPath
+        self.memory = memory
         self.stopAnswering = stopAnswering
         self.environment = environment
         self.workingFolder = workingFolder
@@ -70,8 +88,14 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var binary: String { NetworkBlockRule.toolPath }
     /// Exactly what the supervisor is asked to run after the binary path.
     public var arguments: [String] {
-        EngineHelperCommandLineRule.arguments(nodePath: nodePath, helperPath: helperPath,
-                                              logbookPath: logbookPath, stopAnswering: stopAnswering)
+        if let memory {
+            return EngineHelperCommandLineRule.argumentsV2(
+                nodePath: nodePath, helperPath: helperPath, logbookPath: logbookPath,
+                vaultDir: memory.vaultDir, memoryDbPath: memory.memoryDbPath, keysMode: memory.keysMode,
+                stopAnswering: stopAnswering)
+        }
+        return EngineHelperCommandLineRule.arguments(nodePath: nodePath, helperPath: helperPath,
+                                                     logbookPath: logbookPath, stopAnswering: stopAnswering)
     }
 }
 
