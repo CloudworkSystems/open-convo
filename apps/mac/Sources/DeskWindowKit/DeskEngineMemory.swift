@@ -824,7 +824,7 @@ public final class DeskEngineMemoryModel {
     }
 
     public func selectItem(_ id: String?) async {
-        guard selectedId != id else { return }
+        guard !isBusy, selectedId != id else { return }
         selectedId = id
         selectedMemoryDetail = nil
         resetProposalTargets()
@@ -842,6 +842,12 @@ public final class DeskEngineMemoryModel {
                     draftBaseRevision = vaultRevision
                 }
                 if let proposal, !proposal.targets.isEmpty {
+                    isBusy = true
+                    onChange?()
+                    defer {
+                        isBusy = false
+                        onChange?()
+                    }
                     await loadProposalTargets(for: proposal)
                     return
                 }
@@ -850,7 +856,12 @@ public final class DeskEngineMemoryModel {
                 draftText = loaded
                 draftBaseText = loaded
                 draftBaseRevision = vaultRevision
+                isBusy = true
                 onChange?()
+                defer {
+                    isBusy = false
+                    onChange?()
+                }
                 await loadMemoryDetail(id: id)
                 return
             case .trash, .search:

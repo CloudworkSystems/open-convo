@@ -12,6 +12,7 @@ private final class FakeEngineMemory: DeskEngineMemoryProviding {
     var overviewResult: Result<DeskEngineMemoryOverview, DeskEngineMemoryError>
     var listResult: Result<DeskEngineMemoryList, DeskEngineMemoryError>
     var details: [String: Result<DeskEngineMemoryDetail, DeskEngineMemoryError>] = [:]
+    var detailAsyncHandler: ((String) async -> Result<DeskEngineMemoryDetail, DeskEngineMemoryError>)?
     var inboxResult: Result<DeskEngineMemoryInbox, DeskEngineMemoryError>
     var trashResult: Result<DeskEngineMemoryTrash, DeskEngineMemoryError>
     var searchResult: Result<DeskEngineMemorySearchResult, DeskEngineMemoryError>
@@ -124,7 +125,10 @@ private final class FakeEngineMemory: DeskEngineMemoryProviding {
     func overview() async -> Result<DeskEngineMemoryOverview, DeskEngineMemoryError> { overviewResult }
     func listMemories(space: String?) async -> Result<DeskEngineMemoryList, DeskEngineMemoryError> { listResult }
     func memoryDetail(id: String) async -> Result<DeskEngineMemoryDetail, DeskEngineMemoryError> {
-        details[id] ?? .failure(.memoryNotFound)
+        if let detailAsyncHandler {
+            return await detailAsyncHandler(id)
+        }
+        return details[id] ?? .failure(.memoryNotFound)
     }
     func inbox() async -> Result<DeskEngineMemoryInbox, DeskEngineMemoryError> { inboxResult }
     func trash() async -> Result<DeskEngineMemoryTrash, DeskEngineMemoryError> { trashResult }
@@ -903,5 +907,77 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertTrue(window.dropButton.isEnabled)
         await window.model.keepProposal(id: "p-mrg")
         XCTAssertEqual(decideCalls, 1)
+    }
+
+    func testDetailLoadMarksBusyAndBlocksOverlappingActionsUntilComplete() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        var secondMemory = FakeEngineMemory.sampleMemory
+        secondMemory.id = "m-2"
+        secondMemory.text = "Second invented memory."
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 15, memories: [FakeEngineMemory.sampleMemory, secondMemory]))
+
+        var detailCalls = 0
+        var pinCalls = 0
+        fake.pinHandler = { rev, _, _ in
+            pinCalls += 1
+            return .success(DeskEngineMemoryPinOutcome(vaultRevision: rev + 1, memory: FakeEngineMemory.sampleMemory))
+        }
+
+        var detailContinuation: CheckedContinuation<Result<DeskEngineMemoryDetail, DeskEngineMemoryError>, Never>?
+        var startedContinuation: CheckedContinuation<Void, Never>?
+        fake.detailAsyncHandler = { _ in
+            detailCalls += 1
+            return await withCheckedContinuation { cont in
+                detailContinuation = cont
+                startedContinuation?.resume()
+                startedContinuation = nil
+            }
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+
+        let selectTask = Task { @MainActor in
+            await window.model.selectItem("m-1")
+        }
+        await withCheckedContinuation { cont in
+            if detailContinuation != nil {
+                cont.resume()
+            } else {
+                startedContinuation = cont
+            }
+        }
+
+        // While memoryDetail is still in flight, isBusy is true and overlapping selections/writes are blocked.
+        XCTAssertTrue(window.model.isBusy)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertFalse(window.table.isEnabled)
+        XCTAssertFalse(window.selectionShouldChange(in: window.table))
+        XCTAssertFalse(window.pinButton.isEnabled)
+        XCTAssertFalse(window.saveEditButton.isEnabled)
+
+        await window.model.selectItem("m-2")
+        await window.model.pinSelectedMemory(true)
+        XCTAssertEqual(detailCalls, 1, "overlapping selectItem must not issue a concurrent memoryDetail call")
+        XCTAssertEqual(pinCalls, 0, "overlapping write must be blocked while memoryDetail is in flight")
+        XCTAssertEqual(window.model.selectedId, "m-1")
+
+        // Resume memoryDetail -> busy clears and controls re-enable cleanly.
+        detailContinuation?.resume(returning: .success(DeskEngineMemoryDetail(
+            vaultRevision: 15,
+            item: FakeEngineMemory.sampleMemory,
+            history: [],
+            recentUndoableOps: []
+        )))
+        await selectTask.value
+
+        XCTAssertFalse(window.model.isBusy)
+        XCTAssertTrue(window.model.writesEnabled)
+        XCTAssertTrue(window.table.isEnabled)
+        XCTAssertTrue(window.selectionShouldChange(in: window.table))
+        XCTAssertTrue(window.pinButton.isEnabled)
     }
 }

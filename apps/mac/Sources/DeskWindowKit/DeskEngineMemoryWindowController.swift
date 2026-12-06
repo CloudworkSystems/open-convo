@@ -245,6 +245,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         retryButton.isHidden = !model.offersRetry
         retryButton.isEnabled = !model.isBusy
         refreshButton.isEnabled = !model.isBusy
+        table.isEnabled = !model.isBusy
 
         let rows = currentRows()
         if rows != shownRows {
@@ -519,8 +520,12 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         return label
     }
 
+    public func selectionShouldChange(in tableView: NSTableView) -> Bool {
+        !model.isBusy
+    }
+
     public func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !isRendering else { return }
+        guard !isRendering, !model.isBusy else { return }
         let row = table.selectedRow
         let ids = currentRowIDs()
         let id = ids.indices.contains(row) ? ids[row] : nil
