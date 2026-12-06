@@ -392,10 +392,12 @@ if scenario["readStdin"] as? Bool ?? true {
     stdinText = String(decoding: bytes, as: UTF8.self)
 }
 
+// Before `cli.json`, so a test that kills this process once it finds
+// `cli.json` still finds the spawn counted.
+appendLine("\(getpid())", to: records + "/spawns.log")
 if let record = invocationRecord(descriptors: descriptorsAtStart, stdin: stdinText) {
     writeAtomically(record, to: records + "/cli.json")
 }
-appendLine("\(getpid())", to: records + "/spawns.log")
 
 var exitWhenStepsEnd: Int32 = 0
 if let name = scenario["stream"] as? String {

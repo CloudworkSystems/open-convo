@@ -15,6 +15,11 @@ let package = Package(
         // Packaging tool: writes and verifies the Desk bundle manifest.
         .executable(name: "DeskBundleManifest", targets: ["DeskBundleManifest"])
     ],
+    dependencies: [
+        // The app's updater (docs/plans/app-self-update.md), pinned to one
+        // exact version. Only AppUpdateSparkle links it.
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")
+    ],
     targets: [
         // Which copy is running (the real app or "True Convo Test") and every
         // name that follows from it. Pure Foundation; read by the app, the
@@ -271,6 +276,20 @@ let package = Package(
             name: "CalendarReaderTests",
             dependencies: ["CalendarReader"]
         ),
+        // The app's updater, without Sparkle: which feed address is allowed,
+        // where the app runs from, the first-run question, and which update
+        // failures are shown and in what words (docs/plans/app-self-update.md).
+        .target(name: "AppUpdate"),
+        .testTarget(
+            name: "AppUpdateTests",
+            dependencies: ["AppUpdate"]
+        ),
+        // Sparkle 2 behind AppUpdate: the updater, its dialogs and the offer
+        // to move the app to Applications. The test copy never starts it.
+        .target(
+            name: "AppUpdateSparkle",
+            dependencies: ["AppUpdate", "TrueConvoIdentity", .product(name: "Sparkle", package: "Sparkle")]
+        ),
         .executableTarget(
             name: "DeskBundleManifest",
             dependencies: ["DeskHost", "DeskHostWebKit"]
@@ -278,7 +297,7 @@ let package = Package(
         .executableTarget(
             name: "VoiceCursorMac",
             dependencies: ["VoiceCursorCore", "CorrectionMemory", "ArchiveProtection", "DeskHost", "DeskHostWebKit", "DeskWindowKit", "TrueConvoIdentity",
-                           "ParticipantAppWiring", "CalendarReader", "EngineHelperAppWiring"]
+                           "ParticipantAppWiring", "CalendarReader", "EngineHelperAppWiring", "AppUpdateSparkle"]
         ),
         .executableTarget(
             name: "VoiceCursorPolicyCheck",

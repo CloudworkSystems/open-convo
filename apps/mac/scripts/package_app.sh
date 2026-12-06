@@ -63,6 +63,23 @@
 # fingerprint (see `security find-identity -v -p codesigning`). Choosing by
 # fingerprint matters because two certificates on this Mac share one name.
 # This script never notarizes, uploads, or publishes anything.
+#
+# Updater (docs/plans/app-self-update.md): every app, the test copy included,
+# carries Sparkle.framework from the build folder in Contents/Frameworks,
+# copied with its links intact (ditto), without its build-only headers and
+# module map. The bundle check allows only Sparkle's own programs and its
+# versioned-framework links, each relative and pointing inside the framework;
+# every other program file or link is refused. Signing goes inside out, never
+# with --deep: Sparkle's XPC services, Autoupdate and Updater.app, then the
+# framework, then (test copy) the helper, then the app. Ad hoc builds sign
+# with --timestamp=none and no hardened runtime. A Developer ID build signs
+# every program with a secure timestamp (--timestamp) and the hardened
+# runtime (--options runtime), the app with Packaging/TrueConvo.entitlements.
+# The real app's updater stays off unless TRUE_CONVO_FEED_URL (an https://
+# address) and TRUE_CONVO_UPDATE_PUBLIC_KEY (the public half of the update
+# key, never the private one) are both set; they become SUFeedURL and
+# SUPublicEDKey in the copied Info.plist. The test copy refuses both and has
+# its updater off (no SUFeedURL, SUEnableAutomaticChecks false).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -95,6 +112,10 @@ INSTALL_DIR="${TRUE_CONVO_INSTALL_DIR:-${HOME}/Applications}"
 DESK_DIR="$(cd "${ROOT_DIR}/.." && pwd -P)/desk"
 DESK_MANIFEST_TOOL="${ROOT_DIR}/.build/release/DeskBundleManifest"
 WITH_DESK="${TRUE_CONVO_WITH_DESK:-0}"
+SPARKLE_SRC="${ROOT_DIR}/.build/release/Sparkle.framework"
+ENTITLEMENTS="${ROOT_DIR}/Packaging/TrueConvo.entitlements"
+FEED_URL="${TRUE_CONVO_FEED_URL:-}"
+UPDATE_PUBLIC_KEY="${TRUE_CONVO_UPDATE_PUBLIC_KEY:-}"
 
 INSTALL=0
 TEST_IDENTITY=0
@@ -115,6 +136,10 @@ if [[ "${TEST_IDENTITY}" -eq 1 ]]; then
     echo "Test copy: --test-identity is always ad-hoc signed; run it without TRUE_CONVO_SIGN_IDENTITY. Nothing was built or changed." >&2
     exit 2
   fi
+  if [[ -n "${FEED_URL}" || -n "${UPDATE_PUBLIC_KEY}" ]]; then
+    echo "Test copy: --test-identity never checks for updates; run it without TRUE_CONVO_FEED_URL and TRUE_CONVO_UPDATE_PUBLIC_KEY. Nothing was built or changed." >&2
+    exit 2
+  fi
   APP_NAME="${TEST_APP_NAME}"
   EXECUTABLE_NAME="${TEST_EXECUTABLE_NAME}"
   BUNDLE_ID="${TEST_BUNDLE_ID}"
@@ -125,6 +150,47 @@ if [[ "${TEST_IDENTITY}" -eq 1 ]]; then
   BINARY_SRC="${TEST_BUILD_DIR}/release/VoiceCursorMac"
   DESK_MANIFEST_TOOL="${TEST_BUILD_DIR}/release/DeskBundleManifest"
   SUPERVISOR_SRC="${TEST_BUILD_DIR}/release/${SUPERVISOR_NAME}"
+  SPARKLE_SRC="${TEST_BUILD_DIR}/release/Sparkle.framework"
+fi
+FRAMEWORKS_DIR="${CONTENTS_DIR}/Frameworks"
+SPARKLE_DIR="${FRAMEWORKS_DIR}/Sparkle.framework"
+SPARKLE_VERSION_DIR="${SPARKLE_DIR}/Versions/B"
+# Sparkle's programs, relative to the app: the only program files allowed
+# outside Contents/MacOS.
+SPARKLE_PROGRAMS=(
+  "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
+  "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
+  "Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater"
+  "Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer"
+  "Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"
+)
+# Sparkle's versioned-framework links, relative to the app, each with the one
+# relative target it may have. Every other link is refused.
+SPARKLE_LINKS=(
+  "Contents/Frameworks/Sparkle.framework/Versions/Current=B"
+  "Contents/Frameworks/Sparkle.framework/Sparkle=Versions/Current/Sparkle"
+  "Contents/Frameworks/Sparkle.framework/Resources=Versions/Current/Resources"
+  "Contents/Frameworks/Sparkle.framework/XPCServices=Versions/Current/XPCServices"
+  "Contents/Frameworks/Sparkle.framework/Autoupdate=Versions/Current/Autoupdate"
+  "Contents/Frameworks/Sparkle.framework/Updater.app=Versions/Current/Updater.app"
+)
+
+# The updater's feed address and public key: both or neither, an https://
+# address with a host and no user name, and a key that looks like Sparkle's
+# public EdDSA key (44 characters of base64).
+if [[ -n "${FEED_URL}" || -n "${UPDATE_PUBLIC_KEY}" ]]; then
+  if [[ -z "${FEED_URL}" || -z "${UPDATE_PUBLIC_KEY}" ]]; then
+    echo "Updater: set both TRUE_CONVO_FEED_URL and TRUE_CONVO_UPDATE_PUBLIC_KEY, or neither. Nothing was built or changed." >&2
+    exit 2
+  fi
+  if [[ ! "${FEED_URL}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+    echo "Updater: TRUE_CONVO_FEED_URL must be an https:// address; refusing to build an app that checks for updates over anything else. Nothing was built or changed." >&2
+    exit 2
+  fi
+  if [[ ! "${UPDATE_PUBLIC_KEY}" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    echo "Updater: TRUE_CONVO_UPDATE_PUBLIC_KEY must be the public update key (44 characters, from Sparkle's generate_keys). Nothing was built or changed." >&2
+    exit 2
+  fi
 fi
 
 # A Desk build that leaves dist: installed, or signed with a Developer ID.
@@ -181,6 +247,9 @@ apply_test_identity_plist() {
     fi
     plutil -replace "${key}" -string "${value/#True Convo /${TEST_APP_NAME} }" "${plist}"
   done
+  plutil -remove SUFeedURL "${plist}" >/dev/null 2>&1 || true
+  plutil -remove SUPublicEDKey "${plist}" >/dev/null 2>&1 || true
+  plutil -insert SUEnableAutomaticChecks -bool NO "${plist}"
   plutil -insert TCSourceCommit -string "${SOURCE_COMMIT}" "${plist}"
 }
 
@@ -215,6 +284,19 @@ verify_test_identity_plist() {
       exit 1
     fi
   done
+  # Its updater is off: no feed address, no update key, no automatic checks.
+  for key in SUFeedURL SUPublicEDKey; do
+    if plutil -extract "${key}" raw -o - "${plist}" >/dev/null 2>&1; then
+      rm -rf "${APP_DIR}"
+      echo "Test copy: ${key} is set; the test copy never checks for updates. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+      exit 1
+    fi
+  done
+  if [[ "$(plutil -extract SUEnableAutomaticChecks raw -o - "${plist}" 2>/dev/null || true)" != "false" ]]; then
+    rm -rf "${APP_DIR}"
+    echo "Test copy: SUEnableAutomaticChecks is not false. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+    exit 1
+  fi
   if [[ ! -x "${MACOS_DIR}/${TEST_EXECUTABLE_NAME}" ]]; then
     rm -rf "${APP_DIR}"
     echo "Test copy: Contents/MacOS/${TEST_EXECUTABLE_NAME} is missing. Removed dist/${APP_NAME}.app; nothing was signed." >&2
@@ -294,39 +376,120 @@ copy_test_copy_supervisor() {
   chmod 755 "${MACOS_DIR}/${SUPERVISOR_NAME}"
 }
 
-# Test copy only, right before signing: Contents/MacOS holds exactly the
-# program and ParticipantSupervisor, nothing in the bundle is a link, and no
-# other file anywhere in it is a program file (Mach-O, by its first four
-# bytes). Test-only products (ParticipantFakeCLI, ParticipantTestHost,
-# ParticipantPausingSupervisor, ParticipantAvailabilityProbe), the
-# DeskBundleManifest packaging tool or any other program are refused.
-check_test_copy_programs() {
-  local found expected path relative magic
+# Right before signing, for every app: Contents/MacOS holds exactly the
+# program (and, in the test copy, ParticipantSupervisor, which the real app
+# doesn't carry until it uses it: docs/desk-native-participant-contract.md,
+# section 11, "Packaging"); Sparkle's programs
+# are all there; the only links are Sparkle's own versioned-framework links,
+# each with its one relative target; and no other file anywhere in the app is
+# a program file (Mach-O, by its first four bytes). Test-only products
+# (ParticipantFakeCLI, ParticipantTestHost, ParticipantPausingSupervisor,
+# ParticipantAvailabilityProbe), the DeskBundleManifest packaging tool or any
+# other program are refused. A refusal removes the unsigned app.
+check_bundle_programs() {
+  local prefix="" found expected path relative magic link pair target allowed listed
+  local programs=("Contents/MacOS/${EXECUTABLE_NAME}")
+  expected="${EXECUTABLE_NAME}"
+  if [[ "${TEST_IDENTITY}" -eq 1 ]]; then
+    prefix="Test copy: "
+    programs+=("Contents/MacOS/${SUPERVISOR_NAME}")
+    expected="$(printf '%s\n' "${TEST_EXECUTABLE_NAME}" "${SUPERVISOR_NAME}")"
+  fi
+  programs+=("${SPARKLE_PROGRAMS[@]}")
   found="$(cd "${MACOS_DIR}" && ls -A | LC_ALL=C sort | tr '\n' '|')"
-  expected="$(printf '%s\n' "${TEST_EXECUTABLE_NAME}" "${SUPERVISOR_NAME}" | LC_ALL=C sort | tr '\n' '|')"
+  expected="$(printf '%s\n' "${expected}" | LC_ALL=C sort | tr '\n' '|')"
   if [[ "${found}" != "${expected}" ]]; then
     rm -rf "${APP_DIR}"
-    echo "Test copy: Contents/MacOS holds \"${found}\", not exactly \"${expected}\". Removed dist/${APP_NAME}.app; nothing was signed." >&2
+    echo "${prefix}Contents/MacOS holds \"${found}\", not exactly \"${expected}\". Removed dist/${APP_NAME}.app; nothing was signed." >&2
     exit 1
   fi
-  if [[ -n "$(find "${APP_DIR}" -type l -print)" ]]; then
-    rm -rf "${APP_DIR}"
-    echo "Test copy: the app holds a symbolic link. Removed dist/${APP_NAME}.app; nothing was signed." >&2
-    exit 1
-  fi
+  for relative in "${SPARKLE_PROGRAMS[@]}"; do
+    if [[ -L "${APP_DIR}/${relative}" || ! -f "${APP_DIR}/${relative}" ]]; then
+      rm -rf "${APP_DIR}"
+      echo "${prefix}${relative} is missing; Sparkle.framework must be whole. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+      exit 1
+    fi
+  done
+  while IFS= read -r -d '' link; do
+    relative="${link#"${APP_DIR}/"}"
+    target="$(readlink "${link}")"
+    allowed=0
+    for pair in "${SPARKLE_LINKS[@]}"; do
+      if [[ "${relative}" == "${pair%%=*}" && "${target}" == "${pair#*=}" ]]; then allowed=1; fi
+    done
+    if [[ "${allowed}" -ne 1 ]]; then
+      rm -rf "${APP_DIR}"
+      if [[ "${relative}" == Contents/Frameworks/Sparkle.framework/* ]]; then
+        echo "${prefix}${relative} is a link to \"${target}\", not one of Sparkle's own relative links inside Sparkle.framework. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+      else
+        echo "${prefix}the app holds a symbolic link (${relative}). Removed dist/${APP_NAME}.app; nothing was signed." >&2
+      fi
+      exit 1
+    fi
+  done < <(find "${APP_DIR}" -type l -print0)
   while IFS= read -r -d '' path; do
     magic="$(head -c 4 "${path}" | od -An -tx1 | tr -d ' \n')"
     case "${magic}" in
       feedface|cefaedfe|feedfacf|cffaedfe|cafebabe|bebafeca|cafebabf|bfbafeca)
         relative="${path#"${APP_DIR}/"}"
-        if [[ "${relative}" != "Contents/MacOS/${TEST_EXECUTABLE_NAME}" && "${relative}" != "Contents/MacOS/${SUPERVISOR_NAME}" ]]; then
+        allowed=0
+        for listed in "${programs[@]}"; do
+          [[ "${relative}" == "${listed}" ]] && allowed=1
+        done
+        if [[ "${allowed}" -ne 1 ]]; then
           rm -rf "${APP_DIR}"
-          echo "Test copy: ${relative} is a program file (Mach-O); the test copy may hold only Contents/MacOS/${TEST_EXECUTABLE_NAME} and Contents/MacOS/${SUPERVISOR_NAME}. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+          if [[ "${TEST_IDENTITY}" -eq 1 ]]; then
+            echo "Test copy: ${relative} is a program file (Mach-O); the test copy may hold only Contents/MacOS/${TEST_EXECUTABLE_NAME}, Contents/MacOS/${SUPERVISOR_NAME} and Sparkle's programs. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+          else
+            echo "${relative} is a program file (Mach-O); the app may hold only Contents/MacOS/${EXECUTABLE_NAME} and Sparkle's programs. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+          fi
           exit 1
         fi
         ;;
     esac
   done < <(find "${APP_DIR}" -type f -print0)
+}
+
+# Every app: copies Sparkle.framework from the build folder into
+# Contents/Frameworks with its links intact (ditto never follows them), drops
+# its build-only headers and module map, and gives the program the rpath
+# @executable_path/../Frameworks so it finds the framework at launch.
+embed_sparkle() {
+  local prefix="" part
+  [[ "${TEST_IDENTITY}" -eq 1 ]] && prefix="Test copy: "
+  if [[ -L "${SPARKLE_SRC}" || ! -d "${SPARKLE_SRC}" ]]; then
+    rm -rf "${APP_DIR}"
+    echo "${prefix}Sparkle.framework is missing from the build folder (or is a link). Removed dist/${APP_NAME}.app; nothing was signed." >&2
+    exit 1
+  fi
+  mkdir -p "${FRAMEWORKS_DIR}"
+  ditto --noqtn "${SPARKLE_SRC}" "${SPARKLE_DIR}"
+  for part in Headers PrivateHeaders Modules; do
+    rm -rf "${SPARKLE_DIR:?}/${part}" "${SPARKLE_VERSION_DIR:?}/${part}"
+  done
+  local program="${MACOS_DIR}/${EXECUTABLE_NAME}" rpaths rpath
+  rpaths="$(otool -l "${program}" | sed -n 's/^ *path \(.*\) (offset [0-9]*)$/\1/p')"
+  # SwiftPM adds this checkout's own build folder as a search path; it means
+  # nothing on another Mac and names this Mac's folders, so it goes.
+  while IFS= read -r rpath; do
+    if [[ -n "${rpath}" && "${rpath}" == "${ROOT_DIR}/"* ]]; then
+      install_name_tool -delete_rpath "${rpath}" "${program}"
+    fi
+  done <<< "${rpaths}"
+  if ! printf '%s\n' "${rpaths}" | grep -qxF "@executable_path/../Frameworks"; then
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "${program}"
+  fi
+}
+
+# Signs Sparkle inside out with the given codesign options: its XPC services,
+# Autoupdate and Updater.app, then the framework. The Downloader keeps the
+# entitlements Sparkle gave it.
+sign_sparkle() {
+  codesign "$@" "${SPARKLE_VERSION_DIR}/XPCServices/Installer.xpc"
+  codesign "$@" --preserve-metadata=entitlements "${SPARKLE_VERSION_DIR}/XPCServices/Downloader.xpc"
+  codesign "$@" "${SPARKLE_VERSION_DIR}/Autoupdate"
+  codesign "$@" "${SPARKLE_VERSION_DIR}/Updater.app"
+  codesign "$@" "${SPARKLE_DIR}"
 }
 
 # Test copy only: ad hoc signs the helper with its own identifier, then the
@@ -337,6 +500,7 @@ check_test_copy_programs() {
 # evidence.
 sign_test_copy() {
   local helper="${MACOS_DIR}/${SUPERVISOR_NAME}" pair path expected actual display status
+  sign_sparkle --force --timestamp=none --sign -
   codesign --force --timestamp=none --sign - --identifier "${TEST_SUPERVISOR_IDENTIFIER}" "${helper}"
   codesign --force --timestamp=none --sign - "${APP_DIR}"
   codesign --verify --strict "${helper}"
@@ -431,6 +595,19 @@ cp "${INFO_PLIST}" "${CONTENTS_DIR}/Info.plist"
 cp "${ICON_SRC}" "${RESOURCES_DIR}/AppIcon.icns"
 cp "${TRUE_CONVO_ICON_SRC}" "${RESOURCES_DIR}/TrueConvoIcon.png"
 chmod 755 "${MACOS_DIR}/${EXECUTABLE_NAME}"
+embed_sparkle
+if [[ -n "${FEED_URL}" ]]; then
+  plutil -insert SUFeedURL -string "${FEED_URL}" "${CONTENTS_DIR}/Info.plist"
+  plutil -insert SUPublicEDKey -string "${UPDATE_PUBLIC_KEY}" "${CONTENTS_DIR}/Info.plist"
+  if [[ "$(plutil -extract SUFeedURL raw -o - "${CONTENTS_DIR}/Info.plist")" != "${FEED_URL}" ]]; then
+    rm -rf "${APP_DIR}"
+    echo "Updater: SUFeedURL did not read back as set. Removed dist/${APP_NAME}.app; nothing was signed." >&2
+    exit 1
+  fi
+  echo "Updater: on, feed ${FEED_URL}"
+else
+  [[ "${TEST_IDENTITY}" -eq 1 ]] || echo "Updater: off (no TRUE_CONVO_FEED_URL)"
+fi
 if [[ "${TEST_IDENTITY}" -eq 1 ]]; then
   copy_test_copy_supervisor
   echo "Test copy: setting bundle id ${TEST_BUNDLE_ID} and the name \"${TEST_APP_NAME}\" in the copied Info.plist..."
@@ -481,7 +658,7 @@ else
 fi
 if [[ "${TEST_IDENTITY}" -eq 1 ]]; then
   verify_test_identity_plist "${CONTENTS_DIR}/Info.plist"
-  check_test_copy_programs
+  check_bundle_programs
   test_copy_source_check "Nothing was signed."
   TEST_COPY_UNSIGNED=0
   TEST_COPY_SIGNING=1
@@ -490,7 +667,14 @@ else
   if [[ "${DESK_INSTALL}" -eq 1 ]]; then
     source_check "Desk install: " "Nothing was signed or installed."
   fi
-  codesign --force --deep --timestamp=none --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+  check_bundle_programs
+  if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    sign_sparkle --force --timestamp=none --sign -
+    codesign --force --timestamp=none --sign - "${APP_DIR}"
+  else
+    sign_sparkle --force --timestamp --options runtime --sign "${SIGN_IDENTITY}"
+    codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS}" --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+  fi
   codesign --verify --deep --strict "${APP_DIR}"
 fi
 if [[ "${WITH_DESK}" == "1" ]]; then
