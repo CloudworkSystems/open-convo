@@ -83,6 +83,12 @@ chats only). Scope:
   trial passed on December 3 and 5
   ([results](docs/plans/engine-join-owner-trial.md)). Plan:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
+- Engine join, slice 3 (one shared memory): plan, Contract v2, and 48 pinned
+  shared test vectors drafted (PR 1, docs-only; engine slices 3.1 to 3.3 are
+  merged in CONVO-CORE). Code PRs start after the owner's yes and active
+  `apps/mac` claims clear. Plan:
+  [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
+  contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
