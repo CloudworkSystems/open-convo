@@ -1,0 +1,412 @@
+import AppKit
+@testable import DeskWindowKit
+import Foundation
+import XCTest
+
+/// Scripted fake provider for testing `DeskEngineMemoryModel` and
+/// `DeskEngineMemoryWindowController` across every happy and failure path
+/// (docs/plans/engine-join-memory.md, "When It Goes Wrong" & "Owner Trial Outline").
+/// Invented data only.
+@MainActor
+private final class FakeEngineMemory: DeskEngineMemoryProviding {
+    var overviewResult: Result<DeskEngineMemoryOverview, DeskEngineMemoryError>
+    var listResult: Result<DeskEngineMemoryList, DeskEngineMemoryError>
+    var details: [String: Result<DeskEngineMemoryDetail, DeskEngineMemoryError>] = [:]
+    var inboxResult: Result<DeskEngineMemoryInbox, DeskEngineMemoryError>
+    var trashResult: Result<DeskEngineMemoryTrash, DeskEngineMemoryError>
+    var searchResult: Result<DeskEngineMemorySearchResult, DeskEngineMemoryError>
+
+    var decideHandler: ((Int, String, DeskEngineMemoryDecideAction, String?, String?, String?, Bool) -> Result<DeskEngineMemoryDecideOutcome, DeskEngineMemoryError>)?
+    var correctHandler: ((Int, String, String) -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError>)?
+    var forgetHandler: ((Int, String) -> Result<DeskEngineMemoryForgetOutcome, DeskEngineMemoryError>)?
+    var restoreHandler: ((Int, String) -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError>)?
+    var undoHandler: ((Int, String) -> Result<DeskEngineMemoryUndoOutcome, DeskEngineMemoryError>)?
+    var allowCloudHandler: ((Int, String) -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError>)?
+    var shareHandler: ((Int, String, String) -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError>)?
+    var moveHandler: ((Int, String, String, String?) -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError>)?
+    var pinHandler: ((Int, String, Bool) -> Result<DeskEngineMemoryPinOutcome, DeskEngineMemoryError>)?
+    var onRetry: (() -> Void)?
+
+    private(set) var retryCalls = 0
+    private(set) var undoneOps: [String] = []
+    private(set) var lastDecideSaveFlag: Bool?
+
+    static let spaces = [
+        DeskEngineMemorySpace(id: "personal", name: "Personal", kind: "personal"),
+        DeskEngineMemorySpace(id: "studio", name: "Invented Studio", kind: "business"),
+        DeskEngineMemorySpace(id: "workshop", name: "Invented Workshop", kind: "business"),
+    ]
+
+    static let sampleMemory = DeskEngineMemoryItem(
+        id: "m-1",
+        text: "Invented Studio ships every Tuesday at 9am.",
+        space: "studio",
+        subject: "releases",
+        cloud: false,
+        sensitive: false,
+        labelKind: "owner said",
+        labelDate: "2026-01-04",
+        quote: "Invented Studio ships every Tuesday morning.",
+        keptAt: "2026-01-05T10:00:05Z",
+        pinned: false,
+        historyCount: 1,
+        latestUndoableOpId: "op-3"
+    )
+
+    static let sampleSensitiveProposal = DeskEngineMemoryProposal(
+        id: "p-sens",
+        kind: "new",
+        text: "Invented medical allergy: peanuts.",
+        space: "personal",
+        subject: "health",
+        sensitive: true,
+        proposedBy: "invented-agent",
+        quote: "Invented medical allergy: peanuts.",
+        source: "room",
+        sourceId: "invented-room-1",
+        line: 4,
+        sourceAt: "2026-01-04T09:15:00Z",
+        createdAt: "2026-01-05T10:00:14Z"
+    )
+
+    static let sampleRegularProposal = DeskEngineMemoryProposal(
+        id: "p-reg",
+        kind: "new",
+        text: "Invented Studio uses slate headers.",
+        space: "studio",
+        subject: "design",
+        sensitive: false,
+        proposedBy: "invented-agent",
+        quote: "Invented Studio uses slate headers.",
+        source: "room",
+        sourceId: "invented-room-1",
+        line: 5,
+        sourceAt: "2026-01-04T09:20:00Z",
+        createdAt: "2026-01-05T10:00:16Z"
+    )
+
+    static let sampleTrash = DeskEngineMemoryTrashItem(
+        id: "m-trash",
+        text: "Old invented fax number 555-0100.",
+        forgottenAt: "2026-01-05T10:00:13Z",
+        daysRemaining: 25,
+        forgetOpId: "op-8"
+    )
+
+    init() {
+        overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready,
+            vaultRevision: 15,
+            spaces: Self.spaces,
+            counts: DeskEngineMemoryCounts(memories: 1, inbox: 2, trash: 1, records: 7)
+        ))
+        listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 15, memories: [Self.sampleMemory]))
+        details["m-1"] = .success(DeskEngineMemoryDetail(
+            vaultRevision: 15,
+            item: Self.sampleMemory,
+            history: [DeskEngineMemoryHistoryItem(text: "Invented Studio ships every Tuesday morning.", actor: "person", at: "2026-01-05T10:00:06Z")],
+            recentUndoableOps: [DeskEngineMemoryUndoOp(opId: "op-3", type: "correct", at: "2026-01-05T10:00:06Z")]
+        ))
+        inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 15, proposals: [Self.sampleSensitiveProposal, Self.sampleRegularProposal]))
+        trashResult = .success(DeskEngineMemoryTrash(vaultState: .ready, vaultRevision: 15, items: [Self.sampleTrash]))
+        searchResult = .success(DeskEngineMemorySearchResult(
+            vaultState: .ready,
+            vaultRevision: 15,
+            abstained: false,
+            hits: [
+                DeskEngineMemorySearchHit(id: "m-1", text: Self.sampleMemory.text, quote: Self.sampleMemory.quote,
+                                          source: "room", sourceId: "invented-room-1", line: 1, at: "2026-01-04T09:00:00Z",
+                                          space: "studio", confirmed: true, cloud: false)
+            ]
+        ))
+    }
+
+    func overview() async -> Result<DeskEngineMemoryOverview, DeskEngineMemoryError> { overviewResult }
+    func listMemories(space: String?) async -> Result<DeskEngineMemoryList, DeskEngineMemoryError> { listResult }
+    func memoryDetail(id: String) async -> Result<DeskEngineMemoryDetail, DeskEngineMemoryError> {
+        details[id] ?? .failure(.memoryNotFound)
+    }
+    func inbox() async -> Result<DeskEngineMemoryInbox, DeskEngineMemoryError> { inboxResult }
+    func trash() async -> Result<DeskEngineMemoryTrash, DeskEngineMemoryError> { trashResult }
+    func search(query: String, space: String?) async -> Result<DeskEngineMemorySearchResult, DeskEngineMemoryError> { searchResult }
+
+    func decide(expectedRevision: Int, proposalId: String, action: DeskEngineMemoryDecideAction, text: String?, space: String?, subject: String?, save: Bool) async -> Result<DeskEngineMemoryDecideOutcome, DeskEngineMemoryError> {
+        lastDecideSaveFlag = save
+        if let decideHandler { return decideHandler(expectedRevision, proposalId, action, text, space, subject, save) }
+        return .success(DeskEngineMemoryDecideOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: action == .drop ? [] : ["op-keep"]))
+    }
+
+    func correct(expectedRevision: Int, memoryId: String, text: String) async -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError> {
+        if let correctHandler { return correctHandler(expectedRevision, memoryId, text) }
+        var updated = Self.sampleMemory
+        updated.text = text
+        return .success(DeskEngineMemoryWriteOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: ["op-corr"], memory: updated))
+    }
+
+    func forget(expectedRevision: Int, memoryId: String) async -> Result<DeskEngineMemoryForgetOutcome, DeskEngineMemoryError> {
+        if let forgetHandler { return forgetHandler(expectedRevision, memoryId) }
+        return .success(DeskEngineMemoryForgetOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: ["op-forget"]))
+    }
+
+    func restore(expectedRevision: Int, memoryId: String) async -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError> {
+        if let restoreHandler { return restoreHandler(expectedRevision, memoryId) }
+        return .success(DeskEngineMemoryWriteOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: [], memory: Self.sampleMemory))
+    }
+
+    func undo(expectedRevision: Int, opId: String) async -> Result<DeskEngineMemoryUndoOutcome, DeskEngineMemoryError> {
+        undoneOps.append(opId)
+        if let undoHandler { return undoHandler(expectedRevision, opId) }
+        return .success(DeskEngineMemoryUndoOutcome(vaultRevision: expectedRevision + 1, undoneOpId: opId))
+    }
+
+    func allowCloud(expectedRevision: Int, memoryId: String) async -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError> {
+        if let allowCloudHandler { return allowCloudHandler(expectedRevision, memoryId) }
+        var updated = Self.sampleMemory
+        updated.cloud = true
+        return .success(DeskEngineMemoryWriteOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: ["op-cloud"], memory: updated))
+    }
+
+    func share(expectedRevision: Int, memoryId: String, spaceId: String) async -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError> {
+        if let shareHandler { return shareHandler(expectedRevision, memoryId, spaceId) }
+        var updated = Self.sampleMemory
+        updated.shares = [spaceId]
+        return .success(DeskEngineMemoryWriteOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: ["op-share"], memory: updated))
+    }
+
+    func move(expectedRevision: Int, memoryId: String, spaceId: String, subject: String?) async -> Result<DeskEngineMemoryWriteOutcome, DeskEngineMemoryError> {
+        if let moveHandler { return moveHandler(expectedRevision, memoryId, spaceId, subject) }
+        var updated = Self.sampleMemory
+        updated.space = spaceId
+        return .success(DeskEngineMemoryWriteOutcome(vaultRevision: expectedRevision + 1, undoableOpIds: ["op-move"], memory: updated))
+    }
+
+    func pin(expectedRevision: Int, memoryId: String, pinned: Bool) async -> Result<DeskEngineMemoryPinOutcome, DeskEngineMemoryError> {
+        if let pinHandler { return pinHandler(expectedRevision, memoryId, pinned) }
+        var updated = Self.sampleMemory
+        updated.pinned = pinned
+        return .success(DeskEngineMemoryPinOutcome(vaultRevision: expectedRevision + 1, memory: updated))
+    }
+
+    func retryEngine() async {
+        retryCalls += 1
+        onRetry?()
+    }
+}
+
+@MainActor
+final class DeskEngineMemoryTests: XCTestCase {
+    func testInboxProvenanceSensitiveSaveEditMultiStepUndoAndDrop() async {
+        let fake = FakeEngineMemory()
+        fake.decideHandler = { rev, id, action, text, _, _, save in
+            if id == "p-sens" && !save { return .failure(.sensitiveRequiresSave) }
+            if action == .edit {
+                return .success(DeskEngineMemoryDecideOutcome(vaultRevision: rev + 1, undoableOpIds: ["op-edit-correct", "op-edit-keep"]))
+            }
+            if action == .drop {
+                return .success(DeskEngineMemoryDecideOutcome(vaultRevision: rev + 1, undoableOpIds: [], memory: nil))
+            }
+            return .success(DeskEngineMemoryDecideOutcome(vaultRevision: rev + 1, undoableOpIds: ["op-keep-sens"]))
+        }
+
+        let model = DeskEngineMemoryModel(provider: fake)
+        await model.refresh()
+        XCTAssertEqual(model.proposals.count, 2)
+        await model.selectItem("p-sens")
+
+        let detail = DeskEngineMemoryWording.proposalDetail(FakeEngineMemory.sampleSensitiveProposal)
+        XCTAssertTrue(detail.contains("Invented medical allergy: peanuts."))
+        XCTAssertTrue(detail.contains("room invented-room-1 · line 4 · 2026-01-04"))
+
+        // Sensitive without explicitSave refuses cleanly.
+        await model.keepProposal(id: "p-sens", explicitSave: false)
+        XCTAssertEqual(model.notice, DeskEngineMemoryWording.sensitiveRequiresSave)
+        XCTAssertEqual(fake.lastDecideSaveFlag, false)
+
+        // Sensitive with explicitSave succeeds.
+        await model.keepProposal(id: "p-sens", explicitSave: true)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(model.undoStack, ["op-keep-sens"])
+
+        // Edit returns newest-first [correct, keep]; Undo pops newest first without dependency errors.
+        await model.editProposal(id: "p-reg", text: "Invented Studio uses warm slate headers.")
+        XCTAssertEqual(model.undoStack, ["op-edit-correct", "op-edit-keep", "op-keep-sens"])
+        await model.undoLast()
+        await model.undoLast()
+        XCTAssertEqual(fake.undoneOps, ["op-edit-correct", "op-edit-keep"])
+        XCTAssertEqual(model.undoStack, ["op-keep-sens"])
+
+        // Drop adds no undoable op IDs.
+        await model.dropProposal(id: "p-reg")
+        XCTAssertEqual(model.undoStack, ["op-keep-sens"])
+    }
+
+    func testMemoriesHistoryCloudUndoShareMovePinForgetAndTrash() async {
+        let fake = FakeEngineMemory()
+        let model = DeskEngineMemoryModel(provider: fake)
+        await model.selectTab(.memories)
+        await model.selectItem("m-1")
+        XCTAssertEqual(model.selectedMemoryDetail?.history.count, 1)
+
+        let detailText = DeskEngineMemoryWording.memoryDetail(FakeEngineMemory.sampleMemory, detail: model.selectedMemoryDetail)
+        XCTAssertTrue(detailText.contains("Correction history:"))
+        XCTAssertTrue(detailText.contains("Invented Studio ships every Tuesday morning."))
+
+        await model.allowCloudSelectedMemory()
+        XCTAssertEqual(model.undoStack.first, "op-cloud")
+        await model.undoLast()
+        XCTAssertEqual(fake.undoneOps, ["op-cloud"])
+
+        await model.pinSelectedMemory(true)
+        await model.shareSelectedMemory(spaceId: "workshop")
+        await model.moveSelectedMemory(spaceId: "workshop")
+        await model.forgetSelectedMemory()
+        XCTAssertEqual(model.undoStack.first, "op-forget")
+
+        await model.selectTab(.trash)
+        await model.selectItem("m-trash")
+        await model.undoTrashedForget(item: FakeEngineMemory.sampleTrash)
+        XCTAssertEqual(fake.undoneOps.last, "op-8")
+
+        let stackBeforeRestore = model.undoStack
+        await model.restoreTrashedMemory(id: "m-trash")
+        XCTAssertEqual(model.undoStack, stackBeforeRestore, "restore is not undoable in memory-spaces")
+    }
+
+    func testRevisionConflictPreservesUnsavedDraftTextAndReloads() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        fake.correctHandler = { _, _, _ in .failure(.revisionConflict) }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        window.model.setDraftText("Unsaved owner draft wording")
+        XCTAssertEqual(window.draftField.stringValue, "Unsaved owner draft wording")
+
+        await window.model.correctSelectedMemory(text: "Unsaved owner draft wording")
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.revisionConflict)
+        XCTAssertEqual(window.model.draftText, "Unsaved owner draft wording", "model must keep owner draft")
+        XCTAssertEqual(window.draftField.stringValue, "Unsaved owner draft wording", "text field must keep owner draft")
+    }
+
+    func testCrashKeepsListStalePreservesDraftAndManualRetryRecovers() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        window.model.setDraftText("Draft typed before crash")
+
+        // Helper crashes: list stays marked stale, draft is preserved, Retry button is shown (no auto-retry).
+        fake.overviewResult = .failure(.engineNotRunning)
+        await window.model.refresh()
+        XCTAssertTrue(window.model.isStale)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertTrue(window.model.offersRetry)
+        XCTAssertFalse(window.retryButton.isHidden)
+        XCTAssertEqual(window.model.memories.count, 1)
+        XCTAssertEqual(window.model.draftText, "Draft typed before crash")
+        XCTAssertEqual(window.draftField.stringValue, "Draft typed before crash")
+        XCTAssertEqual(fake.retryCalls, 0, "must never auto-retry without owner click")
+
+        // Manual Retry reconnects and restores writes while keeping draft.
+        fake.onRetry = {
+            fake.overviewResult = .success(DeskEngineMemoryOverview(
+                vaultState: .ready, vaultRevision: 15, spaces: FakeEngineMemory.spaces,
+                counts: DeskEngineMemoryCounts(memories: 1, inbox: 2, trash: 1, records: 7)
+            ))
+        }
+        await window.model.retry()
+        XCTAssertEqual(fake.retryCalls, 1)
+        XCTAssertFalse(window.model.isStale)
+        XCTAssertTrue(window.model.writesEnabled)
+        XCTAssertTrue(window.retryButton.isHidden)
+        XCTAssertEqual(window.model.draftText, "Draft typed before crash")
+    }
+
+    func testMissingEmptyLockedUnreadableAndVersionMismatchStates() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        // 1. Missing vault (no store.json yet)
+        fake.overviewResult = .success(DeskEngineMemoryOverview(vaultState: .missing, vaultRevision: nil))
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .missing, vaultRevision: nil, proposals: []))
+        await window.model.refresh()
+        XCTAssertEqual(window.model.vaultState, .missing)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertEqual(window.model.emptyStateText, DeskEngineMemoryWording.vaultMissing)
+
+        // 2. Initialized empty vault
+        fake.overviewResult = .success(DeskEngineMemoryOverview(vaultState: .ready, vaultRevision: 0, spaces: FakeEngineMemory.spaces, counts: DeskEngineMemoryCounts()))
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 0, proposals: []))
+        await window.model.refresh()
+        XCTAssertEqual(window.model.emptyStateText, DeskEngineMemoryWording.emptyVault)
+
+        // 3. Vault locked (Keychain key missing/locked)
+        fake.overviewResult = .failure(.vaultLocked)
+        await window.model.refresh()
+        XCTAssertEqual(window.model.vaultState, .locked)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertTrue(window.model.offersRetry)
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.vaultLocked)
+
+        // 4. Vault unreadable (damaged/wrong key)
+        fake.overviewResult = .failure(.vaultUnreadable)
+        await window.model.refresh()
+        XCTAssertEqual(window.model.vaultState, .unreadable)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertFalse(window.model.offersRetry)
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.vaultUnreadable)
+
+        // 5. Version mismatch
+        fake.overviewResult = .failure(.versionMismatch(seen: 1, expected: 2))
+        await window.model.refresh()
+        XCTAssertTrue(window.model.hasVersionMismatch)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertEqual(window.model.notice, "Engine version 1 does not match this app's version 2. Nothing was changed.")
+
+        // 6. Unset memory paths ("Not set up yet")
+        fake.overviewResult = .failure(.notSet)
+        await window.model.refresh()
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.notSet)
+    }
+
+    func testTheWordsArePlainAndNeverLeakRawErrors() {
+        let fixed = [
+            DeskEngineMemoryWording.inventedCaveat,
+            DeskEngineMemoryWording.notSet,
+            DeskEngineMemoryWording.notConnected,
+            DeskEngineMemoryWording.engineStoppedStale,
+            DeskEngineMemoryWording.vaultMissing,
+            DeskEngineMemoryWording.emptyVault,
+            DeskEngineMemoryWording.emptyInbox,
+            DeskEngineMemoryWording.emptyMemories,
+            DeskEngineMemoryWording.emptyTrash,
+            DeskEngineMemoryWording.searchPrompt,
+            DeskEngineMemoryWording.searchNoMatch,
+            DeskEngineMemoryWording.vaultLocked,
+            DeskEngineMemoryWording.vaultUnreadable,
+            DeskEngineMemoryWording.revisionConflict,
+            DeskEngineMemoryWording.proposalGone,
+            DeskEngineMemoryWording.memoryGone,
+            DeskEngineMemoryWording.sensitiveRequiresSave,
+            DeskEngineMemoryWording.ruleRefused,
+            DeskEngineMemoryWording.couldNotAnswer,
+            DeskEngineMemoryWording.truncatedNote,
+            DeskEngineMemoryWording.pickAnItem,
+            DeskEngineMemoryWording.versionMismatch(seen: 1, expected: 2),
+        ]
+        for text in fixed {
+            for word in ["SQLite", "ENOENT", "errno", "stdout", "JSON", "supervisor", "process", "nil", "payload", "TCMEM1", "stack"] {
+                XCTAssertFalse(text.localizedCaseInsensitiveContains(word), "\(word) in: \(text)")
+            }
+        }
+    }
+}

@@ -1,0 +1,495 @@
+import AppKit
+import Foundation
+
+/// Native AppKit Memory window for True Convo Test (docs/plans/engine-join-memory.md,
+/// pull request 3). Mirrors `DeskEngineRunsWindowController` so human-only memory
+/// operations stay completely out of WebView JavaScript and `DeskHostProtocol`.
+/// Closable in every state (including locked, unreadable, or version mismatch).
+@MainActor
+public final class DeskEngineMemoryWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
+    public static let windowIdentifier = NSUserInterfaceItemIdentifier("true-convo-engine-memory")
+
+    public let model: DeskEngineMemoryModel
+
+    // Top controls
+    let tabControl = NSSegmentedControl(labels: DeskEngineMemoryTab.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    let spacePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let searchField = NSSearchField()
+    let undoButton = NSButton(title: DeskEngineMemoryWording.undoButton, target: nil, action: nil)
+    let retryButton = NSButton(title: DeskEngineMemoryWording.retryButton, target: nil, action: nil)
+    let refreshButton = NSButton(title: DeskEngineMemoryWording.refreshButton, target: nil, action: nil)
+
+    // Notices & empty state
+    let noticeLabel = NSTextField(wrappingLabelWithString: "")
+    let caveatLabel = NSTextField(wrappingLabelWithString: DeskEngineMemoryWording.inventedCaveat)
+    let emptyLabel = NSTextField(wrappingLabelWithString: "")
+
+    // Master list & detail pane
+    let table = NSTableView()
+    let detailText = NSTextView()
+    let draftField = NSTextField()
+
+    // Action buttons
+    let keepButton = NSButton(title: DeskEngineMemoryWording.keepButton, target: nil, action: nil)
+    let editKeepButton = NSButton(title: DeskEngineMemoryWording.editKeepButton, target: nil, action: nil)
+    let dropButton = NSButton(title: DeskEngineMemoryWording.dropButton, target: nil, action: nil)
+
+    let saveEditButton = NSButton(title: DeskEngineMemoryWording.saveEditButton, target: nil, action: nil)
+    let pinButton = NSButton(title: DeskEngineMemoryWording.pinButton, target: nil, action: nil)
+    let allowCloudButton = NSButton(title: DeskEngineMemoryWording.allowCloudButton, target: nil, action: nil)
+    let targetSpacePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    let shareButton = NSButton(title: DeskEngineMemoryWording.shareButton, target: nil, action: nil)
+    let moveButton = NSButton(title: DeskEngineMemoryWording.moveButton, target: nil, action: nil)
+    let forgetButton = NSButton(title: DeskEngineMemoryWording.forgetButton, target: nil, action: nil)
+
+    let restoreButton = NSButton(title: DeskEngineMemoryWording.restoreButton, target: nil, action: nil)
+    let undoForgetButton = NSButton(title: DeskEngineMemoryWording.undoForgetButton, target: nil, action: nil)
+
+    private let listScroll = NSScrollView()
+    private let inboxActions = NSStackView()
+    private let memoryActions = NSStackView()
+    private let trashActions = NSStackView()
+    private var shownRows: [String] = []
+    private var shownSpaceIds: [String?] = [nil]
+    private var shownTargetSpaceIds: [String] = []
+
+    public init(provider: DeskEngineMemoryProviding) {
+        model = DeskEngineMemoryModel(provider: provider)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered,
+                              defer: true)
+        window.identifier = Self.windowIdentifier
+        window.title = DeskEngineMemoryWording.windowTitle
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        super.init(window: window)
+        window.delegate = self
+        build(in: window)
+        model.onChange = { [weak self] in self?.render() }
+        render()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("not used")
+    }
+
+    public func open() {
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        Task { await model.refresh() }
+    }
+
+    public func shutDown() {
+        window?.close()
+    }
+
+    // MARK: - Layout
+
+    private func build(in window: NSWindow) {
+        tabControl.selectedSegment = 0
+        tabControl.target = self
+        tabControl.action = #selector(tabChanged(_:))
+
+        spacePopup.target = self
+        spacePopup.action = #selector(spaceChanged(_:))
+
+        searchField.placeholderString = "Search memory…"
+        searchField.target = self
+        searchField.action = #selector(searchSubmitted(_:))
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+
+        configureButton(undoButton, action: #selector(undoPressed(_:)))
+        configureButton(retryButton, action: #selector(retryPressed(_:)))
+        configureButton(refreshButton, action: #selector(refreshPressed(_:)))
+
+        let toolbar = NSStackView(views: [tabControl, spacePopup, searchField, undoButton, retryButton, refreshButton])
+        toolbar.orientation = .horizontal
+        toolbar.alignment = .centerY
+        toolbar.spacing = 8
+
+        noticeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        caveatLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        caveatLabel.textColor = .secondaryLabelColor
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("memory-row"))
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowHeight = 40
+        table.dataSource = self
+        table.delegate = self
+        table.allowsMultipleSelection = false
+        table.allowsEmptySelection = true
+
+        listScroll.documentView = table
+        listScroll.hasVerticalScroller = true
+        listScroll.translatesAutoresizingMaskIntoConstraints = false
+        listScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
+
+        emptyLabel.textColor = .secondaryLabelColor
+        let left = NSStackView(views: [emptyLabel, listScroll])
+        left.orientation = .vertical
+        left.alignment = .leading
+        left.spacing = 8
+        listScroll.widthAnchor.constraint(equalTo: left.widthAnchor).isActive = true
+
+        detailText.isEditable = false
+        detailText.isSelectable = true
+        detailText.drawsBackground = false
+        detailText.font = .systemFont(ofSize: NSFont.systemFontSize)
+        detailText.textContainerInset = NSSize(width: 8, height: 8)
+        detailText.autoresizingMask = [.width]
+        let detailScroll = NSScrollView()
+        detailScroll.documentView = detailText
+        detailScroll.hasVerticalScroller = true
+        detailScroll.drawsBackground = false
+
+        draftField.placeholderString = "Edit memory wording here…"
+        draftField.delegate = self
+        draftField.usesSingleLineMode = false
+        draftField.lineBreakMode = .byWordWrapping
+
+        configureButton(keepButton, action: #selector(keepPressed(_:)))
+        configureButton(editKeepButton, action: #selector(editKeepPressed(_:)))
+        configureButton(dropButton, action: #selector(dropPressed(_:)))
+        inboxActions.orientation = .horizontal
+        inboxActions.spacing = 8
+        inboxActions.setViews([keepButton, editKeepButton, dropButton], in: .leading)
+
+        configureButton(saveEditButton, action: #selector(saveEditPressed(_:)))
+        configureButton(pinButton, action: #selector(pinPressed(_:)))
+        configureButton(allowCloudButton, action: #selector(allowCloudPressed(_:)))
+        configureButton(shareButton, action: #selector(sharePressed(_:)))
+        configureButton(moveButton, action: #selector(movePressed(_:)))
+        configureButton(forgetButton, action: #selector(forgetPressed(_:)))
+        memoryActions.orientation = .horizontal
+        memoryActions.spacing = 6
+        memoryActions.setViews([saveEditButton, pinButton, allowCloudButton, targetSpacePopup, shareButton, moveButton, forgetButton], in: .leading)
+
+        configureButton(restoreButton, action: #selector(restorePressed(_:)))
+        configureButton(undoForgetButton, action: #selector(undoForgetPressed(_:)))
+        trashActions.orientation = .horizontal
+        trashActions.spacing = 8
+        trashActions.setViews([restoreButton, undoForgetButton], in: .leading)
+
+        let right = NSStackView(views: [detailScroll, draftField, inboxActions, memoryActions, trashActions])
+        right.orientation = .vertical
+        right.alignment = .leading
+        right.spacing = 8
+        detailScroll.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
+        draftField.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
+
+        let split = NSStackView(views: [left, right])
+        split.orientation = .horizontal
+        split.distribution = .fill
+        split.spacing = 12
+        left.widthAnchor.constraint(equalTo: split.widthAnchor, multiplier: 0.4).isActive = true
+
+        let all = NSStackView(views: [toolbar, noticeLabel, caveatLabel, split])
+        all.orientation = .vertical
+        all.alignment = .leading
+        all.spacing = 8
+        all.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        all.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(all)
+        window.contentView = content
+        NSLayoutConstraint.activate([
+            all.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            all.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            all.topAnchor.constraint(equalTo: content.topAnchor),
+            all.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            toolbar.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
+            split.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
+        ])
+    }
+
+    private func configureButton(_ button: NSButton, action: Selector) {
+        button.target = self
+        button.action = action
+        button.bezelStyle = .rounded
+    }
+
+    // MARK: - Rendering
+
+    func render() {
+        tabControl.selectedSegment = model.activeTab.rawValue
+        refreshSpacePopup()
+        spacePopup.isEnabled = !model.isBusy && (model.activeTab == .memories || model.activeTab == .search)
+
+        noticeLabel.stringValue = model.notice ?? ""
+        noticeLabel.isHidden = model.notice == nil
+
+        undoButton.isEnabled = model.canUndo
+        retryButton.isHidden = !model.offersRetry
+        retryButton.isEnabled = !model.isBusy
+        refreshButton.isEnabled = !model.isBusy
+
+        let rows = currentRows()
+        if rows != shownRows {
+            shownRows = rows
+            table.reloadData()
+        }
+        let ids = currentRowIDs()
+        if let sel = model.selectedId, let idx = ids.firstIndex(of: sel) {
+            if table.selectedRow != idx {
+                table.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            }
+        } else if table.selectedRow != -1 {
+            table.deselectAll(nil)
+        }
+
+        if let empty = model.emptyStateText {
+            emptyLabel.stringValue = empty
+            emptyLabel.isHidden = false
+            listScroll.isHidden = rows.isEmpty
+        } else {
+            emptyLabel.isHidden = true
+            listScroll.isHidden = rows.isEmpty
+        }
+
+        let detail = currentDetailText()
+        if detailText.string != detail {
+            detailText.string = detail
+        }
+
+        // Preserve user-typed draft in the text field whenever model.draftText matches or updates.
+        if draftField.stringValue != model.draftText {
+            draftField.stringValue = model.draftText
+        }
+
+        let showDraft = (model.activeTab == .inbox && model.selectedProposal != nil)
+            || (model.activeTab == .memories && model.selectedMemory != nil)
+        draftField.isHidden = !showDraft
+        draftField.isEditable = showDraft && !model.isBusy
+
+        renderActions()
+    }
+
+    private func renderActions() {
+        let canWrite = model.writesEnabled
+
+        if let proposal = model.selectedProposal {
+            inboxActions.isHidden = false
+            keepButton.title = proposal.sensitive ? DeskEngineMemoryWording.saveSensitiveButton : DeskEngineMemoryWording.keepButton
+            keepButton.isEnabled = canWrite
+            editKeepButton.isEnabled = canWrite && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            dropButton.isEnabled = canWrite
+        } else {
+            inboxActions.isHidden = true
+        }
+
+        if let memory = model.selectedMemory {
+            memoryActions.isHidden = false
+            saveEditButton.isEnabled = canWrite && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            pinButton.title = memory.pinned ? DeskEngineMemoryWording.unpinButton : DeskEngineMemoryWording.pinButton
+            pinButton.isEnabled = canWrite
+            allowCloudButton.title = memory.cloud ? DeskEngineMemoryWording.cloudAllowedLabel : DeskEngineMemoryWording.allowCloudButton
+            allowCloudButton.isEnabled = canWrite && !memory.cloud
+            refreshTargetSpacePopup(excluding: memory.space)
+            let hasTargetSpace = !shownTargetSpaceIds.isEmpty
+            targetSpacePopup.isEnabled = canWrite && hasTargetSpace
+            shareButton.isEnabled = canWrite && hasTargetSpace
+            moveButton.isEnabled = canWrite && hasTargetSpace
+            forgetButton.isEnabled = canWrite
+        } else {
+            memoryActions.isHidden = true
+        }
+
+        if let trash = model.selectedTrashItem {
+            trashActions.isHidden = false
+            restoreButton.isEnabled = canWrite
+            undoForgetButton.isEnabled = canWrite && trash.forgetOpId != nil
+        } else {
+            trashActions.isHidden = true
+        }
+    }
+
+    private func refreshSpacePopup() {
+        let desiredIds: [String?] = [nil] + model.spaces.map { Optional($0.id) }
+        if desiredIds != shownSpaceIds {
+            shownSpaceIds = desiredIds
+            spacePopup.removeAllItems()
+            spacePopup.addItem(withTitle: DeskEngineMemoryWording.allSpacesTitle)
+            for space in model.spaces {
+                spacePopup.addItem(withTitle: space.name)
+            }
+        }
+        if let idx = shownSpaceIds.firstIndex(of: model.selectedSpaceId) {
+            spacePopup.selectItem(at: idx)
+        }
+    }
+
+    private func refreshTargetSpacePopup(excluding currentSpaceId: String) {
+        let candidates = model.spaces.filter { $0.id != currentSpaceId }
+        let ids = candidates.map(\.id)
+        if ids != shownTargetSpaceIds {
+            shownTargetSpaceIds = ids
+            targetSpacePopup.removeAllItems()
+            for space in candidates {
+                targetSpacePopup.addItem(withTitle: space.name)
+            }
+        }
+    }
+
+    private func currentRows() -> [String] {
+        switch model.activeTab {
+        case .inbox:
+            return model.proposals.map(DeskEngineMemoryWording.proposalRow)
+        case .memories:
+            return model.memories.map(DeskEngineMemoryWording.memoryRow)
+        case .trash:
+            return model.trashItems.map(DeskEngineMemoryWording.trashRow)
+        case .search:
+            return (model.searchResult?.hits ?? []).map(DeskEngineMemoryWording.searchRow)
+        }
+    }
+
+    private func currentRowIDs() -> [String] {
+        switch model.activeTab {
+        case .inbox: return model.proposals.map(\.id)
+        case .memories: return model.memories.map(\.id)
+        case .trash: return model.trashItems.map(\.id)
+        case .search: return (model.searchResult?.hits ?? []).map(\.id)
+        }
+    }
+
+    private func currentDetailText() -> String {
+        switch model.activeTab {
+        case .inbox:
+            if let proposal = model.selectedProposal { return DeskEngineMemoryWording.proposalDetail(proposal) }
+            return model.proposals.isEmpty ? "" : DeskEngineMemoryWording.pickAnItem
+        case .memories:
+            if let memory = model.selectedMemory {
+                return DeskEngineMemoryWording.memoryDetail(memory, detail: model.selectedMemoryDetail)
+            }
+            return model.memories.isEmpty ? "" : DeskEngineMemoryWording.pickAnItem
+        case .trash:
+            if let item = model.selectedTrashItem { return DeskEngineMemoryWording.trashDetail(item) }
+            return model.trashItems.isEmpty ? "" : DeskEngineMemoryWording.pickAnItem
+        case .search:
+            if let hit = model.selectedSearchHit { return DeskEngineMemoryWording.searchDetail(hit) }
+            return (model.searchResult?.hits.isEmpty ?? true) ? "" : DeskEngineMemoryWording.pickAnItem
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc func tabChanged(_ sender: Any?) {
+        guard let tab = DeskEngineMemoryTab(rawValue: tabControl.selectedSegment) else { return }
+        Task { await model.selectTab(tab) }
+    }
+
+    @objc func spaceChanged(_ sender: Any?) {
+        let idx = spacePopup.indexOfSelectedItem
+        guard shownSpaceIds.indices.contains(idx) else { return }
+        Task { await model.selectSpace(shownSpaceIds[idx]) }
+    }
+
+    @objc func searchSubmitted(_ sender: Any?) {
+        let query = searchField.stringValue
+        Task { await model.runSearch(query: query) }
+    }
+
+    @objc func refreshPressed(_ sender: Any?) {
+        Task { await model.refresh() }
+    }
+
+    @objc func retryPressed(_ sender: Any?) {
+        Task { await model.retry() }
+    }
+
+    @objc func undoPressed(_ sender: Any?) {
+        Task { await model.undoLast() }
+    }
+
+    @objc func keepPressed(_ sender: Any?) {
+        guard let proposal = model.selectedProposal else { return }
+        Task { await model.keepProposal(id: proposal.id, explicitSave: proposal.sensitive) }
+    }
+
+    @objc func editKeepPressed(_ sender: Any?) {
+        guard let proposal = model.selectedProposal else { return }
+        let text = draftField.stringValue
+        model.setDraftText(text)
+        Task { await model.editProposal(id: proposal.id, text: text, explicitSave: proposal.sensitive) }
+    }
+
+    @objc func dropPressed(_ sender: Any?) {
+        guard let proposal = model.selectedProposal else { return }
+        Task { await model.dropProposal(id: proposal.id) }
+    }
+
+    @objc func saveEditPressed(_ sender: Any?) {
+        let text = draftField.stringValue
+        model.setDraftText(text)
+        Task { await model.correctSelectedMemory(text: text) }
+    }
+
+    @objc func pinPressed(_ sender: Any?) {
+        guard let memory = model.selectedMemory else { return }
+        Task { await model.pinSelectedMemory(!memory.pinned) }
+    }
+
+    @objc func allowCloudPressed(_ sender: Any?) {
+        Task { await model.allowCloudSelectedMemory() }
+    }
+
+    @objc func sharePressed(_ sender: Any?) {
+        let idx = targetSpacePopup.indexOfSelectedItem
+        guard shownTargetSpaceIds.indices.contains(idx) else { return }
+        Task { await model.shareSelectedMemory(spaceId: shownTargetSpaceIds[idx]) }
+    }
+
+    @objc func movePressed(_ sender: Any?) {
+        let idx = targetSpacePopup.indexOfSelectedItem
+        guard shownTargetSpaceIds.indices.contains(idx) else { return }
+        Task { await model.moveSelectedMemory(spaceId: shownTargetSpaceIds[idx]) }
+    }
+
+    @objc func forgetPressed(_ sender: Any?) {
+        Task { await model.forgetSelectedMemory() }
+    }
+
+    @objc func restorePressed(_ sender: Any?) {
+        guard let item = model.selectedTrashItem else { return }
+        Task { await model.restoreTrashedMemory(id: item.id) }
+    }
+
+    @objc func undoForgetPressed(_ sender: Any?) {
+        guard let item = model.selectedTrashItem else { return }
+        Task { await model.undoTrashedForget(item: item) }
+    }
+
+    // MARK: - Table & Draft Delegate
+
+    public func controlTextDidChange(_ obj: Notification) {
+        model.setDraftText(draftField.stringValue)
+    }
+
+    public func numberOfRows(in tableView: NSTableView) -> Int {
+        shownRows.count
+    }
+
+    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let label = NSTextField(wrappingLabelWithString: "")
+        guard shownRows.indices.contains(row) else { return label }
+        label.stringValue = shownRows[row]
+        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byTruncatingTail
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        return label
+    }
+
+    public func tableViewSelectionDidChange(_ notification: Notification) {
+        let row = table.selectedRow
+        let ids = currentRowIDs()
+        let id = ids.indices.contains(row) ? ids[row] : nil
+        guard id != model.selectedId else { return }
+        Task { await model.selectItem(id) }
+    }
+}
