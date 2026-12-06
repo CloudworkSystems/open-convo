@@ -129,13 +129,15 @@ final class DarwinSupervisor: SupervisorSystem {
             return engine.exitCode   // 3: spawned nothing
         }
 
-        // Only the pinned command line (Claude Code's, or the engine helper's
-        // under the network block), from an empty private folder; anything
-        // else spawns nothing, whoever started this supervisor.
+        // Only the pinned command line (Claude Code's, the engine helper's
+        // under the network block, or the first-run helper's), from an empty
+        // private folder; anything else spawns nothing, whoever started this
+        // supervisor. Only the first-run helper keeps the whole environment.
+        let firstRun = FirstRunHelperCommandLineRule.isPinned(binary: cliPath, arguments: cliArguments)
         let pinned = CLICommandLineRule.isPinned(cliArguments)
-            || EngineHelperCommandLineRule.isPinned(binary: cliPath, arguments: cliArguments)
+            || EngineHelperCommandLineRule.isPinned(binary: cliPath, arguments: cliArguments) || firstRun
         guard pinned, WorkingFolderRule.currentDirectoryIsPrivateEmpty(),
-              let pid = spawnCLI(path: cliPath, arguments: cliArguments) else {
+              let pid = spawnCLI(path: cliPath, arguments: cliArguments, keepsEnvironment: firstRun) else {
             engine.spawnFailed(now: monotonicMillis())
             return engine.exitCode
         }
@@ -345,9 +347,10 @@ final class DarwinSupervisor: SupervisorSystem {
     // MARK: Spawn
 
     /// Spawns the CLI as the leader of a new group with only stdin, stdout and
-    /// stderr, the environment rule applied again, every catchable signal at
-    /// its default and nothing masked.
-    private func spawnCLI(path: String, arguments: [String]) -> pid_t? {
+    /// stderr, the environment rule applied again (or, for the first-run
+    /// helper, `keepsEnvironment`, this process's environment unchanged),
+    /// every catchable signal at its default and nothing masked.
+    private func spawnCLI(path: String, arguments: [String], keepsEnvironment: Bool) -> pid_t? {
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { return nil }
         defer { posix_spawnattr_destroy(&attributes) }
@@ -370,7 +373,8 @@ final class DarwinSupervisor: SupervisorSystem {
         }
 
         let argv: [UnsafeMutablePointer<CChar>?] = ([path] + arguments).map { strdup($0) } + [nil]
-        let envp: [UnsafeMutablePointer<CChar>?] = CLIEnvironmentRule.apply(to: currentEnvironment()).map { strdup($0) } + [nil]
+        let environment = keepsEnvironment ? currentEnvironment() : CLIEnvironmentRule.apply(to: currentEnvironment())
+        let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup($0) } + [nil]
         defer {
             argv.forEach { free($0) }
             envp.forEach { free($0) }

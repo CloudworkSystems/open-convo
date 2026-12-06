@@ -83,6 +83,14 @@ chats only). Scope:
   trial passed on December 3 and 5
   ([results](docs/plans/engine-join-owner-trial.md)). Plan:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
+- First-run screens ([docs/plans/first-run-screens.md](docs/plans/first-run-screens.md),
+  owner's yes to D1 to D3 on November 30): the Desk's Setup page runs the
+  five screens. In True Convo Test they reach the engine's first-run helper
+  (contract v2, `firstRun.ask`); everywhere else they run on a pretend engine
+  with invented data. The owner's trial on November 30 passed: the
+  questions opened by themselves once, the setup check read his real tools,
+  and all four questions were answered through Gemini into the test memory.
+  In review (#338), with the finished engine join merged in on December 5.
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 

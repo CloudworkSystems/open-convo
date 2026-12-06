@@ -6,6 +6,8 @@ import { createWKHostTransport } from '../adapters/wk-host-transport';
 import { NativeParticipantConnection } from '../adapters/native-participant-port';
 import { NATIVE_PARTICIPANT_OPERATIONS } from '../adapters/native-participant-codec';
 import { NativeDictationLane } from '../adapters/native-dictation';
+import { FIRST_RUN_OPERATION } from '../adapters/native-first-run-codec';
+import { FIRST_RUN_PAGE_TIMEOUT_MS, NativeFirstRunEngine } from '../adapters/native-first-run-engine';
 import { createNativeProofRuntime, type DeskRuntime, type RuntimeLifecycle } from './runtime';
 
 const participantHostOperations = [
@@ -62,6 +64,9 @@ export async function initializeNativeProof(
   let dictationCodec: NativeProofCodec | undefined;
   let dictationClient: NativeHostClient<NativeProofRequest, NativeProofResult> | undefined;
   let dictation: NativeDictationLane | undefined;
+  let firstRunTransport: ReturnType<typeof createWKHostTransport> | undefined;
+  let firstRunCodec: NativeProofCodec | undefined;
+  let firstRunClient: NativeHostClient<NativeProofRequest, NativeProofResult> | undefined;
   const lifecycle: RuntimeLifecycle = {
     isActive: () => active,
     subscribeInvalidation(listener) {
@@ -72,6 +77,9 @@ export async function initializeNativeProof(
     revoke() {
       if (!active) return;
       active = false;
+      firstRunClient?.revoke();
+      firstRunCodec?.revoke();
+      firstRunTransport?.dispose();
       dictation?.revoke();
       dictationClient?.revoke();
       dictationCodec?.revoke();
@@ -116,9 +124,16 @@ export async function initializeNativeProof(
       return unavailable();
     }
     const capabilities = reply.result.capabilities;
-    const supportsParticipants = NATIVE_PARTICIPANT_OPERATIONS.every((name) => capabilities.operations.includes(name));
-    if (supportsParticipants && (capabilities.operations.length !== participantHostOperations.length
-      || participantHostOperations.some((name, index) => capabilities.operations[index] !== name))) {
+    // True Convo Test's first-run helper, listed last when the app wired it.
+    const supportsFirstRun = capabilities.operations.includes(FIRST_RUN_OPERATION);
+    if (supportsFirstRun && capabilities.operations[capabilities.operations.length - 1] !== FIRST_RUN_OPERATION) {
+      lifecycle.revoke();
+      return unavailable();
+    }
+    const listed = supportsFirstRun ? capabilities.operations.slice(0, -1) : capabilities.operations;
+    const supportsParticipants = NATIVE_PARTICIPANT_OPERATIONS.every((name) => listed.includes(name));
+    if (supportsParticipants && (listed.length !== participantHostOperations.length
+      || participantHostOperations.some((name, index) => listed[index] !== name))) {
       lifecycle.revoke();
       return unavailable();
     }
@@ -159,6 +174,23 @@ export async function initializeNativeProof(
         workspaceHandle: capabilities.workspaceHandle, events: environment.events, requestId,
         onRevoked: () => lifecycle.revoke() });
     }
+    let firstRun: NativeFirstRunEngine | undefined;
+    if (supportsFirstRun) {
+      // Its own client, so a minute-long room never waits behind (or blocks) a save or a participant.
+      firstRunTransport = createWKHostTransport(environment.bootstrap, environment.postMessage, environment.events);
+      const firstRunSelected = firstRunTransport;
+      const firstRunObserved: NativeHostTransport = {
+        send: (wire) => firstRunSelected.send(wire),
+        listen: (receive, revoked) => firstRunSelected.listen(receive, () => { lifecycle.revoke(); revoked(); }),
+      };
+      firstRunCodec = new NativeProofCodec(firstRunSelected.context, maxRetainedRequests);
+      firstRunClient = new NativeHostClient(firstRunObserved, firstRunCodec, {
+        ...firstRunSelected.context, maxRetainedRequests, maxWireBytes: NATIVE_PROOF_LIMITS.envelopeBytes,
+        timeoutMs: options.timeoutMs ?? FIRST_RUN_PAGE_TIMEOUT_MS,
+        operationTimeoutMs: { [FIRST_RUN_OPERATION]: options.timeoutMs ?? FIRST_RUN_PAGE_TIMEOUT_MS },
+      });
+      firstRun = new NativeFirstRunEngine({ client: firstRunClient, requestId });
+    }
     repository = new NativeProofRepository(client, capabilities.workspaceHandle, requestId, () => lifecycle.revoke(),
       { participants: supportsParticipants });
     // The Claude Code adapter's PR 4b: an off-Mac Claude entry joins the
@@ -166,7 +198,7 @@ export async function initializeNativeProof(
     // passed). Only a host with a participant lane sends one, and only True
     // Convo Test has a lane; the real app's Desk has no participants at all.
     const runtime = createNativeProofRuntime(repository, lifecycle, { createId: requestId, nativeParticipants: participants,
-      dictation, offerClaude: true, keepSavedScreen: options.keepSavedScreen, viewCarry: options.viewCarry });
+      dictation, firstRun, offerClaude: true, keepSavedScreen: options.keepSavedScreen, viewCarry: options.viewCarry });
     if (!active || !runtime.isActive()) { runtime.revoke(); return unavailable(); }
     // Availability must not delay opening saved work. Later checks are tied to
     // focus/visibility, Send, picker actions and explicit Start, never an idle page timer.

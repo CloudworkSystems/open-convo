@@ -14,6 +14,7 @@ import CalendarReader
 import CorrectionMemory
 import DeskWindowKit
 import EngineHelperAppWiring
+import FirstRunHelperClient
 import ParticipantAppWiring
 import TrueConvoIdentity
 import VoiceCursorCore
@@ -9012,6 +9013,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var claudeConversation: ClaudeConversation?
     /// The engine join (docs/plans/engine-join-runs.md): True Convo Test only; nil in the real app.
     private var engineJoin: EngineJoin?
+    // The first-run helper (docs/plans/first-run-screens.md, part 3): True
+    // Convo Test only, from its four settings; nil in the real app.
+    private var firstRunHelper: FirstRunHelperConnection?
     // The calendar reader (docs/plans/calendar-through-the-mac.md). Nothing
     // asks for calendar access until the Desk's calendar views use it.
     private lazy var calendarReader = CalendarReader(store: EventKitCalendarStore())
@@ -9108,6 +9112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          defaults: UserDefaults(suiteName: AppIdentity.current.settingsDomain) ?? .standard,
                                          log: { RunLog.write($0, $1) })
             engineJoin?.start()
+            firstRunHelper = FirstRunTestSetup.make(for: AppIdentity.current,
+                                                    defaults: UserDefaults(suiteName: AppIdentity.current.settingsDomain) ?? .standard,
+                                                    executable: Bundle.main.executableURL, log: { RunLog.write($0, $1) })
         }
         rememberCursorTarget(NSWorkspace.shared.frontmostApplication)
         workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -9315,6 +9322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         TextInjector.externalLivePreviewGuardHandler = nil
         // Section 17: a paid-usage confirmation under way is abandoned.
         onMainThread(()) { claudeConversation?.appWillQuit() }
+        firstRunHelper?.sayByeAtQuit()
         // The engine helper is told goodbye (at most 3 s); the supervisor
         // ends it if it isn't gone by then.
         engineJoin?.sayGoodbyeAtQuit()
@@ -11471,7 +11479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Step 3, PR 4b: True Convo Test gets the local-model lane (Ollama on
         // this Mac only); the real app gets none (the factory is nil). The
         // Claude Code adapter's PR 4b adds the Claude entry to that lane.
-        let session = DeskSession(paths: paths, bundle: deskBundle, info: DeskSession.hostInfo(), storage: .keychain(identity: .current),
+        let session = DeskSession(paths: paths, bundle: deskBundle, info: DeskSession.hostInfo().withFirstRun(firstRunHelper), storage: .keychain(identity: .current),
                                   recoveryCompanion: Archive.recovery,
                                   log: { RunLog.write($0, $1) },
                                   makeParticipantLane: LocalConversationLane.factory(for: AppIdentity.current, claude: claudeConversation))

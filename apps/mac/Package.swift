@@ -226,6 +226,21 @@ let package = Package(
             name: "EngineHelperTestHost",
             dependencies: ["EngineHelperClient"]
         ),
+        // The first-run helper's client (docs/engine-helper-contract-v2.md;
+        // docs/plans/first-run-screens.md, part 3): one helper process with
+        // network access, started under the participant supervisor on the
+        // first `firstRun.ask`, asked one request at a time, stopped at quit.
+        // The app makes one in True Convo Test only.
+        .target(
+            name: "FirstRunHelperClient",
+            dependencies: ["DeskHost", "ParticipantProcess", "ParticipantSupervisorCore", "TrueConvoIdentity"]
+        ),
+        .testTarget(
+            name: "FirstRunHelperClientTests",
+            dependencies: ["FirstRunHelperClient", "DeskHost", "ParticipantProcess", "ParticipantSupervisorCore", "TrueConvoIdentity"],
+            // A byte copy of the engine's shared v2 cases; a test pins its hash.
+            resources: [.copy("Fixtures/engine-helper-v2.json")]
+        ),
         .testTarget(
             name: "EngineHelperClientTests",
             dependencies: ["EngineHelperClient", "ParticipantProcess", "ParticipantSupervisorCore"],
@@ -278,7 +293,7 @@ let package = Package(
         .executableTarget(
             name: "VoiceCursorMac",
             dependencies: ["VoiceCursorCore", "CorrectionMemory", "ArchiveProtection", "DeskHost", "DeskHostWebKit", "DeskWindowKit", "TrueConvoIdentity",
-                           "ParticipantAppWiring", "CalendarReader", "EngineHelperAppWiring"]
+                           "ParticipantAppWiring", "CalendarReader", "EngineHelperAppWiring", "FirstRunHelperClient"]
         ),
         .executableTarget(
             name: "VoiceCursorPolicyCheck",

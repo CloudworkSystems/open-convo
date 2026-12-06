@@ -1,4 +1,5 @@
 import { NATIVE_PARTICIPANT_OPERATIONS, isNativeParticipantOperation, type NativeParticipantOperation } from './native-participant-codec';
+import { FIRST_RUN_OPERATION } from './native-first-run-codec';
 
 /**
  * Inert request lifecycle for a future native adapter, not a native wire protocol.
@@ -7,7 +8,7 @@ import { NATIVE_PARTICIPANT_OPERATIONS, isNativeParticipantOperation, type Nativ
  * identities are correlation data, never evidence of native authentication.
  */
 export type NativeProofOperation = 'host.capabilities' | 'workspace.read' | 'workspace.commitProof'
-  | 'dictation.bindDraft' | 'dictation.unbindDraft' | NativeParticipantOperation;
+  | 'dictation.bindDraft' | 'dictation.unbindDraft' | NativeParticipantOperation | typeof FIRST_RUN_OPERATION;
 
 export interface NativeDocumentContext {
   readonly connectionId: string;
@@ -75,8 +76,10 @@ type Entry<Result> = {
 
 const operations = new Set<NativeProofOperation>([
   'host.capabilities', 'workspace.read', 'workspace.commitProof', 'dictation.bindDraft', 'dictation.unbindDraft',
-  ...NATIVE_PARTICIPANT_OPERATIONS,
+  ...NATIVE_PARTICIPANT_OPERATIONS, FIRST_RUN_OPERATION,
 ]);
+/** Participant and first-run calls: native keeps the truth, so an uncertain one is never resent and may be evicted. */
+const neverResent = (operation: NativeProofOperation) => isNativeParticipantOperation(operation) || operation === FIRST_RUN_OPERATION;
 const positiveInteger = (value: number) => Number.isSafeInteger(value) && value > 0;
 const byteLength = (value: string) => new TextEncoder().encode(value).byteLength;
 
@@ -198,7 +201,7 @@ export class NativeHostClient<Request, Result> {
     if (!entry) return Promise.resolve({ kind: 'refused', reason: 'not-reconcilable' });
     if (entry.state !== 'unknown') return this.join(entry, signal);
     // An uncertain participant call is resolved with a fresh status request, never a resend.
-    if (isNativeParticipantOperation(entry.request.operation)) return Promise.resolve({ kind: 'refused', reason: 'not-reconcilable' });
+    if (neverResent(entry.request.operation)) return Promise.resolve({ kind: 'refused', reason: 'not-reconcilable' });
     if (signal?.aborted) return Promise.resolve({ kind: 'refused', reason: 'cancelled-before-send' });
     return this.dispatch(entry, signal);
   }
@@ -256,7 +259,7 @@ export class NativeHostClient<Request, Result> {
     const id = this.completed.values().next().value;
     if (id === undefined) return false;
     const entry = this.entries.get(id);
-    if (!entry || entry.state !== 'completed' && !(entry.state === 'unknown' && isNativeParticipantOperation(entry.request.operation))) return false;
+    if (!entry || entry.state !== 'completed' && !(entry.state === 'unknown' && neverResent(entry.request.operation))) return false;
     try { this.codec.forget?.(id); } catch { return false; }
     if (!this.active) return false;
     this.completed.delete(id);
@@ -286,7 +289,7 @@ export class NativeHostClient<Request, Result> {
       signal?.removeEventListener('abort', cancel);
       entry.state = outcome.kind === 'completed' ? 'completed' : 'unknown';
       // Native retains process truth; settled participant uncertainty must not exhaust this polling lane.
-      if (isNativeParticipantOperation(entry.request.operation)) this.completed.add(entry.request.requestId);
+      if (neverResent(entry.request.operation)) this.completed.add(entry.request.requestId);
       entry.outcome = Object.freeze(outcome);
       entry.promise = undefined;
       entry.settle = undefined;

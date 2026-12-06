@@ -5,6 +5,7 @@ import { RoadmapBoard } from './RoadmapBoard';
 import { workspaceRoadmapCards } from '../domain/recovery-roadmap';
 import { folderOptions } from '../domain/folder-paths';
 import { useDeskRuntime } from '../app/runtime';
+import { FirstRunFlowView, useFirstRun } from './FirstRun';
 
 export interface SaveStatus {
   kind: 'saved' | 'saving' | 'error' | 'memory';
@@ -86,6 +87,8 @@ export function Work({
 
 export function Data({ saveStatus, onSetup, onReadHistory }: { saveStatus: SaveStatus; onSetup: () => void; onReadHistory?: () => void }) {
   const nativeProof = useDeskRuntime().mode === 'native-proof';
+  // With the real first-run engine, Setup can send answers to the person's own AI tools.
+  const realSetup = !useFirstRun().sample;
   return (
     <div className="module-page">
       <div className="module-page-heading">
@@ -117,7 +120,7 @@ export function Data({ saveStatus, onSetup, onReadHistory }: { saveStatus: SaveS
         </div>
         <div>
           <span>Connected AI models</span>
-          <strong>None · demo replies only</strong>
+          <strong>{realSetup ? 'Setup asks the AI tools you use' : 'None · demo replies only'}</strong>
         </div>
         <div>
           <span>Learning from your records</span>
@@ -167,49 +170,11 @@ export function Setup({ onReturn }: { onReturn: () => void }) {
           to begin.
         </h2>
         <p>
-          Try the whole workspace with invented details. Your model and native connections come in
-          later build stages.
+          Find your AI tools, answer a few questions, then watch two agents talk over your first
+          question.
         </p>
       </div>
-      <div className="setup-card">
-        <span className="setup-step">01</span>
-        <div>
-          <h3>A sample workspace</h3>
-          <p>
-            Create a domain, start a session, and choose a next step. These controls work in this
-            preview.
-          </p>
-          <span className="available-label">
-            <Icon name="check" size={14} />
-            Available now
-          </span>
-        </div>
-      </div>
-      <div className="setup-card">
-        <span className="setup-step">02</span>
-        <div>
-          <h3>A model you choose</h3>
-          <p>
-            Demo responses let you try the conversation flow. No provider is connected and no AI
-            calls are made.
-          </p>
-          <span className="quiet-badge">Demo only</span>
-        </div>
-      </div>
-      <div className="setup-card">
-        <span className="setup-step">03</span>
-        <div>
-          <h3>Your native tools</h3>
-          <p>
-            Dictation is being tested separately on your Mac. This preview has no microphone, file,
-            or keychain access.
-          </p>
-          <span className="quiet-badge">Connection planned</span>
-        </div>
-      </div>
-      <button type="button" className="primary-button" onClick={onReturn}>
-        Go to Nexus <Icon name="arrow" size={18} />
-      </button>
+      <FirstRunFlowView onFinish={onReturn} />
     </div>
   );
 }

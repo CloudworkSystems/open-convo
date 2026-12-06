@@ -120,7 +120,8 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
         }
 
         let request: HostRequest
-        switch HostRequestPipeline.decode(body, acceptsParticipant: hostProtocol.acceptsParticipant) {
+        switch HostRequestPipeline.decode(body, acceptsParticipant: hostProtocol.acceptsParticipant,
+                                          acceptsFirstRun: hostProtocol.acceptsFirstRun) {
         case .refused(let refusal):
             observer?(.replied(refusal))
             replyHandler(JSONBridge.foundationObject(from: refusal.jsonValue), nil)
@@ -140,6 +141,11 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
             let response: HostResponse
             if let participantLane, request.operation.isParticipant {
                 response = await participantLane.handle(request)
+            } else if request.operation == .firstRunAsk {
+                // Section 22: straight to the first-run helper's client,
+                // never behind the workspace actor; the stale-reply check
+                // below applies as to every answer.
+                response = await hostProtocol.handleFirstRun(request)
             } else {
                 // A commit first waits for the lane's one bounded pass of
                 // the participant writes it owes (S9 ruling c); with no
