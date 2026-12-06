@@ -451,6 +451,7 @@ public enum DeskEngineMemoryWording {
     public static let keepButton = "Keep"
     public static let saveSensitiveButton = "Save Sensitive"
     public static let editKeepButton = "Edit & Keep"
+    public static let editSaveSensitiveButton = "Edit & Save Sensitive"
     public static let dropButton = "Drop"
     public static let saveEditButton = "Save Edit"
     public static let pinButton = "Pin"
@@ -710,7 +711,7 @@ public final class DeskEngineMemoryModel {
     }
 
     public func selectTab(_ tab: DeskEngineMemoryTab) async {
-        guard activeTab != tab else { return }
+        guard !isBusy, activeTab != tab else { return }
         activeTab = tab
         selectedId = nil
         selectedMemoryDetail = nil
@@ -720,7 +721,7 @@ public final class DeskEngineMemoryModel {
     }
 
     public func selectSpace(_ spaceId: String?) async {
-        guard selectedSpaceId != spaceId else { return }
+        guard !isBusy, selectedSpaceId != spaceId else { return }
         selectedSpaceId = spaceId
         if activeTab == .memories || activeTab == .search {
             selectedId = nil
@@ -774,15 +775,15 @@ public final class DeskEngineMemoryModel {
             vaultRevision = ov.vaultRevision
             spaces = ov.spaces
             counts = ov.counts
+            if ov.vaultState == .ready, let selSpace = selectedSpaceId, !ov.spaces.contains(where: { $0.id == selSpace }) {
+                selectedSpaceId = nil
+            }
             hasLoaded = true
             isStale = false
             hasVersionMismatch = false
             offersRetry = false
-            if let keepNotice {
-                notice = keepNotice
-            } else {
-                notice = ov.vaultState == .missing ? DeskEngineMemoryWording.vaultMissing : nil
-            }
+            // For `.missing`, `emptyStateText` displays `vaultMissing`, avoiding duplicate banners.
+            notice = keepNotice
         }
 
         switch activeTab {
@@ -839,6 +840,7 @@ public final class DeskEngineMemoryModel {
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 searchResult = nil
+                selectedId = nil
                 listTruncated = false
             } else {
                 switch await provider.search(query: trimmed, space: selectedSpaceId) {
@@ -847,6 +849,9 @@ public final class DeskEngineMemoryModel {
                     vaultRevision = res.vaultRevision
                     searchResult = res
                     listTruncated = res.truncated
+                    if let sel = selectedId, !res.hits.contains(where: { $0.id == sel }) {
+                        selectedId = nil
+                    }
                 case .failure(let error):
                     applyError(error, preserveDraft: preserveDraft)
                     return
@@ -860,6 +865,7 @@ public final class DeskEngineMemoryModel {
     }
 
     public func runSearch(query: String) async {
+        guard !isBusy else { return }
         searchQuery = query
         if activeTab != .search {
             activeTab = .search
@@ -1012,10 +1018,15 @@ public final class DeskEngineMemoryModel {
 
     public func restoreTrashedMemory(id: String) async {
         guard let rev = readyRevision() else { return }
+        let matchedForgetOpId = trashItems.first(where: { $0.id == id })?.forgetOpId
         await performWrite(clearDraftOnSuccess: false) {
             switch await self.provider.restore(expectedRevision: rev, memoryId: id) {
             case .success(let out):
-                // restore is not undoable in packages/memory-spaces; undoableOpIds is empty.
+                // restore is not undoable in packages/memory-spaces; undoableOpIds is empty,
+                // and any matching forgetOpId is now superseded and must not block undoStack.
+                if let matchedForgetOpId {
+                    self.undoStack.removeAll { $0 == matchedForgetOpId }
+                }
                 self.recordUndoable(out.undoableOpIds)
                 self.vaultRevision = out.vaultRevision
                 return .success(())
@@ -1043,6 +1054,13 @@ public final class DeskEngineMemoryModel {
                 self.vaultRevision = out.vaultRevision
                 self.undoStack.removeAll { $0 == out.undoneOpId }
                 return .success(())
+            case .failure(.ruleRefused):
+                // Un-undoable op (e.g. superseded by a later restore or edit): drop from stack so it never blocks earlier ops.
+                self.undoStack.removeAll { $0 == opId }
+                return .failure(.ruleRefused)
+            case .failure(.memoryNotFound):
+                self.undoStack.removeAll { $0 == opId }
+                return .failure(.memoryNotFound)
             case .failure(let err):
                 return .failure(err)
             }
@@ -1065,12 +1083,13 @@ public final class DeskEngineMemoryModel {
     private func loadMemoryDetail(id: String) async {
         switch await provider.memoryDetail(id: id) {
         case .success(let detail):
-            if selectedId == id {
+            if activeTab == .memories && selectedId == id {
                 selectedMemoryDetail = detail
             }
         case .failure(let error):
             applyError(error, preserveDraft: true)
         }
+        onChange?()
     }
 
     private func performWrite(clearDraftOnSuccess: Bool,

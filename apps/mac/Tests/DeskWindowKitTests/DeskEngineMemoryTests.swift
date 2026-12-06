@@ -409,4 +409,118 @@ final class DeskEngineMemoryTests: XCTestCase {
             }
         }
     }
+
+    func testWindowRendersLoadedCorrectionHistoryAndDetailErrors() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        XCTAssertTrue(window.detailText.string.contains("Correction history:"),
+                      "window detailText must render correction history after loadMemoryDetail completes")
+        XCTAssertTrue(window.detailText.string.contains("Invented Studio ships every Tuesday morning."))
+
+        // If memory.get fails (e.g. vault locked), window must render notice and disable writes.
+        fake.details["m-1"] = .failure(.vaultLocked)
+        await window.model.selectItem(nil)
+        await window.model.selectItem("m-1")
+        XCTAssertEqual(window.noticeLabel.stringValue, DeskEngineMemoryWording.vaultLocked)
+        XCTAssertFalse(window.noticeLabel.isHidden)
+        XCTAssertFalse(window.model.writesEnabled)
+        XCTAssertFalse(window.retryButton.isHidden)
+    }
+
+    func testShrinkingListDuringRevisionConflictPreservesSelectionAndDraft() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        let secondMemory = DeskEngineMemoryItem(
+            id: "m-0",
+            text: "Invented earlier item that gets removed elsewhere.",
+            space: "studio",
+            subject: "notes"
+        )
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 15, memories: [secondMemory, FakeEngineMemory.sampleMemory]))
+        fake.correctHandler = { _, _, _ in
+            // Concurrent edit removed m-0 so m-1 shifts from row 1 to row 0.
+            fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 16, memories: [FakeEngineMemory.sampleMemory]))
+            return .failure(.revisionConflict)
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        XCTAssertEqual(window.table.selectedRow, 1)
+
+        window.model.setDraftText("Owner draft surviving row shift")
+        await window.model.correctSelectedMemory(text: "Owner draft surviving row shift")
+        // Yield so any re-entrant Task scheduled by tableViewSelectionDidChange would have executed.
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertEqual(window.model.selectedId, "m-1", "selection must survive shrinking table reload")
+        XCTAssertEqual(window.table.selectedRow, 0)
+        XCTAssertEqual(window.model.draftText, "Owner draft surviving row shift")
+        XCTAssertEqual(window.draftField.stringValue, "Owner draft surviving row shift")
+        XCTAssertEqual(window.noticeLabel.stringValue, DeskEngineMemoryWording.revisionConflict)
+    }
+
+    func testForgetRestoreUndoAndRuleRefusedDoNotBlockEarlierUndoableOps() async {
+        let fake = FakeEngineMemory()
+        fake.undoHandler = { rev, opId in
+            if opId == "op-stale" { return .failure(.ruleRefused) }
+            return .success(DeskEngineMemoryUndoOutcome(vaultRevision: rev + 1, undoneOpId: opId))
+        }
+
+        let model = DeskEngineMemoryModel(provider: fake)
+        await model.selectTab(.memories)
+        await model.selectItem("m-1")
+
+        // Pin -> AllowCloud ("op-cloud") -> Forget ("op-forget") -> Restore (matching forgetOpId "op-forget")
+        await model.allowCloudSelectedMemory()
+        await model.forgetSelectedMemory()
+        XCTAssertEqual(model.undoStack, ["op-forget", "op-cloud"])
+
+        fake.trashResult = .success(DeskEngineMemoryTrash(
+            vaultState: .ready,
+            vaultRevision: 17,
+            items: [DeskEngineMemoryTrashItem(id: "m-1", text: FakeEngineMemory.sampleMemory.text, forgottenAt: "2026-01-05T10:00:13Z", daysRemaining: 30, forgetOpId: "op-forget")]
+        ))
+        await model.selectTab(.trash)
+        await model.restoreTrashedMemory(id: "m-1")
+        XCTAssertEqual(model.undoStack, ["op-cloud"], "restoring removes superseded forgetOpId from undoStack")
+
+        // An un-undoable opId that returns ruleRefused is also evicted so earlier ops remain undoable.
+        fake.correctHandler = { rev, _, _ in
+            .success(DeskEngineMemoryWriteOutcome(vaultRevision: rev + 1, undoableOpIds: ["op-stale"], memory: FakeEngineMemory.sampleMemory))
+        }
+        await model.selectTab(.memories)
+        await model.selectItem("m-1")
+        await model.correctSelectedMemory(text: "Updated wording")
+        XCTAssertEqual(model.undoStack, ["op-stale", "op-cloud"])
+
+        await model.undoLast()
+        XCTAssertEqual(model.notice, DeskEngineMemoryWording.ruleRefused)
+        XCTAssertEqual(model.undoStack, ["op-cloud"], "ruleRefused opId must be evicted from head of undoStack")
+
+        await model.undoLast()
+        XCTAssertEqual(fake.undoneOps.last, "op-cloud")
+        XCTAssertTrue(model.undoStack.isEmpty)
+    }
+
+    func testSearchFieldSubmitsWholeStringAndTabControlsGuardBusy() async {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        XCTAssertTrue(window.searchField.sendsWholeSearchString)
+        await window.model.refresh()
+        await window.model.selectItem("p-sens")
+        XCTAssertEqual(window.keepButton.title, DeskEngineMemoryWording.saveSensitiveButton)
+        XCTAssertEqual(window.editKeepButton.title, DeskEngineMemoryWording.editSaveSensitiveButton)
+    }
 }

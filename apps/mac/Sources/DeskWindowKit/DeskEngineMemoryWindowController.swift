@@ -52,6 +52,8 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     private var shownRows: [String] = []
     private var shownSpaceIds: [String?] = [nil]
     private var shownTargetSpaceIds: [String] = []
+    /// Suppresses re-entrant `tableViewSelectionDidChange` callbacks during programmatic `render()`.
+    private var isRendering = false
 
     public init(provider: DeskEngineMemoryProviding) {
         model = DeskEngineMemoryModel(provider: provider)
@@ -96,6 +98,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         spacePopup.action = #selector(spaceChanged(_:))
 
         searchField.placeholderString = "Search memory…"
+        searchField.sendsWholeSearchString = true
         searchField.target = self
         searchField.action = #selector(searchSubmitted(_:))
         searchField.translatesAutoresizingMaskIntoConstraints = false
@@ -165,9 +168,16 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         configureButton(shareButton, action: #selector(sharePressed(_:)))
         configureButton(moveButton, action: #selector(movePressed(_:)))
         configureButton(forgetButton, action: #selector(forgetPressed(_:)))
-        memoryActions.orientation = .horizontal
+        let memoryRow1 = NSStackView(views: [saveEditButton, pinButton, allowCloudButton, forgetButton])
+        memoryRow1.orientation = .horizontal
+        memoryRow1.spacing = 6
+        let memoryRow2 = NSStackView(views: [targetSpacePopup, shareButton, moveButton])
+        memoryRow2.orientation = .horizontal
+        memoryRow2.spacing = 6
+        memoryActions.orientation = .vertical
+        memoryActions.alignment = .leading
         memoryActions.spacing = 6
-        memoryActions.setViews([saveEditButton, pinButton, allowCloudButton, targetSpacePopup, shareButton, moveButton, forgetButton], in: .leading)
+        memoryActions.setViews([memoryRow1, memoryRow2], in: .top)
 
         configureButton(restoreButton, action: #selector(restorePressed(_:)))
         configureButton(undoForgetButton, action: #selector(undoForgetPressed(_:)))
@@ -217,9 +227,14 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     // MARK: - Rendering
 
     func render() {
+        isRendering = true
+        defer { isRendering = false }
+
         tabControl.selectedSegment = model.activeTab.rawValue
+        tabControl.isEnabled = !model.isBusy
         refreshSpacePopup()
         spacePopup.isEnabled = !model.isBusy && (model.activeTab == .memories || model.activeTab == .search)
+        searchField.isEnabled = !model.isBusy
 
         noticeLabel.stringValue = model.notice ?? ""
         noticeLabel.isHidden = model.notice == nil
@@ -276,6 +291,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         if let proposal = model.selectedProposal {
             inboxActions.isHidden = false
             keepButton.title = proposal.sensitive ? DeskEngineMemoryWording.saveSensitiveButton : DeskEngineMemoryWording.keepButton
+            editKeepButton.title = proposal.sensitive ? DeskEngineMemoryWording.editSaveSensitiveButton : DeskEngineMemoryWording.editKeepButton
             keepButton.isEnabled = canWrite
             editKeepButton.isEnabled = canWrite && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             dropButton.isEnabled = canWrite
@@ -314,9 +330,9 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         if desiredIds != shownSpaceIds {
             shownSpaceIds = desiredIds
             spacePopup.removeAllItems()
-            spacePopup.addItem(withTitle: DeskEngineMemoryWording.allSpacesTitle)
+            spacePopup.menu?.addItem(NSMenuItem(title: DeskEngineMemoryWording.allSpacesTitle, action: nil, keyEquivalent: ""))
             for space in model.spaces {
-                spacePopup.addItem(withTitle: space.name)
+                spacePopup.menu?.addItem(NSMenuItem(title: space.name, action: nil, keyEquivalent: ""))
             }
         }
         if let idx = shownSpaceIds.firstIndex(of: model.selectedSpaceId) {
@@ -331,7 +347,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
             shownTargetSpaceIds = ids
             targetSpacePopup.removeAllItems()
             for space in candidates {
-                targetSpacePopup.addItem(withTitle: space.name)
+                targetSpacePopup.menu?.addItem(NSMenuItem(title: space.name, action: nil, keyEquivalent: ""))
             }
         }
     }
@@ -486,6 +502,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     }
 
     public func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isRendering else { return }
         let row = table.selectedRow
         let ids = currentRowIDs()
         let id = ids.indices.contains(row) ? ids[row] : nil
