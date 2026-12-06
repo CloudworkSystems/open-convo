@@ -1,0 +1,400 @@
+import CryptoKit
+import Foundation
+@testable import EngineHelperClient
+import Testing
+
+// Contract v2 Swift types, codec, settings guards, and full 48-vector replay
+// (docs/plans/engine-join-memory.md, docs/engine-helper-contract-v2.md,
+// docs/engine-helper-v2.json). Invented data only; never touches real ~/.tca.
+
+private enum CasesV2 {
+    static let docsURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("../../../../docs/engine-helper-v2.json")
+        .standardizedFileURL
+
+    static var data: Data { try! Data(contentsOf: docsURL) }
+
+    static var all: [[String: Any]] {
+        let root = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        return root["cases"] as! [[String: Any]]
+    }
+
+    static func entry(_ name: String) -> [String: Any] {
+        all.first { $0["name"] as? String == name }!
+    }
+
+    static func replyData(_ entry: [String: Any]) -> Data {
+        try! JSONSerialization.data(withJSONObject: entry["reply"]!)
+    }
+
+    static func requestId(_ entry: [String: Any]) -> String {
+        ((entry["request"] as? [String: Any])?["requestId"] as? String) ?? ""
+    }
+
+    static func operation(_ entry: [String: Any]) -> String {
+        ((entry["request"] as? [String: Any])?["operation"] as? String) ?? ""
+    }
+}
+
+private final class VectorReplayTransport: EngineHelperV2Transport, @unchecked Sendable {
+    private let queue: [[String: Any]]
+    private var cursor = 0
+    private(set) var sentRequests: [[String: Any]] = []
+
+    init(cases: [[String: Any]]) {
+        self.queue = cases
+    }
+
+    func exchange(_ requestLine: Data) async throws -> Data {
+        guard cursor < queue.count else { throw EngineHelperError.stopped }
+        let entry = queue[cursor]
+        cursor += 1
+        let trimmed = requestLine.last == 0x0A ? requestLine.dropLast() : requestLine[...]
+        let req = try JSONSerialization.jsonObject(with: Data(trimmed)) as! [String: Any]
+        sentRequests.append(req)
+        var reply = entry["reply"] as! [String: Any]
+        reply["requestId"] = req["requestId"]
+        return try JSONSerialization.data(withJSONObject: reply)
+    }
+}
+
+private struct RawLineTransport: EngineHelperV2Transport {
+    let response: Data
+    func exchange(_ requestLine: Data) async throws -> Data { response }
+}
+
+@Suite("Engine helper client v2: contract types, codec, and all 48 pinned vectors")
+struct EngineHelperMemoryContractTests {
+    @Test("docs/engine-helper-v2.json matches the pinned SHA-256 and has 48 cases")
+    func pinnedSHA256AndCount() {
+        let digest = SHA256.hash(data: CasesV2.data)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        #expect(hex == EngineHelperContractV2.pinnedVectorsSHA256)
+        #expect(CasesV2.all.count == 48)
+    }
+
+    @Test("Every one of the 48 shared v2 cases decodes cleanly and leaks no MUST-NOT-APPEAR sentinels")
+    func allFortyEightCasesDecode() throws {
+        var okCount = 0
+        var refusedCount = 0
+        var refusedReasons = Set<String>()
+
+        for entry in CasesV2.all {
+            let name = entry["name"] as! String
+            let replyBytes = CasesV2.replyData(entry)
+            let replyText = String(decoding: replyBytes, as: UTF8.self)
+            #expect(!replyText.contains("MUST-NOT-APPEAR"), "\(name)")
+
+            let replyObj = entry["reply"] as! [String: Any]
+            let outcome = replyObj["outcome"] as! String
+
+            if !(entry["request"] is [String: Any]) {
+                // Case 42: malformed raw line (requestId and operation are null in reply).
+                let head = try JSONDecoder().decode(EngineHelperReplyHead.self, from: replyBytes)
+                #expect(head.v == 2 && head.requestId == nil && head.operation == nil && head.outcome == "refused")
+                #expect(head.reason == "malformed-envelope")
+                refusedCount += 1
+                refusedReasons.insert("malformed-envelope")
+                continue
+            }
+
+            let id = CasesV2.requestId(entry)
+            let op = CasesV2.operation(entry)
+
+            if outcome == "refused" {
+                let expectedReason = replyObj["reason"] as! String
+                let result = EngineHelperCodecV2.head(replyBytes, id: id, operation: op)
+                #expect(result.failureValue == .refused(expectedReason), "\(name)")
+                #expect(EngineHelperRefusalReason(rawValue: expectedReason) != nil, "known refusal \(expectedReason)")
+                refusedCount += 1
+                refusedReasons.insert(expectedReason)
+                continue
+            }
+
+            okCount += 1
+            switch op {
+            case "hello":
+                let hello = try EngineHelperCodecV2.decode(EngineHelperHelloV2.self, replyBytes, id: id, operation: op).get()
+                #expect(hello.contractVersion == 2 && hello.operations == EngineHelperContractV2.operations, "\(name)")
+                if hello.memoryVault == .ready { #expect(hello.vaultRevision == 15) } else { #expect(hello.vaultRevision == nil) }
+            case "runs.list":
+                let list = try EngineHelperCodecV2.decode(EngineHelperRunList.self, replyBytes, id: id, operation: op).get()
+                #expect(list.runs.count == 1 && list.runs[0].runId == "invented-v2-run-1")
+            case "runs.get":
+                let detail = try EngineHelperCodecV2.decode(EngineHelperRunDetail.self, replyBytes, id: id, operation: op).get()
+                #expect(detail.run.runId == "invented-v2-run-1" && detail.events.count == 3)
+            case "bye":
+                _ = try EngineHelperCodecV2.decode(EngineHelperByeReply.self, replyBytes, id: id, operation: op).get()
+            case "memory.overview":
+                let ov = try EngineHelperCodecV2.decode(EngineHelperMemoryOverview.self, replyBytes, id: id, operation: op).get()
+                if ov.vaultStatus == .ready {
+                    #expect(ov.spaces.count == 3 && ov.counts.memories == 2 && ov.counts.inbox == 3 && ov.counts.trash == 1)
+                } else {
+                    #expect(ov.vaultStatus == .missing && ov.spaces.isEmpty && ov.counts.memories == 0)
+                }
+            case "memory.list":
+                let list = try EngineHelperCodecV2.decode(EngineHelperMemoryList.self, replyBytes, id: id, operation: op).get()
+                if name.contains("limit 1") {
+                    #expect(list.memories.count == 1 && list.truncated)
+                } else if list.vaultStatus == .ready {
+                    #expect(list.memories.count == 2 && list.memories[0].label.kind == "owner said")
+                } else {
+                    #expect(list.memories.isEmpty)
+                }
+            case "memory.get":
+                let detail = try EngineHelperCodecV2.decode(EngineHelperMemoryDetail.self, replyBytes, id: id, operation: op).get()
+                #expect(detail.memory.id == "m-0001" && detail.memory.history.count == 1)
+                #expect(detail.memory.recentUndoableOps.map(\.opId) == ["op-0003", "op-0002"])
+            case "memory.inbox":
+                let inbox = try EngineHelperCodecV2.decode(EngineHelperMemoryInbox.self, replyBytes, id: id, operation: op).get()
+                if inbox.vaultStatus == .ready {
+                    #expect(inbox.proposals.count == 3)
+                    let first = inbox.proposals[0]
+                    #expect(first.source == "room" && first.sourceId == "invented-room-1" && first.line == 4)
+                    #expect(first.sourceAt == "2026-01-04T09:15:00.000Z")
+                } else {
+                    #expect(inbox.proposals.isEmpty)
+                }
+            case "memory.trash":
+                let trash = try EngineHelperCodecV2.decode(EngineHelperMemoryTrash.self, replyBytes, id: id, operation: op).get()
+                if trash.vaultStatus == .ready {
+                    #expect(trash.items.count == 1 && trash.items[0].daysRemaining == 25 && trash.items[0].forgetOpId == "op-0008")
+                } else {
+                    #expect(trash.items.isEmpty)
+                }
+            case "memory.search":
+                let search = try EngineHelperCodecV2.decode(EngineHelperMemorySearch.self, replyBytes, id: id, operation: op).get()
+                if name.contains("confirmed memory") {
+                    #expect(!search.abstained && search.hits.count == 1 && search.hits[0].kind == .memory && search.hits[0].confirmed)
+                } else if name.contains("unconfirmed record") {
+                    #expect(!search.abstained && search.hits.count == 1 && search.hits[0].kind == .record && !search.hits[0].confirmed)
+                } else {
+                    #expect(search.abstained && search.hits.isEmpty)
+                }
+            case "memory.decide":
+                let dec = try EngineHelperCodecV2.decode(EngineHelperMemoryDecideReply.self, replyBytes, id: id, operation: op).get()
+                if name.contains("drop") {
+                    #expect(dec.undoableOpIds.isEmpty && dec.memory == nil)
+                } else if name.contains("edit") {
+                    #expect(dec.undoableOpIds.count == 2 && dec.memory != nil)
+                } else {
+                    #expect(dec.undoableOpIds.count == 1 && dec.memory?.sensitive == true)
+                }
+            case "memory.correct", "memory.share", "memory.move", "memory.allowCloud", "memory.restore":
+                let mut = try EngineHelperCodecV2.decode(EngineHelperMemoryMutationReply.self, replyBytes, id: id, operation: op).get()
+                if op == "memory.restore" {
+                    #expect(mut.undoableOpIds.isEmpty)
+                } else {
+                    #expect(mut.undoableOpIds.count == 1)
+                }
+            case "memory.forget":
+                let f = try EngineHelperCodecV2.decode(EngineHelperMemoryForgetReply.self, replyBytes, id: id, operation: op).get()
+                #expect(f.undoableOpIds.count == 1)
+            case "memory.undo":
+                let u = try EngineHelperCodecV2.decode(EngineHelperMemoryUndoReply.self, replyBytes, id: id, operation: op).get()
+                #expect(u.undoneOpId == "op-0020")
+            case "memory.pin":
+                let p = try EngineHelperCodecV2.decode(EngineHelperMemoryPinReply.self, replyBytes, id: id, operation: op).get()
+                #expect(p.memory.pinned)
+            case "memory.spaceAdd":
+                let s = try EngineHelperCodecV2.decode(EngineHelperMemorySpaceAddReply.self, replyBytes, id: id, operation: op).get()
+                #expect(s.space.id == "family-hub" && s.space.kind == .family)
+            case "memory.projectAssign":
+                let p = try EngineHelperCodecV2.decode(EngineHelperMemoryProjectAssignReply.self, replyBytes, id: id, operation: op).get()
+                #expect(p.projects["invented-home"] == "family-hub")
+            default:
+                Issue.record("Unhandled ok operation \(op) in case \(name)")
+            }
+        }
+
+        #expect(okCount == 34)
+        #expect(refusedCount == 14)
+        #expect(refusedReasons.count == 13)
+    }
+
+    @Test("Codec v2 refuses actor injection, oversize requests, wrong version, and invariant breaks")
+    func codecGuardrails() {
+        #expect(EngineHelperCodecV2.requestLine(id: "req-1", operation: "memory.forget", payload: ["actor": "person"]) == nil)
+        #expect(EngineHelperCodecV2.requestLine(id: "", operation: "hello", payload: [:]) == nil)
+        #expect(EngineHelperCodecV2.requestLine(id: "req-big", operation: "memory.correct",
+                                                payload: ["text": String(repeating: "x", count: 70_000)]) == nil)
+
+        // v1 reply rejected by v2 codec
+        let v1Line = Data(#"{"v":1,"requestId":"r1","operation":"hello","outcome":"ok"}"#.utf8)
+        #expect(EngineHelperCodecV2.head(v1Line, id: "r1", operation: "hello").failureValue == .badReply)
+
+        // Refused without reason rejected as badReply
+        let noReason = Data(#"{"v":2,"requestId":"r1","operation":"hello","outcome":"refused"}"#.utf8)
+        #expect(EngineHelperCodecV2.head(noReason, id: "r1", operation: "hello").failureValue == .badReply)
+
+        // Missing vault with non-nil revision rejected as badReply
+        let badMissing = Data(#"{"v":2,"requestId":"r1","operation":"memory.overview","outcome":"ok","vaultStatus":"missing","vaultRevision":3,"spaces":[],"projects":{},"counts":{"memories":0,"inbox":0,"trash":0,"records":0}}"#.utf8)
+        #expect(EngineHelperCodecV2.decode(EngineHelperMemoryOverview.self, badMissing, id: "r1", operation: "memory.overview").failureValue == .badReply)
+
+        // Out-of-range daysRemaining rejected as badReply
+        let badTrash = Data(#"{"v":2,"requestId":"r1","operation":"memory.trash","outcome":"ok","vaultStatus":"ready","vaultRevision":1,"items":[{"id":"m-1","text":"x","forgottenAt":"2026-01-01T00:00:00Z","daysRemaining":45,"forgetOpId":null}],"truncated":false}"#.utf8)
+        #expect(EngineHelperCodecV2.decode(EngineHelperMemoryTrash.self, badTrash, id: "r1", operation: "memory.trash").failureValue == .badReply)
+    }
+
+    @Test("Typed EngineHelperMemoryClient drives all 21 operations end-to-end against vector replies")
+    func clientFullLifecycleReplay() async throws {
+        let sequenceNames = [
+            "hello, sample logbook and ready vault",
+            "runs.list under v2",
+            "runs.get under v2 (no MUST-NOT-APPEAR payloads)",
+            "memory.overview, ready sample vault",
+            "memory.list, ready sample vault",
+            "memory.get, ready memory with history and recentUndoableOps",
+            "memory.inbox, ready sample vault",
+            "memory.trash, ready sample vault with daysRemaining and forgetOpId",
+            "memory.search, confirmed memory hit in space studio",
+            "memory.decide, keep sensitive proposal with save: true",
+            "memory.decide, edit proposal returns newest-first undoableOpIds",
+            "memory.decide, drop proposal returns empty undoableOpIds",
+            "memory.correct, updates memory text and history",
+            "memory.pin, pins memory",
+            "memory.share, shares one memory with workshop",
+            "memory.move, moves memory to workshop/workflow",
+            "memory.allowCloud, enables cloud on one memory",
+            "memory.undo, reverses allowCloud op",
+            "memory.forget, moves memory to Trash",
+            "memory.restore, restores memory from Trash with empty undoableOpIds",
+            "memory.spaceAdd, adds a family space",
+            "memory.projectAssign, maps project to family-hub",
+            "bye under v2",
+        ]
+        let transport = VectorReplayTransport(cases: sequenceNames.map(CasesV2.entry))
+        let client = EngineHelperMemoryClient(transport: transport)
+
+        let hello = try await client.hello()
+        #expect(hello.contractVersion == 2 && hello.memoryVault == .ready && hello.vaultRevision == 15)
+        let runs = try await client.listRuns(limit: 50)
+        #expect(runs.runs.count == 1)
+        let runDetail = try await client.run(id: "invented-v2-run-1")
+        #expect(runDetail.run.runId == "invented-v2-run-1")
+        let overview = try await client.overview()
+        #expect(overview.counts.inbox == 3)
+        let list = try await client.listMemories()
+        #expect(list.memories.count == 2)
+        let detail = try await client.getMemory(id: "m-0001")
+        #expect(detail.memory.history.count == 1)
+        let inbox = try await client.inbox()
+        #expect(inbox.proposals[0].sourceAt == "2026-01-04T09:15:00.000Z")
+        let trash = try await client.trash()
+        #expect(trash.items[0].daysRemaining == 25)
+        let search = try await client.search(query: "Tuesday", space: "studio", limit: 10)
+        #expect(search.hits.count == 1 && search.hits[0].confirmed)
+        let kept = try await client.decide(expectedRevision: 15, proposalId: "m-0004", action: .keep, save: true)
+        #expect(kept.vaultRevision == 16)
+        let edited = try await client.decide(expectedRevision: 16, proposalId: "m-0005", action: .edit, text: "Invented Studio uses warm slate headers.")
+        #expect(edited.undoableOpIds.count == 2)
+        let dropped = try await client.decide(expectedRevision: 17, proposalId: "m-0006", action: .drop)
+        #expect(dropped.memory == nil && dropped.undoableOpIds.isEmpty)
+        let corrected = try await client.correct(expectedRevision: 18, memoryId: "m-0002", text: "Invented Studio prefers short numbered checklists.")
+        #expect(corrected.vaultRevision == 19)
+        let pinned = try await client.pin(expectedRevision: 19, memoryId: "m-0002", pinned: true)
+        #expect(pinned.memory.pinned)
+        let shared = try await client.share(expectedRevision: 20, memoryId: "m-0002", spaceId: "workshop")
+        #expect(shared.vaultRevision == 21)
+        let moved = try await client.move(expectedRevision: 21, memoryId: "m-0002", spaceId: "workshop", subject: "workflow")
+        #expect(moved.vaultRevision == 22)
+        let cloud = try await client.allowCloud(expectedRevision: 22, memoryId: "m-0002")
+        #expect(cloud.memory.cloud)
+        let undone = try await client.undo(expectedRevision: 23, opId: "op-0020")
+        #expect(undone.undoneOpId == "op-0020")
+        let forgotten = try await client.forget(expectedRevision: 24, memoryId: "m-0002")
+        #expect(forgotten.undoableOpIds.count == 1)
+        let restored = try await client.restore(expectedRevision: 25, memoryId: "m-0003")
+        #expect(restored.undoableOpIds.isEmpty)
+        let added = try await client.addSpace(expectedRevision: 26, id: "family-hub", name: "Invented Family", kind: .family)
+        #expect(added.space.id == "family-hub")
+        let assigned = try await client.assignProject(expectedRevision: 27, project: "invented-home", spaceId: "family-hub")
+        #expect(assigned.projects["invented-home"] == "family-hub")
+        _ = try await client.bye()
+
+        // Verify every request sent v: 2 and never included an `actor` key.
+        #expect(transport.sentRequests.count == sequenceNames.count)
+        for req in transport.sentRequests {
+            #expect(req["v"] as? Int == 2)
+            let payload = req["payload"] as! [String: Any]
+            #expect(!payload.keys.contains("actor"))
+        }
+    }
+
+    @Test("hello rejects mismatched contractVersion or missing operations")
+    func helloRejectsContractMismatch() async {
+        let wrongVer = Data(#"{"v":2,"requestId":"id-1","operation":"hello","outcome":"ok","name":"helper","helperVersion":"0.1.0","contractVersion":3,"operations":["hello","bye"],"logbook":"ready","memoryVault":"ready","vaultRevision":0}"#.utf8)
+        let client1 = EngineHelperMemoryClient(transport: RawLineTransport(response: wrongVer), idGenerator: { "id-1" })
+        await #expect(throws: EngineHelperError.badReply) {
+            _ = try await client1.hello()
+        }
+
+        let shortOps = Data(#"{"v":2,"requestId":"id-2","operation":"hello","outcome":"ok","name":"helper","helperVersion":"0.1.0","contractVersion":2,"operations":["hello","bye"],"logbook":"ready","memoryVault":"ready","vaultRevision":0}"#.utf8)
+        let client2 = EngineHelperMemoryClient(transport: RawLineTransport(response: shortOps), idGenerator: { "id-2" })
+        await #expect(throws: EngineHelperError.badReply) {
+            _ = try await client2.hello()
+        }
+    }
+}
+
+@Suite("Engine helper memory settings: real-vault prefix, symlink, and keychain refusals")
+struct EngineHelperMemorySettingsTests {
+    @Test("Unset paths return .notSet so Runs keeps working in v1")
+    func unsetPaths() {
+        #expect(EngineHelperMemorySettings(vaultDir: "", memoryDbPath: "/invented/memory.db").refusal() == .notSet)
+        #expect(EngineHelperMemorySettings(vaultDir: "   ", memoryDbPath: "/invented/memory.db").refusal() == .notSet)
+        #expect(EngineHelperMemorySettings(vaultDir: "/invented/vault", memoryDbPath: "").refusal() == .notSet)
+    }
+
+    @Test("Real vault (exact, nested non-existent subdir, symlink, .. traversal), real memory.db, and real keychain are refused")
+    func realVaultAndKeychainRefusals() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("invented-mem-settings-\(UUID().uuidString.lowercased())")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let realRoot = root.appendingPathComponent("real-tca")
+        let realVault = realRoot.appendingPathComponent("memory-vault")
+        let realDb = realRoot.appendingPathComponent("memory.db")
+        try FileManager.default.createDirectory(at: realVault, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: realDb.path, contents: Data())
+
+        let vaultLink = root.appendingPathComponent("link-to-real-vault")
+        try FileManager.default.createSymbolicLink(at: vaultLink, withDestinationURL: realVault)
+        let dbLink = root.appendingPathComponent("link-to-real-db")
+        try FileManager.default.createSymbolicLink(at: dbLink, withDestinationURL: realDb)
+
+        let testVault = root.appendingPathComponent("real-tca/memory-vault-test")
+        let testDb = root.appendingPathComponent("test/memory.db")
+
+        func check(_ vault: String, _ db: String, keys: EngineHelperKeysMode = .testKeychain) -> EngineHelperMemorySettingsRefusal? {
+            EngineHelperMemorySettings(vaultDir: vault, memoryDbPath: db, keysMode: keys)
+                .refusal(realVaultDir: realVault.path, realMemoryDbPath: realDb.path)
+        }
+
+        // Exact real vault, direct subdir, deep non-existent subdir, symlink, symlink+subdir, .. traversal
+        #expect(check(realVault.path, testDb.path) == .refusedRealVault)
+        #expect(check(realVault.path + "/", testDb.path) == .refusedRealVault)
+        #expect(check(realVault.appendingPathComponent("child").path, testDb.path) == .refusedRealVault)
+        #expect(check(realVault.appendingPathComponent("deep/nested/missing").path, testDb.path) == .refusedRealVault)
+        #expect(check(vaultLink.path, testDb.path) == .refusedRealVault)
+        #expect(check(vaultLink.appendingPathComponent("nested/missing").path, testDb.path) == .refusedRealVault)
+        #expect(check(realRoot.path + "/../real-tca/memory-vault", testDb.path) == .refusedRealVault)
+        #expect(check(testVault.path, realVault.appendingPathComponent("memory.db").path) == .refusedRealVault)
+
+        // Exact real memory.db and symlink
+        #expect(check(testVault.path, realDb.path) == .refusedRealMemoryDb)
+        #expect(check(testVault.path, dbLink.path) == .refusedRealMemoryDb)
+
+        // Real keychain refused in Test mode
+        #expect(check(testVault.path, testDb.path, keys: .keychain) == .refusedRealKeychain)
+
+        // Relative paths refused
+        #expect(check("relative/vault", testDb.path) == .invalidPath)
+        #expect(check(testVault.path, "relative/memory.db") == .invalidPath)
+
+        // Sibling prefix (`memory-vault-test`) and isolated test DB with test-keychain are allowed!
+        #expect(check(testVault.path, testDb.path, keys: .testKeychain) == nil)
+        #expect(check(testVault.path, testDb.path, keys: .memory) == nil)
+    }
+}
