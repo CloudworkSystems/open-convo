@@ -213,12 +213,18 @@ struct EngineHelperMemoryContractTests {
         #expect(refusedReasons.count == 13)
     }
 
-    @Test("Codec v2 refuses actor injection, oversize requests, wrong version, and invariant breaks")
+    @Test("Codec v2 refuses actor injection, oversize requests/replies, UTF-16 > 128 id, wrong version, and invariant breaks")
     func codecGuardrails() {
         #expect(EngineHelperCodecV2.requestLine(id: "req-1", operation: "memory.forget", payload: ["actor": "person"]) == nil)
         #expect(EngineHelperCodecV2.requestLine(id: "", operation: "hello", payload: [:]) == nil)
+        // 128 astral emoji graphemes = 256 UTF-16 code units (> JS requestId.length 128).
+        #expect(EngineHelperCodecV2.requestLine(id: String(repeating: "😀", count: 128), operation: "hello", payload: [:]) == nil)
         #expect(EngineHelperCodecV2.requestLine(id: "req-big", operation: "memory.correct",
                                                 payload: ["text": String(repeating: "x", count: 70_000)]) == nil)
+
+        // Reply line over maxReplyBytes rejected as badReply
+        let oversizeReply = Data(repeating: 0x20, count: EngineHelperContractV2.maxReplyBytes + 1)
+        #expect(EngineHelperCodecV2.head(oversizeReply, id: "r1", operation: "hello").failureValue == .badReply)
 
         // v1 reply rejected by v2 codec
         let v1Line = Data(#"{"v":1,"requestId":"r1","operation":"hello","outcome":"ok"}"#.utf8)
@@ -228,13 +234,27 @@ struct EngineHelperMemoryContractTests {
         let noReason = Data(#"{"v":2,"requestId":"r1","operation":"hello","outcome":"refused"}"#.utf8)
         #expect(EngineHelperCodecV2.head(noReason, id: "r1", operation: "hello").failureValue == .badReply)
 
-        // Missing vault with non-nil revision rejected as badReply
+        // Missing vault with non-nil revision or non-empty list rejected as badReply
         let badMissing = Data(#"{"v":2,"requestId":"r1","operation":"memory.overview","outcome":"ok","vaultStatus":"missing","vaultRevision":3,"spaces":[],"projects":{},"counts":{"memories":0,"inbox":0,"trash":0,"records":0}}"#.utf8)
         #expect(EngineHelperCodecV2.decode(EngineHelperMemoryOverview.self, badMissing, id: "r1", operation: "memory.overview").failureValue == .badReply)
+
+        let badMissingOverviewNonEmpty = Data(#"{"v":2,"requestId":"r1","operation":"memory.overview","outcome":"ok","vaultStatus":"missing","vaultRevision":null,"spaces":[{"id":"personal","name":"Personal","kind":"personal"}],"projects":{},"counts":{"memories":0,"inbox":0,"trash":0,"records":0}}"#.utf8)
+        #expect(EngineHelperCodecV2.decode(EngineHelperMemoryOverview.self, badMissingOverviewNonEmpty, id: "r1", operation: "memory.overview").failureValue == .badReply)
+
+        // Negative vaultRevision on write reply rejected as badReply
+        let badNegRev = Data(#"{"v":2,"requestId":"r1","operation":"memory.undo","outcome":"ok","vaultRevision":-1,"undoneOpId":"op-1"}"#.utf8)
+        #expect(EngineHelperCodecV2.decode(EngineHelperMemoryUndoReply.self, badNegRev, id: "r1", operation: "memory.undo").failureValue == .badReply)
 
         // Out-of-range daysRemaining rejected as badReply
         let badTrash = Data(#"{"v":2,"requestId":"r1","operation":"memory.trash","outcome":"ok","vaultStatus":"ready","vaultRevision":1,"items":[{"id":"m-1","text":"x","forgottenAt":"2026-01-01T00:00:00Z","daysRemaining":45,"forgetOpId":null}],"truncated":false}"#.utf8)
         #expect(EngineHelperCodecV2.decode(EngineHelperMemoryTrash.self, badTrash, id: "r1", operation: "memory.trash").failureValue == .badReply)
+
+        // Every refusal reason has plain English words, and unknown reasons fall back cleanly.
+        for reason in EngineHelperRefusalReason.allCases {
+            #expect(!reason.plainWords.isEmpty)
+            #expect(EngineHelperRefusalReason.plainWords(for: reason.rawValue) == reason.plainWords)
+        }
+        #expect(EngineHelperRefusalReason.plainWords(for: "future-reason") == "The engine refused that request.")
     }
 
     @Test("Typed EngineHelperMemoryClient drives all 21 operations end-to-end against vector replies")
@@ -322,10 +342,11 @@ struct EngineHelperMemoryContractTests {
         }
     }
 
-    @Test("hello rejects mismatched contractVersion or missing operations")
-    func helloRejectsContractMismatch() async {
+    @Test("handshake preserves mismatched contractVersion and rejects missing operations")
+    func helloRejectsContractMismatch() async throws {
         let wrongVer = Data(#"{"v":2,"requestId":"id-1","operation":"hello","outcome":"ok","name":"helper","helperVersion":"0.1.0","contractVersion":3,"operations":["hello","bye"],"logbook":"ready","memoryVault":"ready","vaultRevision":0}"#.utf8)
         let client1 = EngineHelperMemoryClient(transport: RawLineTransport(response: wrongVer), idGenerator: { "id-1" })
+        #expect(try await client1.handshake() == .versionMismatch(seen: 3))
         await #expect(throws: EngineHelperError.badReply) {
             _ = try await client1.hello()
         }
@@ -333,7 +354,7 @@ struct EngineHelperMemoryContractTests {
         let shortOps = Data(#"{"v":2,"requestId":"id-2","operation":"hello","outcome":"ok","name":"helper","helperVersion":"0.1.0","contractVersion":2,"operations":["hello","bye"],"logbook":"ready","memoryVault":"ready","vaultRevision":0}"#.utf8)
         let client2 = EngineHelperMemoryClient(transport: RawLineTransport(response: shortOps), idGenerator: { "id-2" })
         await #expect(throws: EngineHelperError.badReply) {
-            _ = try await client2.hello()
+            _ = try await client2.handshake()
         }
     }
 }
@@ -396,5 +417,70 @@ struct EngineHelperMemorySettingsTests {
         // Sibling prefix (`memory-vault-test`) and isolated test DB with test-keychain are allowed!
         #expect(check(testVault.path, testDb.path, keys: .testKeychain) == nil)
         #expect(check(testVault.path, testDb.path, keys: .memory) == nil)
+
+        // Untrimmed whitespace or newlines are refused so raw paths match LaunchRules verbatim.
+        #expect(check(" " + testVault.path, testDb.path) == .invalidPath)
+        #expect(check(testVault.path + "\n", testDb.path) == .invalidPath)
+        #expect(check(testVault.path, testDb.path + " ") == .invalidPath)
+
+        // Symlink + `..` traversal resolves symlink FIRST, catching traversal into realVault.
+        let childDir = realVault.appendingPathComponent("existing-child")
+        try FileManager.default.createDirectory(at: childDir, withIntermediateDirectories: true)
+        let childLink = root.appendingPathComponent("link-to-child")
+        try FileManager.default.createSymbolicLink(at: childLink, withDestinationURL: childDir)
+        #expect(check(childLink.path + "/../missing-sibling", testDb.path) == .refusedRealVault)
+
+        // Symlink loops fail closed as .invalidPath.
+        let loopA = root.appendingPathComponent("loop-a")
+        let loopB = root.appendingPathComponent("loop-b")
+        try FileManager.default.createSymbolicLink(at: loopA, withDestinationURL: loopB)
+        try FileManager.default.createSymbolicLink(at: loopB, withDestinationURL: loopA)
+        #expect(check(loopA.path, testDb.path) == .invalidPath)
+    }
+
+    @Test("APFS case-insensitive variants and dangling symlinks to non-existent real vault/db are refused")
+    func apfsCaseAndDanglingSymlinkRefusals() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("invented-mem-dangling-\(UUID().uuidString.lowercased())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // Non-existent real ~/.tca directory, vault, and memory.db
+        let missingRealTca = root.appendingPathComponent("missing-tca")
+        let missingRealVault = missingRealTca.appendingPathComponent("memory-vault")
+        let missingRealDb = missingRealTca.appendingPathComponent("memory.db")
+        let testVault = root.appendingPathComponent("isolated-vault")
+        let testDb = root.appendingPathComponent("isolated.db")
+
+        func check(_ vault: String, _ db: String) -> EngineHelperMemorySettingsRefusal? {
+            EngineHelperMemorySettings(vaultDir: vault, memoryDbPath: db, keysMode: .testKeychain)
+                .refusal(realVaultDir: missingRealVault.path, realMemoryDbPath: missingRealDb.path)
+        }
+
+        // Case-insensitive variants on non-existent targets (macOS APFS guard)
+        #expect(check(missingRealTca.appendingPathComponent("MEMORY-VAULT").path, testDb.path) == .refusedRealVault)
+        #expect(check(missingRealTca.appendingPathComponent("MEMORY-VAULT/sub").path, testDb.path) == .refusedRealVault)
+        #expect(check(root.appendingPathComponent("MISSING-TCA/memory-vault").path, testDb.path) == .refusedRealVault)
+        #expect(check(testVault.path, missingRealTca.appendingPathComponent("MEMORY.DB").path) == .refusedRealMemoryDb)
+
+        // Dangling leaf symlink to non-existent real vault & real db
+        let danglingVaultLink = root.appendingPathComponent("dangling-vault-link")
+        try FileManager.default.createSymbolicLink(at: danglingVaultLink, withDestinationURL: missingRealVault)
+        let danglingDbLink = root.appendingPathComponent("dangling-db-link")
+        try FileManager.default.createSymbolicLink(at: danglingDbLink, withDestinationURL: missingRealDb)
+        #expect(check(danglingVaultLink.path, testDb.path) == .refusedRealVault)
+        #expect(check(danglingVaultLink.appendingPathComponent("sub").path, testDb.path) == .refusedRealVault)
+        #expect(check(testVault.path, danglingDbLink.path) == .refusedRealMemoryDb)
+
+        // Dangling intermediate symlink (`tca-link -> missing-tca`)
+        let danglingTcaLink = root.appendingPathComponent("dangling-tca-link")
+        try FileManager.default.createSymbolicLink(at: danglingTcaLink, withDestinationURL: missingRealTca)
+        #expect(check(danglingTcaLink.appendingPathComponent("memory-vault").path, testDb.path) == .refusedRealVault)
+        #expect(check(danglingTcaLink.appendingPathComponent("MEMORY-VAULT/deep").path, testDb.path) == .refusedRealVault)
+        #expect(check(testVault.path, danglingTcaLink.appendingPathComponent("memory.db").path) == .refusedRealMemoryDb)
+
+        // Invalid reference realVaultDir fails closed
+        #expect(EngineHelperMemorySettings(vaultDir: testVault.path, memoryDbPath: testDb.path)
+            .refusal(realVaultDir: "relative-invalid", realMemoryDbPath: missingRealDb.path) == .invalidPath)
     }
 }

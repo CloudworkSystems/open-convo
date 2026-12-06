@@ -356,7 +356,7 @@ public enum EngineHelperCodecV2 {
     /// Returns `nil` if `id` is invalid, `payload` attempts to pass `actor`,
     /// or the serialized line exceeds `EngineHelperContractV2.maxRequestBytes`.
     public static func requestLine(id: String, operation: String, payload: [String: Any]) -> Data? {
-        guard !id.isEmpty, id.count <= 128 else { return nil }
+        guard !id.isEmpty, id.utf16.count <= 128 else { return nil }
         guard !payload.keys.contains("actor") else { return nil }
         let object: [String: Any] = [
             "v": EngineHelperContractV2.version,
@@ -411,20 +411,45 @@ public enum EngineHelperCodecV2 {
             }
             return hello.vaultRevision == nil
         case let overview as EngineHelperMemoryOverview:
-            return Self.validVaultStatusAndRevision(overview.vaultStatus, overview.vaultRevision)
+            guard Self.validVaultStatusAndRevision(overview.vaultStatus, overview.vaultRevision) else { return false }
+            if overview.vaultStatus == .missing {
+                return overview.spaces.isEmpty && overview.projects.isEmpty
+                    && overview.counts.memories == 0 && overview.counts.inbox == 0
+                    && overview.counts.trash == 0 && overview.counts.records == 0
+            }
+            return true
         case let list as EngineHelperMemoryList:
-            return Self.validVaultStatusAndRevision(list.vaultStatus, list.vaultRevision)
+            guard Self.validVaultStatusAndRevision(list.vaultStatus, list.vaultRevision) else { return false }
+            if list.vaultStatus == .missing { return list.memories.isEmpty && !list.truncated }
+            return true
         case let inbox as EngineHelperMemoryInbox:
-            return Self.validVaultStatusAndRevision(inbox.vaultStatus, inbox.vaultRevision)
+            guard Self.validVaultStatusAndRevision(inbox.vaultStatus, inbox.vaultRevision) else { return false }
+            if inbox.vaultStatus == .missing { return inbox.proposals.isEmpty && !inbox.truncated }
+            return true
         case let trash as EngineHelperMemoryTrash:
             guard Self.validVaultStatusAndRevision(trash.vaultStatus, trash.vaultRevision) else { return false }
+            if trash.vaultStatus == .missing { return trash.items.isEmpty && !trash.truncated }
             return trash.items.allSatisfy { (0...30).contains($0.daysRemaining) }
         case let search as EngineHelperMemorySearch:
             guard Self.validVaultStatusAndRevision(search.vaultStatus, search.vaultRevision) else { return false }
-            if search.vaultStatus == .missing { return search.abstained && search.hits.isEmpty }
+            if search.vaultStatus == .missing { return search.abstained && search.hits.isEmpty && !search.truncated }
             return true
         case let detail as EngineHelperMemoryDetail:
             return detail.vaultRevision >= 0
+        case let decide as EngineHelperMemoryDecideReply:
+            return decide.vaultRevision >= 0
+        case let mutation as EngineHelperMemoryMutationReply:
+            return mutation.vaultRevision >= 0
+        case let forget as EngineHelperMemoryForgetReply:
+            return forget.vaultRevision >= 0
+        case let undo as EngineHelperMemoryUndoReply:
+            return undo.vaultRevision >= 0
+        case let pin as EngineHelperMemoryPinReply:
+            return pin.vaultRevision >= 0
+        case let spaceAdd as EngineHelperMemorySpaceAddReply:
+            return spaceAdd.vaultRevision >= 0
+        case let projectAssign as EngineHelperMemoryProjectAssignReply:
+            return projectAssign.vaultRevision >= 0
         default:
             return true
         }
@@ -449,9 +474,16 @@ public protocol EngineHelperV2Transport: Sendable {
     func exchange(_ requestLine: Data) async throws -> Data
 }
 
+/// Result of a Contract v2 `hello` handshake, preserving a contract version mismatch
+/// so the window can show the exact versions seen and expected.
+public enum EngineHelperV2Handshake: Equatable, Sendable {
+    case ready(EngineHelperHelloV2)
+    case versionMismatch(seen: Int)
+}
+
 /// Typed Contract v2 client covering all 21 operations over any line transport.
 /// Enforces one request at a time, strict v2 envelopes, and explicit version /
-/// capability verification on `hello()`.
+/// capability verification on `handshake()` / `hello()`.
 public actor EngineHelperMemoryClient {
     private let transport: any EngineHelperV2Transport
     private let idGenerator: @Sendable () -> String
@@ -462,13 +494,26 @@ public actor EngineHelperMemoryClient {
         self.idGenerator = idGenerator
     }
 
-    public func hello() async throws -> EngineHelperHelloV2 {
+    /// Performs `hello` and reports a `contractVersion` mismatch explicitly so callers
+    /// can show which versions were seen (docs/plans/engine-join-memory.md, "When It Goes Wrong").
+    public func handshake() async throws -> EngineHelperV2Handshake {
         let reply = try await ask(EngineHelperHelloV2.self, "hello", [:])
-        guard reply.contractVersion == EngineHelperContractV2.version,
-              Set(EngineHelperContractV2.operations).isSubset(of: Set(reply.operations)) else {
+        guard reply.contractVersion == EngineHelperContractV2.version else {
+            return .versionMismatch(seen: reply.contractVersion)
+        }
+        guard Set(EngineHelperContractV2.operations).isSubset(of: Set(reply.operations)) else {
             throw EngineHelperError.badReply
         }
-        return reply
+        return .ready(reply)
+    }
+
+    public func hello() async throws -> EngineHelperHelloV2 {
+        switch try await handshake() {
+        case .ready(let reply):
+            return reply
+        case .versionMismatch:
+            throw EngineHelperError.badReply
+        }
     }
 
     public func listRuns(limit: Int = 50) async throws -> EngineHelperRunList {

@@ -6,7 +6,7 @@ import ParticipantSupervisorCore
 public enum EngineHelperMemorySettingsRefusal: Equatable, Sendable {
     /// One or both memory paths are unset (Runs can continue in Contract v1 while Memory reads "Not set up yet").
     case notSet
-    /// One of the memory paths is relative or contains disallowed characters.
+    /// One of the memory paths is relative, has untrimmed whitespace/control chars, or has a symlink loop.
     case invalidPath
     /// A configured path resolves to the real `~/.tca/memory-vault` directory or any path inside it.
     case refusedRealVault
@@ -34,11 +34,14 @@ public enum EngineHelperMemorySettingsRefusal: Equatable, Sendable {
 /// Memory vault settings for Contract v2 (`--vault`, `--memory-db`, `--keys`).
 /// True Convo Test always uses `.testKeychain` and refuses the real vault
 /// (exact path or any subdirectory prefix) and real `memory.db`, resolving
-/// symlinks and `..` segments across all existing ancestor directories.
+/// symlinks component-by-component (including dangling symlinks and `..`
+/// after symlink expansion) and comparing case-insensitively for macOS APFS.
 public struct EngineHelperMemorySettings: Equatable, Sendable {
     public var vaultDir: String
     public var memoryDbPath: String
     public var keysMode: EngineHelperKeysMode
+
+    private static let maxSymlinkHops = 40
 
     public init(vaultDir: String, memoryDbPath: String, keysMode: EngineHelperKeysMode = .testKeychain) {
         self.vaultDir = vaultDir
@@ -49,55 +52,78 @@ public struct EngineHelperMemorySettings: Equatable, Sendable {
     public static var realVaultDir: String { NSHomeDirectory() + "/.tca/memory-vault" }
     public static var realMemoryDbPath: String { NSHomeDirectory() + "/.tca/memory.db" }
 
-    /// Resolves `path` canonically by calling `realpath` on the deepest existing
-    /// ancestor and re-appending any non-existent trailing path components.
-    /// Returns `nil` for non-absolute paths or paths containing NUL bytes.
+    /// Resolves `path` canonically component-by-component from `/`, following
+    /// existing symlinks (including dangling leaf and intermediate symlinks)
+    /// before expanding `..`, and returning `nil` on relative paths, NUL bytes,
+    /// unreadable components, or symlink loops (> 40 hops).
     public static func resolveCanonical(_ path: String) -> String? {
         guard path.hasPrefix("/"), !path.contains("\u{0}") else { return nil }
-        func real(_ p: String) -> String? {
-            guard let pointer = realpath(p, nil) else { return nil }
-            defer { free(pointer) }
-            return String(cString: pointer)
-        }
-        if let direct = real(path) { return direct }
+        var resolved: [String] = []
+        var pending: [String] = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var hops = 0
 
-        // Standardize lexically first so `..` components collapse even across
-        // non-existent leaves, then walk upward until an existing ancestor resolves.
-        var current = URL(fileURLWithPath: path).standardizedFileURL
-        var trailing: [String] = []
-        while current.path != "/" {
-            if let base = real(current.path) {
-                return append(trailing.reversed(), to: base)
+        while !pending.isEmpty {
+            let component = pending.removeFirst()
+            if component.isEmpty || component == "." { continue }
+            if component == ".." {
+                if !resolved.isEmpty { resolved.removeLast() }
+                continue
             }
-            trailing.append(current.lastPathComponent)
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path { break }
-            current = parent
+
+            let candidate = "/" + (resolved + [component]).joined(separator: "/")
+            var info = stat()
+            if lstat(candidate, &info) == 0 {
+                if (info.st_mode & S_IFMT) == S_IFLNK {
+                    hops += 1
+                    guard hops <= maxSymlinkHops else { return nil }
+                    guard let target = readSymlink(candidate), !target.isEmpty, !target.contains("\u{0}") else {
+                        return nil
+                    }
+                    let targetParts = target.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                    if target.hasPrefix("/") {
+                        resolved = []
+                    }
+                    pending.insert(contentsOf: targetParts, at: 0)
+                } else {
+                    resolved.append(component)
+                }
+            } else {
+                let err = errno
+                if err == ENOENT || err == ENOTDIR {
+                    // Non-existent trailing path component: keep lexically on top of
+                    // the already symlink-resolved ancestor.
+                    resolved.append(component)
+                } else {
+                    // Fail closed on ELOOP, EACCES, ENAMETOOLONG, etc.
+                    return nil
+                }
+            }
         }
-        if let rootBase = real("/") {
-            return append(trailing.reversed(), to: rootBase)
-        }
-        return URL(fileURLWithPath: path).standardizedFileURL.path
+
+        return resolved.isEmpty ? "/" : "/" + resolved.joined(separator: "/")
     }
 
-    private static func append(_ components: [String], to base: String) -> String {
-        var result = base
-        for component in components where !component.isEmpty && component != "/" {
-            if result == "/" {
-                result += component
-            } else {
-                result += "/" + component
-            }
-        }
-        return result
+    private static func readSymlink(_ path: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        let length = readlink(path, &buffer, Int(PATH_MAX))
+        guard length > 0, length < Int(PATH_MAX) else { return nil }
+        buffer[length] = 0
+        return String(cString: buffer)
     }
 
     /// True when `candidate` is `directory` itself or any path strictly inside `directory`.
+    /// Compares case-insensitively to prevent macOS APFS case-variant bypasses on
+    /// non-existent targets (and strictly safer on case-sensitive volumes too).
     public static func isSameOrInside(_ candidate: String, directory: String) -> Bool {
-        let normalizedDir = directory == "/" ? "/" : directory.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let normalizedCandidate = candidate == "/" ? "/" : candidate.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let normalizedDir = normalizeForComparison(directory)
+        let normalizedCandidate = normalizeForComparison(candidate)
         if normalizedDir == "/" { return normalizedCandidate.hasPrefix("/") }
         return normalizedCandidate == normalizedDir || normalizedCandidate.hasPrefix(normalizedDir + "/")
+    }
+
+    private static func normalizeForComparison(_ path: String) -> String {
+        let trimmed = path == "/" ? "/" : path.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        return trimmed.lowercased()
     }
 
     /// Returns `nil` when Contract v2 memory mode is safe to start; otherwise the refusal reason.
@@ -112,23 +138,28 @@ public struct EngineHelperMemorySettings: Equatable, Sendable {
         if !allowRealKeychain && keysMode == .keychain {
             return .refusedRealKeychain
         }
-        guard let resolvedVault = Self.resolveCanonical(trimmedVault),
+        // Fail closed if real reference paths cannot be canonicalized.
+        guard let resolvedRealVault = Self.resolveCanonical(realVaultDir),
+              let resolvedRealDb = Self.resolveCanonical(realMemoryDbPath),
+              let resolvedVault = Self.resolveCanonical(trimmedVault),
               let resolvedDb = Self.resolveCanonical(trimmedDb) else {
             return .invalidPath
         }
-        if let resolvedRealVault = Self.resolveCanonical(realVaultDir) {
-            if Self.isSameOrInside(resolvedVault, directory: resolvedRealVault)
-                || Self.isSameOrInside(resolvedDb, directory: resolvedRealVault) {
-                return .refusedRealVault
-            }
+        if Self.isSameOrInside(resolvedVault, directory: resolvedRealVault)
+            || Self.isSameOrInside(resolvedDb, directory: resolvedRealVault) {
+            return .refusedRealVault
         }
-        if let resolvedRealDb = Self.resolveCanonical(realMemoryDbPath) {
-            if resolvedDb == resolvedRealDb || resolvedVault == resolvedRealDb {
-                return .refusedRealMemoryDb
-            }
+        let realDbNorm = Self.normalizeForComparison(resolvedRealDb)
+        if Self.normalizeForComparison(resolvedDb) == realDbNorm
+            || Self.normalizeForComparison(resolvedVault) == realDbNorm {
+            return .refusedRealMemoryDb
         }
-        guard EngineHelperCommandLineRule.isValidPath(trimmedVault),
-              EngineHelperCommandLineRule.isValidPath(trimmedDb) else {
+        // Validate raw (untrimmed) strings against the supervisor launch rule so any
+        // path accepted here is guaranteed to pass EngineHelperCommandLineRule verbatim.
+        guard vaultDir == trimmedVault,
+              memoryDbPath == trimmedDb,
+              EngineHelperCommandLineRule.isValidPath(vaultDir),
+              EngineHelperCommandLineRule.isValidPath(memoryDbPath) else {
             return .invalidPath
         }
         return nil
