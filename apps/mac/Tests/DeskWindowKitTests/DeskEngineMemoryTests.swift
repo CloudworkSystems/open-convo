@@ -577,4 +577,48 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertFalse(window.shareButton.isEnabled, "Share must be disabled for a space that already has the memory")
         XCTAssertTrue(window.moveButton.isEnabled, "Move into an already-shared space stays valid")
     }
+
+    func testMoveOutOfFilteredSpaceDoesNotTriggerOrphanedDraftAndSearchClearsOrphanedDraft() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        fake.moveHandler = { _, _, _, _ in
+            // Memory moved out of the currently filtered "studio" space.
+            var moved = FakeEngineMemory.sampleMemory
+            moved.space = "workshop"
+            fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 16, memories: []))
+            return .success(DeskEngineMemoryWriteOutcome(vaultRevision: 16, undoableOpIds: ["op-move-1"], memory: moved))
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectSpace("studio")
+        await window.model.selectItem("m-1")
+        // User did not edit the draft; clicking Move removes m-1 from the "studio" filter cleanly.
+        await window.model.moveSelectedMemory(spaceId: "workshop")
+
+        XCTAssertNil(window.model.selectedId)
+        XCTAssertFalse(window.model.hasOrphanedDraft, "normal Move without user edits must not claim item was removed elsewhere")
+        XCTAssertEqual(window.model.draftText, "")
+        XCTAssertTrue(window.draftField.isHidden)
+
+        // Now verify runSearch clears an active orphaned draft and hides draftField.
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 16, memories: [FakeEngineMemory.sampleMemory]))
+        fake.correctHandler = { _, _, _ in
+            fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 17, memories: []))
+            return .failure(.revisionConflict)
+        }
+        await window.model.refresh(preserveDraft: false)
+        await window.model.selectItem("m-1")
+        window.model.setDraftText("Conflicted draft before searching")
+        await window.model.correctSelectedMemory(text: "Conflicted draft before searching")
+        XCTAssertTrue(window.model.hasOrphanedDraft)
+        XCTAssertFalse(window.draftField.isHidden)
+
+        await window.model.runSearch(query: "Tuesday")
+        XCTAssertEqual(window.model.activeTab, .search)
+        XCTAssertFalse(window.model.hasOrphanedDraft, "switching to Search via runSearch must clear hasOrphanedDraft")
+        XCTAssertTrue(window.draftField.isHidden, "Search tab must never display a stray editable draft field")
+    }
 }

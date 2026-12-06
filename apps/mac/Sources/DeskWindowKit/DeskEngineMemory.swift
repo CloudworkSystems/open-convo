@@ -800,18 +800,29 @@ public final class DeskEngineMemoryModel {
         case .inbox:
             switch await provider.inbox() {
             case .success(let res):
+                let previousText = selectedId.flatMap { id in proposals.first(where: { $0.id == id })?.text }
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
                 proposals = res.proposals
                 listTruncated = res.truncated
-                if let sel = selectedId, !proposals.contains(where: { $0.id == sel }) {
-                    selectedId = nil
-                    if preserveDraft && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        hasOrphanedDraft = true
-                    } else {
-                        draftText = ""
+                if let sel = selectedId {
+                    if proposals.contains(where: { $0.id == sel }) {
                         hasOrphanedDraft = false
+                    } else {
+                        let hadUserEdits = previousText.map { draftText != $0 } ?? true
+                        let keepOrphan = preserveDraft
+                            && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
+                        selectedId = nil
+                        if keepOrphan {
+                            hasOrphanedDraft = true
+                        } else {
+                            draftText = ""
+                            hasOrphanedDraft = false
+                        }
                     }
+                } else if !preserveDraft {
+                    hasOrphanedDraft = false
                 }
             case .failure(let error):
                 applyError(error, preserveDraft: preserveDraft)
@@ -820,6 +831,7 @@ public final class DeskEngineMemoryModel {
         case .memories:
             switch await provider.listMemories(space: selectedSpaceId) {
             case .success(let res):
+                let previousText = selectedId.flatMap { id in memories.first(where: { $0.id == id })?.text }
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
                 memories = res.memories
@@ -829,15 +841,21 @@ public final class DeskEngineMemoryModel {
                         hasOrphanedDraft = false
                         await loadMemoryDetail(id: sel)
                     } else {
+                        let hadUserEdits = previousText.map { draftText != $0 } ?? true
+                        let keepOrphan = preserveDraft
+                            && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
                         selectedId = nil
                         selectedMemoryDetail = nil
-                        if preserveDraft && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if keepOrphan {
                             hasOrphanedDraft = true
                         } else {
                             draftText = ""
                             hasOrphanedDraft = false
                         }
                     }
+                } else if !preserveDraft {
+                    hasOrphanedDraft = false
                 }
             case .failure(let error):
                 applyError(error, preserveDraft: preserveDraft)
@@ -888,6 +906,7 @@ public final class DeskEngineMemoryModel {
     public func runSearch(query: String) async {
         guard !isBusy else { return }
         searchQuery = query
+        hasOrphanedDraft = false
         if activeTab != .search {
             activeTab = .search
             selectedId = nil
@@ -1143,7 +1162,10 @@ public final class DeskEngineMemoryModel {
     }
 
     private func applyError(_ error: DeskEngineMemoryError, preserveDraft: Bool) {
-        if !preserveDraft { draftText = "" }
+        if !preserveDraft {
+            draftText = ""
+            hasOrphanedDraft = false
+        }
         switch error {
         case .notSet:
             vaultState = .unknown
