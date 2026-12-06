@@ -295,8 +295,8 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
             inboxActions.isHidden = false
             keepButton.title = proposal.sensitive ? DeskEngineMemoryWording.saveSensitiveButton : DeskEngineMemoryWording.keepButton
             editKeepButton.title = proposal.sensitive ? DeskEngineMemoryWording.editSaveSensitiveButton : DeskEngineMemoryWording.editKeepButton
-            keepButton.isEnabled = canWrite
-            editKeepButton.isEnabled = canWrite && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            keepButton.isEnabled = model.canAcceptSelectedProposal
+            editKeepButton.isEnabled = model.canAcceptSelectedProposal && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             dropButton.isEnabled = canWrite
         } else {
             inboxActions.isHidden = true
@@ -383,7 +383,9 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     private func currentDetailText() -> String {
         switch model.activeTab {
         case .inbox:
-            if let proposal = model.selectedProposal { return DeskEngineMemoryWording.proposalDetail(proposal) }
+            if let proposal = model.selectedProposal {
+                return DeskEngineMemoryWording.proposalDetail(proposal, targetsState: model.selectedProposalTargetsState)
+            }
             if model.hasOrphanedDraft { return DeskEngineMemoryWording.removedWithDraft }
             return model.proposals.isEmpty ? "" : DeskEngineMemoryWording.pickAnItem
         case .memories:

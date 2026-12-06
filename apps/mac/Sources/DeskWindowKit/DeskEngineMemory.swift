@@ -194,6 +194,7 @@ public struct DeskEngineMemoryProposal: Equatable, Sendable, Identifiable {
     public var id: String
     public var kind: String
     public var text: String
+    public var targets: [String]
     public var space: String?
     public var subject: String
     public var sensitive: Bool
@@ -208,6 +209,7 @@ public struct DeskEngineMemoryProposal: Equatable, Sendable, Identifiable {
     public init(id: String,
                 kind: String = "new",
                 text: String,
+                targets: [String] = [],
                 space: String? = nil,
                 subject: String,
                 sensitive: Bool = false,
@@ -221,6 +223,7 @@ public struct DeskEngineMemoryProposal: Equatable, Sendable, Identifiable {
         self.id = id
         self.kind = kind
         self.text = text
+        self.targets = targets
         self.space = space
         self.subject = subject
         self.sensitive = sensitive
@@ -232,6 +235,13 @@ public struct DeskEngineMemoryProposal: Equatable, Sendable, Identifiable {
         self.sourceAt = sourceAt
         self.createdAt = createdAt
     }
+}
+
+public enum DeskEngineMemoryProposalTargetsState: Equatable, Sendable {
+    case none
+    case loading
+    case loaded([DeskEngineMemoryItem], missingIds: [String])
+    case failed
 }
 
 public struct DeskEngineMemoryInbox: Equatable, Sendable {
@@ -492,9 +502,12 @@ public enum DeskEngineMemoryWording {
     }
 
     public static func proposalRow(_ proposal: DeskEngineMemoryProposal) -> String {
-        let badge = proposal.sensitive ? "[Sensitive] " : ""
+        var prefix = ""
+        if proposal.sensitive { prefix += "[Sensitive] " }
+        if proposal.kind == "correct" { prefix += "[Correction] " }
+        else if proposal.kind == "retire" { prefix += "[Retire] " }
         let whereWhen = provenanceLine(source: proposal.source, sourceId: proposal.sourceId, line: proposal.line, at: proposal.sourceAt ?? proposal.createdAt)
-        return "\(badge)\(singleLine(proposal.text))\n\(whereWhen)"
+        return "\(prefix)\(singleLine(proposal.text))\n\(whereWhen)"
     }
 
     public static func memoryRow(_ item: DeskEngineMemoryItem) -> String {
@@ -516,10 +529,30 @@ public enum DeskEngineMemoryWording {
         return "[\(tag)] \(singleLine(hit.text))\n\(provenanceLine(source: hit.source, sourceId: hit.sourceId, line: hit.line, at: hit.at))\(space)"
     }
 
-    public static func proposalDetail(_ proposal: DeskEngineMemoryProposal) -> String {
+    public static func proposalDetail(_ proposal: DeskEngineMemoryProposal,
+                                      targetsState: DeskEngineMemoryProposalTargetsState = .none) -> String {
         var lines: [String] = []
         lines.append(proposal.sensitive ? "Sensitive proposal (\(proposal.kind))" : "Proposal (\(proposal.kind))")
         lines.append("Proposed memory: \(proposal.text)")
+        if !proposal.targets.isEmpty {
+            switch targetsState {
+            case .loading:
+                lines.append("Affects saved memory: Loading affected saved memory…")
+            case .failed:
+                lines.append("Affects saved memory: Could not load affected saved memory. Press Refresh to try again.")
+            case .loaded(let items, let missingIds):
+                let total = items.count + missingIds.count
+                lines.append(total == 1 ? "Affects saved memory:" : "Affects saved memories:")
+                for item in items {
+                    lines.append("• \(item.text) (\(item.space) · \(item.subject))")
+                }
+                for missingId in missingIds {
+                    lines.append("• Saved memory \(missingId) is no longer in saved memories.")
+                }
+            case .none:
+                lines.append("Affects saved memory: \(proposal.targets.joined(separator: ", "))")
+            }
+        }
         lines.append("Exact quote: \"\(proposal.quote)\"")
         lines.append("Source: \(provenanceLine(source: proposal.source, sourceId: proposal.sourceId, line: proposal.line, at: proposal.sourceAt))")
         if !proposal.createdAt.isEmpty {
@@ -632,6 +665,7 @@ public final class DeskEngineMemoryModel {
     public private(set) var searchResult: DeskEngineMemorySearchResult? = nil
     public private(set) var selectedId: String? = nil
     public private(set) var selectedMemoryDetail: DeskEngineMemoryDetail? = nil
+    public private(set) var selectedProposalTargetsState: DeskEngineMemoryProposalTargetsState = .none
     public private(set) var listTruncated = false
     public private(set) var hasLoaded = false
     public private(set) var isStale = false
@@ -689,6 +723,15 @@ public final class DeskEngineMemoryModel {
 
     public var canUndo: Bool {
         writesEnabled && nextUndoableOpId != nil
+    }
+
+    /// True only when writes are enabled and, for correction/retirement proposals that name
+    /// target memories, the affected saved memories have been loaded for review.
+    public var canAcceptSelectedProposal: Bool {
+        guard writesEnabled, let proposal = selectedProposal else { return false }
+        if proposal.targets.isEmpty { return true }
+        if case .loaded = selectedProposalTargetsState { return true }
+        return false
     }
 
     public var selectedProposal: DeskEngineMemoryProposal? {
@@ -751,6 +794,7 @@ public final class DeskEngineMemoryModel {
         activeTab = tab
         selectedId = nil
         selectedMemoryDetail = nil
+        selectedProposalTargetsState = .none
         clearDraft()
         onChange?()
         await refresh(preserveDraft: false)
@@ -762,6 +806,7 @@ public final class DeskEngineMemoryModel {
         if activeTab == .memories || activeTab == .search {
             selectedId = nil
             selectedMemoryDetail = nil
+            selectedProposalTargetsState = .none
             clearDraft()
         }
         onChange?()
@@ -772,14 +817,20 @@ public final class DeskEngineMemoryModel {
         guard selectedId != id else { return }
         selectedId = id
         selectedMemoryDetail = nil
+        selectedProposalTargetsState = .none
         hasOrphanedDraft = false
         if let id {
             switch activeTab {
             case .inbox:
-                let loaded = proposals.first { $0.id == id }?.text ?? ""
+                let proposal = proposals.first { $0.id == id }
+                let loaded = proposal?.text ?? ""
                 draftText = loaded
                 draftBaseText = loaded
                 draftBaseRevision = vaultRevision
+                if let proposal, !proposal.targets.isEmpty {
+                    await loadProposalTargets(for: proposal)
+                    return
+                }
             case .memories:
                 let loaded = memories.first { $0.id == id }?.text ?? ""
                 draftText = loaded
@@ -860,12 +911,18 @@ public final class DeskEngineMemoryModel {
                             draftBaseText = current.text
                             draftBaseRevision = vaultRevision
                         }
+                        if current.targets.isEmpty {
+                            selectedProposalTargetsState = .none
+                        } else {
+                            await loadProposalTargets(for: current)
+                        }
                     } else {
                         let hadUserEdits = draftText != draftBaseText
                         let keepOrphan = preserveDraft
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
                         selectedId = nil
+                        selectedProposalTargetsState = .none
                         if keepOrphan {
                             hasOrphanedDraft = true
                             draftBaseRevision = nil
@@ -874,6 +931,7 @@ public final class DeskEngineMemoryModel {
                         }
                     }
                 } else if !preserveDraft {
+                    selectedProposalTargetsState = .none
                     clearDraft()
                 }
             case .failure(let error):
@@ -975,6 +1033,7 @@ public final class DeskEngineMemoryModel {
             activeTab = .search
             selectedId = nil
             selectedMemoryDetail = nil
+            selectedProposalTargetsState = .none
             clearDraft()
         } else {
             hasOrphanedDraft = false
@@ -995,7 +1054,7 @@ public final class DeskEngineMemoryModel {
     // MARK: - Human-only write actions
 
     public func keepProposal(id: String, explicitSave: Bool = false) async {
-        guard let rev = readyRevision() else { return }
+        guard let rev = readyRevision(), proposalTargetsReady(for: id) else { return }
         await performWrite(clearDraftOnSuccess: true) {
             switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .keep, text: nil, space: nil, subject: nil, save: explicitSave) {
             case .success(let out):
@@ -1011,7 +1070,7 @@ public final class DeskEngineMemoryModel {
     public func editProposal(id: String, text: String, space: String? = nil, subject: String? = nil, explicitSave: Bool = false) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let rev = (selectedId == id ? draftExpectedRevision() : readyRevision())
-        guard !trimmed.isEmpty, let rev else { return }
+        guard !trimmed.isEmpty, let rev, proposalTargetsReady(for: id) else { return }
         await performWrite(clearDraftOnSuccess: true) {
             switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .edit, text: trimmed, space: space, subject: subject, save: explicitSave) {
             case .success(let out):
@@ -1209,6 +1268,44 @@ public final class DeskEngineMemoryModel {
         }
         // `ids` arrives newest-first from the helper; prepend so `undoStack.first` is always newest.
         undoStack.insert(contentsOf: ids, at: 0)
+    }
+
+    private func proposalTargetsReady(for proposalId: String) -> Bool {
+        guard let proposal = proposals.first(where: { $0.id == proposalId }) else { return true }
+        if proposal.targets.isEmpty { return true }
+        guard activeTab == .inbox, selectedId == proposalId else { return false }
+        if case .loaded = selectedProposalTargetsState { return true }
+        return false
+    }
+
+    private func loadProposalTargets(for proposal: DeskEngineMemoryProposal) async {
+        guard !proposal.targets.isEmpty else {
+            selectedProposalTargetsState = .none
+            onChange?()
+            return
+        }
+        selectedProposalTargetsState = .loading
+        onChange?()
+
+        var loaded: [DeskEngineMemoryItem] = []
+        var missingIds: [String] = []
+        for targetId in proposal.targets {
+            switch await provider.memoryDetail(id: targetId) {
+            case .success(let detail):
+                loaded.append(detail.item)
+            case .failure(.memoryNotFound):
+                missingIds.append(targetId)
+            case .failure(let error):
+                guard activeTab == .inbox && selectedId == proposal.id else { return }
+                selectedProposalTargetsState = .failed
+                applyError(error, preserveDraft: true)
+                onChange?()
+                return
+            }
+            guard activeTab == .inbox && selectedId == proposal.id else { return }
+        }
+        selectedProposalTargetsState = .loaded(loaded, missingIds: missingIds)
+        onChange?()
     }
 
     private func loadMemoryDetail(id: String) async {

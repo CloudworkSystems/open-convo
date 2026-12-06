@@ -777,4 +777,66 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertTrue(window.model.canUndo)
         XCTAssertTrue(window.undoButton.isEnabled)
     }
+
+    func testCorrectionAndRetirementProposalsLoadAndRenderTargetsBeforeEnablingAccept() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        var decideCalls = 0
+        fake.decideHandler = { rev, _, _, _, _, _, _ in
+            decideCalls += 1
+            return .success(DeskEngineMemoryDecideOutcome(vaultRevision: rev + 1, undoableOpIds: ["op-decide"]))
+        }
+        let correctionProposal = DeskEngineMemoryProposal(
+            id: "p-corr",
+            kind: "correct",
+            text: "Invented Studio ships every Wednesday at 10am.",
+            targets: ["m-1"],
+            space: "studio",
+            subject: "releases",
+            sensitive: false,
+            proposedBy: "invented-agent",
+            quote: "We moved Invented Studio releases to Wednesday 10am.",
+            source: "room",
+            sourceId: "invented-room-1",
+            line: 9,
+            sourceAt: "2026-01-05T11:00:00Z",
+            createdAt: "2026-01-05T11:05:00Z"
+        )
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 15, proposals: [correctionProposal]))
+
+        // 1. If target lookup fails, Keep/Edit & Keep stay disabled (Drop remains available) and keepProposal is refused.
+        fake.details["m-1"] = .failure(.couldNotAnswer)
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.refresh()
+        await window.model.selectItem("p-corr")
+        XCTAssertEqual(window.model.selectedProposalTargetsState, .failed)
+        XCTAssertFalse(window.model.canAcceptSelectedProposal)
+        XCTAssertFalse(window.keepButton.isEnabled, "Keep must stay disabled when target memory failed to load")
+        XCTAssertFalse(window.editKeepButton.isEnabled)
+        XCTAssertTrue(window.dropButton.isEnabled)
+        XCTAssertTrue(window.detailText.string.contains("Could not load affected saved memory"))
+
+        await window.model.keepProposal(id: "p-corr")
+        XCTAssertEqual(decideCalls, 0, "model must refuse accepting a targeted proposal before its targets load")
+
+        // 2. Once target lookup succeeds on refresh, detail shows the affected saved memory and enables Keep/Edit & Keep.
+        fake.details["m-1"] = .success(DeskEngineMemoryDetail(
+            vaultRevision: 15,
+            item: FakeEngineMemory.sampleMemory,
+            history: [],
+            recentUndoableOps: []
+        ))
+        await window.model.refresh(preserveDraft: true)
+        XCTAssertEqual(window.model.selectedProposalTargetsState, .loaded([FakeEngineMemory.sampleMemory], missingIds: []))
+        XCTAssertTrue(window.model.canAcceptSelectedProposal)
+        XCTAssertTrue(window.keepButton.isEnabled)
+        XCTAssertTrue(window.editKeepButton.isEnabled)
+        XCTAssertTrue(window.detailText.string.contains("Affects saved memory:"))
+        XCTAssertTrue(window.detailText.string.contains(FakeEngineMemory.sampleMemory.text))
+
+        await window.model.keepProposal(id: "p-corr")
+        XCTAssertEqual(decideCalls, 1)
+    }
 }
