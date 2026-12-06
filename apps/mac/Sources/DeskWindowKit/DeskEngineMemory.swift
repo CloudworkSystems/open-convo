@@ -641,6 +641,10 @@ public final class DeskEngineMemoryModel {
     public private(set) var notice: String? = nil
     /// Draft text in the edit box; preserved across `revisionConflict` and helper crash.
     public private(set) var draftText: String = ""
+    /// Vault revision the current draft was loaded from; stays pinned across non-conflict
+    /// refreshes while the draft has unsaved edits so Save Edit never silently overwrites
+    /// concurrent changes.
+    public private(set) var draftBaseRevision: Int? = nil
     /// True when the item being edited disappeared on refresh while `draftText` is non-empty,
     /// so the window keeps the draft box visible for review and copy.
     public private(set) var hasOrphanedDraft = false
@@ -648,6 +652,7 @@ public final class DeskEngineMemoryModel {
     public private(set) var undoStack: [String] = []
     public var onChange: (@MainActor () -> Void)?
 
+    private var draftBaseText: String = ""
     private let provider: DeskEngineMemoryProviding
 
     public init(provider: DeskEngineMemoryProviding) {
@@ -722,8 +727,7 @@ public final class DeskEngineMemoryModel {
         activeTab = tab
         selectedId = nil
         selectedMemoryDetail = nil
-        draftText = ""
-        hasOrphanedDraft = false
+        clearDraft()
         onChange?()
         await refresh(preserveDraft: false)
     }
@@ -734,8 +738,7 @@ public final class DeskEngineMemoryModel {
         if activeTab == .memories || activeTab == .search {
             selectedId = nil
             selectedMemoryDetail = nil
-            draftText = ""
-            hasOrphanedDraft = false
+            clearDraft()
         }
         onChange?()
         await refresh(preserveDraft: false)
@@ -749,17 +752,23 @@ public final class DeskEngineMemoryModel {
         if let id {
             switch activeTab {
             case .inbox:
-                draftText = proposals.first { $0.id == id }?.text ?? ""
+                let loaded = proposals.first { $0.id == id }?.text ?? ""
+                draftText = loaded
+                draftBaseText = loaded
+                draftBaseRevision = vaultRevision
             case .memories:
-                draftText = memories.first { $0.id == id }?.text ?? ""
+                let loaded = memories.first { $0.id == id }?.text ?? ""
+                draftText = loaded
+                draftBaseText = loaded
+                draftBaseRevision = vaultRevision
                 onChange?()
                 await loadMemoryDetail(id: id)
                 return
             case .trash, .search:
-                draftText = ""
+                clearDraft()
             }
         } else {
-            draftText = ""
+            clearDraft()
         }
         onChange?()
     }
@@ -810,29 +819,38 @@ public final class DeskEngineMemoryModel {
             switch await provider.inbox() {
             case .success(let res):
                 commitOverview()
-                let previousText = selectedId.flatMap { id in proposals.first(where: { $0.id == id })?.text }
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
                 proposals = res.proposals
                 listTruncated = res.truncated
                 if let sel = selectedId {
-                    if proposals.contains(where: { $0.id == sel }) {
+                    if let current = proposals.first(where: { $0.id == sel }) {
                         hasOrphanedDraft = false
+                        let isDirty = draftText != draftBaseText
+                        if !preserveDraft || !isDirty {
+                            draftText = current.text
+                            draftBaseText = current.text
+                            draftBaseRevision = vaultRevision
+                        } else if keepNotice == DeskEngineMemoryWording.revisionConflict {
+                            // Owner just saw the conflict notice and latest item; rebase so an intentional retry uses the new revision.
+                            draftBaseText = current.text
+                            draftBaseRevision = vaultRevision
+                        }
                     } else {
-                        let hadUserEdits = previousText.map { draftText != $0 } ?? true
+                        let hadUserEdits = draftText != draftBaseText
                         let keepOrphan = preserveDraft
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
                         selectedId = nil
                         if keepOrphan {
                             hasOrphanedDraft = true
+                            draftBaseRevision = nil
                         } else {
-                            draftText = ""
-                            hasOrphanedDraft = false
+                            clearDraft()
                         }
                     }
                 } else if !preserveDraft {
-                    hasOrphanedDraft = false
+                    clearDraft()
                 }
             case .failure(let error):
                 applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
@@ -842,17 +860,26 @@ public final class DeskEngineMemoryModel {
             switch await provider.listMemories(space: effectiveSpaceId) {
             case .success(let res):
                 commitOverview()
-                let previousText = selectedId.flatMap { id in memories.first(where: { $0.id == id })?.text }
                 vaultState = res.vaultState
                 vaultRevision = res.vaultRevision
                 memories = res.memories
                 listTruncated = res.truncated
                 if let sel = selectedId {
-                    if memories.contains(where: { $0.id == sel }) {
+                    if let current = memories.first(where: { $0.id == sel }) {
                         hasOrphanedDraft = false
+                        let isDirty = draftText != draftBaseText
+                        if !preserveDraft || !isDirty {
+                            draftText = current.text
+                            draftBaseText = current.text
+                            draftBaseRevision = vaultRevision
+                        } else if keepNotice == DeskEngineMemoryWording.revisionConflict {
+                            // Owner just saw the conflict notice and latest item; rebase so an intentional retry uses the new revision.
+                            draftBaseText = current.text
+                            draftBaseRevision = vaultRevision
+                        }
                         await loadMemoryDetail(id: sel)
                     } else {
-                        let hadUserEdits = previousText.map { draftText != $0 } ?? true
+                        let hadUserEdits = draftText != draftBaseText
                         let keepOrphan = preserveDraft
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
@@ -860,13 +887,13 @@ public final class DeskEngineMemoryModel {
                         selectedMemoryDetail = nil
                         if keepOrphan {
                             hasOrphanedDraft = true
+                            draftBaseRevision = nil
                         } else {
-                            draftText = ""
-                            hasOrphanedDraft = false
+                            clearDraft()
                         }
                     }
                 } else if !preserveDraft {
-                    hasOrphanedDraft = false
+                    clearDraft()
                 }
             case .failure(let error):
                 applyError(error, preserveDraft: preserveDraft, markStaleOnRefreshFailure: true)
@@ -920,12 +947,13 @@ public final class DeskEngineMemoryModel {
     public func runSearch(query: String) async {
         guard !isBusy else { return }
         searchQuery = query
-        hasOrphanedDraft = false
         if activeTab != .search {
             activeTab = .search
             selectedId = nil
             selectedMemoryDetail = nil
-            draftText = ""
+            clearDraft()
+        } else {
+            hasOrphanedDraft = false
         }
         await refresh(preserveDraft: false)
     }
@@ -958,7 +986,8 @@ public final class DeskEngineMemoryModel {
 
     public func editProposal(id: String, text: String, space: String? = nil, subject: String? = nil, explicitSave: Bool = false) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let rev = readyRevision() else { return }
+        let rev = (selectedId == id ? draftExpectedRevision() : readyRevision())
+        guard !trimmed.isEmpty, let rev else { return }
         await performWrite(clearDraftOnSuccess: true) {
             switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .edit, text: trimmed, space: space, subject: subject, save: explicitSave) {
             case .success(let out):
@@ -987,13 +1016,15 @@ public final class DeskEngineMemoryModel {
 
     public func correctSelectedMemory(text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let id = selectedMemory?.id, !trimmed.isEmpty, let rev = readyRevision() else { return }
+        guard let id = selectedMemory?.id, !trimmed.isEmpty, let rev = draftExpectedRevision() else { return }
         await performWrite(clearDraftOnSuccess: false) {
             switch await self.provider.correct(expectedRevision: rev, memoryId: id, text: trimmed) {
             case .success(let out):
                 self.recordUndoable(out.undoableOpIds)
                 self.vaultRevision = out.vaultRevision
                 self.draftText = out.memory.text
+                self.draftBaseText = out.memory.text
+                self.draftBaseRevision = out.vaultRevision
                 return .success(())
             case .failure(let err):
                 return .failure(err)
@@ -1126,9 +1157,21 @@ public final class DeskEngineMemoryModel {
 
     // MARK: - Helpers
 
+    private func clearDraft() {
+        draftText = ""
+        draftBaseText = ""
+        draftBaseRevision = nil
+        hasOrphanedDraft = false
+    }
+
     private func readyRevision() -> Int? {
         guard writesEnabled, let rev = vaultRevision else { return nil }
         return rev
+    }
+
+    private func draftExpectedRevision() -> Int? {
+        guard let current = readyRevision() else { return nil }
+        return draftBaseRevision ?? current
     }
 
     private func recordUndoable(_ ids: [String]) {
@@ -1161,8 +1204,7 @@ public final class DeskEngineMemoryModel {
         case .success:
             notice = nil
             if clearDraftOnSuccess {
-                draftText = ""
-                hasOrphanedDraft = false
+                clearDraft()
             }
             await refresh(preserveDraft: !clearDraftOnSuccess)
         case .failure(.revisionConflict):
@@ -1179,8 +1221,7 @@ public final class DeskEngineMemoryModel {
                             preserveDraft: Bool,
                             markStaleOnRefreshFailure: Bool = false) {
         if !preserveDraft {
-            draftText = ""
-            hasOrphanedDraft = false
+            clearDraft()
         }
         switch error {
         case .notSet:

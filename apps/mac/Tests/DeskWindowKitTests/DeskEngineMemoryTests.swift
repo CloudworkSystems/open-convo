@@ -669,4 +669,63 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertTrue(window.model.writesEnabled)
         XCTAssertTrue(window.saveEditButton.isEnabled)
     }
+
+    func testDirtyDraftKeepsOriginalBaseRevisionAcrossRefreshesAndTriggersConflict() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        var currentRevision = 15
+        var seenRevisions: [Int] = []
+        fake.correctHandler = { expectedRevision, _, text in
+            seenRevisions.append(expectedRevision)
+            guard expectedRevision == currentRevision else {
+                return .failure(.revisionConflict)
+            }
+            currentRevision += 1
+            var updated = FakeEngineMemory.sampleMemory
+            updated.text = text
+            fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: currentRevision, memories: [updated]))
+            return .success(DeskEngineMemoryWriteOutcome(vaultRevision: currentRevision, undoableOpIds: ["op-save"], memory: updated))
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        XCTAssertEqual(window.model.vaultRevision, 15)
+        XCTAssertEqual(window.model.draftBaseRevision, 15)
+
+        // User starts editing, then another process edits m-1 to rev 16.
+        window.model.setDraftText("Owner draft based on rev 15")
+        currentRevision = 16
+        var externalEdit = FakeEngineMemory.sampleMemory
+        externalEdit.text = "External edit written at rev 16."
+        fake.overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready,
+            vaultRevision: 16,
+            spaces: FakeEngineMemory.spaces,
+            counts: DeskEngineMemoryCounts(memories: 1, inbox: 2, trash: 1, records: 7)
+        ))
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 16, memories: [externalEdit]))
+
+        // Manual refresh reloads rev 16, keeps the user's draft, and keeps draftBaseRevision pinned to 15.
+        await window.model.refresh(preserveDraft: true)
+        XCTAssertEqual(window.model.vaultRevision, 16)
+        XCTAssertEqual(window.model.draftBaseRevision, 15, "dirty draft must stay tied to its original base revision across refreshes")
+        XCTAssertEqual(window.model.draftText, "Owner draft based on rev 15")
+
+        // First Save Edit sends expectedRevision 15 -> triggers revisionConflict instead of silently overwriting rev 16.
+        await window.model.correctSelectedMemory(text: "Owner draft based on rev 15")
+        XCTAssertEqual(seenRevisions, [15])
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.revisionConflict)
+        XCTAssertEqual(window.model.draftText, "Owner draft based on rev 15")
+        XCTAssertEqual(window.model.draftBaseRevision, 16, "after conflict banner is shown, draft rebases for intentional retry")
+
+        // Second intentional Save Edit sends expectedRevision 16 -> succeeds cleanly at rev 17.
+        await window.model.correctSelectedMemory(text: "Owner draft based on rev 15")
+        XCTAssertEqual(seenRevisions, [15, 16])
+        XCTAssertEqual(window.model.vaultRevision, 17)
+        XCTAssertEqual(window.model.draftBaseRevision, 17)
+        XCTAssertNil(window.model.notice)
+    }
 }
