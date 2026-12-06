@@ -728,4 +728,53 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertEqual(window.model.draftBaseRevision, 17)
         XCTAssertNil(window.model.notice)
     }
+
+    func testFreshWindowExposesLoadedUndoableOpsAndFallsThroughOnRuleRefused() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        fake.details["m-1"] = .success(DeskEngineMemoryDetail(
+            vaultRevision: 15,
+            item: FakeEngineMemory.sampleMemory,
+            history: [],
+            recentUndoableOps: [
+                DeskEngineMemoryUndoOp(opId: "op-superseded", type: "correct", at: "2026-01-05T10:00:08Z"),
+                DeskEngineMemoryUndoOp(opId: "op-prior-session", type: "correct", at: "2026-01-05T10:00:06Z"),
+            ]
+        ))
+        fake.undoHandler = { rev, opId in
+            if opId == "op-superseded" { return .failure(.ruleRefused) }
+            return .success(DeskEngineMemoryUndoOutcome(vaultRevision: rev + 1, undoneOpId: opId))
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        // No mutations have been performed in this window session yet.
+        XCTAssertTrue(window.model.undoStack.isEmpty)
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+
+        XCTAssertTrue(window.model.canUndo, "loaded recentUndoableOps must enable Undo on a freshly opened window")
+        XCTAssertTrue(window.undoButton.isEnabled)
+        XCTAssertEqual(window.model.nextUndoableOpId, "op-superseded")
+
+        // If newest loaded op returns ruleRefused, it is skipped so earlier loaded op remains undoable.
+        await window.model.undoLast()
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.ruleRefused)
+        XCTAssertEqual(window.model.nextUndoableOpId, "op-prior-session")
+        XCTAssertTrue(window.model.canUndo)
+
+        await window.model.undoLast()
+        XCTAssertEqual(fake.undoneOps.last, "op-prior-session")
+        XCTAssertNil(window.model.nextUndoableOpId)
+        XCTAssertFalse(window.model.canUndo)
+        XCTAssertFalse(window.undoButton.isEnabled)
+
+        // Freshly opened Trash selection also exposes its loaded forgetOpId via Undo.
+        await window.model.selectTab(.trash)
+        await window.model.selectItem("m-trash")
+        XCTAssertEqual(window.model.nextUndoableOpId, "op-8")
+        XCTAssertTrue(window.model.canUndo)
+        XCTAssertTrue(window.undoButton.isEnabled)
+    }
 }

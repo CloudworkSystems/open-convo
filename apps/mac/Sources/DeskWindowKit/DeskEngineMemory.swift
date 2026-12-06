@@ -653,6 +653,8 @@ public final class DeskEngineMemoryModel {
     public var onChange: (@MainActor () -> Void)?
 
     private var draftBaseText: String = ""
+    /// Op IDs already undone, superseded by restore, or refused as non-undoable so loaded lists never offer them again.
+    private var unavailableUndoOpIds: Set<String> = []
     private let provider: DeskEngineMemoryProviding
 
     public init(provider: DeskEngineMemoryProviding) {
@@ -663,8 +665,30 @@ public final class DeskEngineMemoryModel {
         vaultState == .ready && vaultRevision != nil && !isStale && !isBusy && !hasVersionMismatch
     }
 
+    /// The next op ID that `undoLast()` will undo: prefers this session's newest mutation
+    /// (`undoStack`), and falls back to undoable ops already loaded for the selected memory
+    /// or trashed item so changes made before this window opened can still be undone.
+    public var nextUndoableOpId: String? {
+        if let opId = undoStack.first(where: { !unavailableUndoOpIds.contains($0) }) {
+            return opId
+        }
+        if let selected = selectedMemory {
+            if let detail = selectedMemoryDetail, detail.item.id == selected.id {
+                if let opId = detail.recentUndoableOps.first(where: { !unavailableUndoOpIds.contains($0.opId) })?.opId {
+                    return opId
+                }
+            } else if let opId = selected.latestUndoableOpId, !unavailableUndoOpIds.contains(opId) {
+                return opId
+            }
+        }
+        if let opId = selectedTrashItem?.forgetOpId, !unavailableUndoOpIds.contains(opId) {
+            return opId
+        }
+        return nil
+    }
+
     public var canUndo: Bool {
-        writesEnabled && !undoStack.isEmpty
+        writesEnabled && nextUndoableOpId != nil
     }
 
     public var selectedProposal: DeskEngineMemoryProposal? {
@@ -1113,6 +1137,7 @@ public final class DeskEngineMemoryModel {
                 // restore is not undoable in packages/memory-spaces; undoableOpIds is empty,
                 // and any matching forgetOpId is now superseded and must not block undoStack.
                 if let matchedForgetOpId {
+                    self.unavailableUndoOpIds.insert(matchedForgetOpId)
                     self.undoStack.removeAll { $0 == matchedForgetOpId }
                 }
                 self.recordUndoable(out.undoableOpIds)
@@ -1130,7 +1155,7 @@ public final class DeskEngineMemoryModel {
     }
 
     public func undoLast() async {
-        guard let opId = undoStack.first else { return }
+        guard let opId = nextUndoableOpId else { return }
         await undo(opId: opId)
     }
 
@@ -1140,13 +1165,16 @@ public final class DeskEngineMemoryModel {
             switch await self.provider.undo(expectedRevision: rev, opId: opId) {
             case .success(let out):
                 self.vaultRevision = out.vaultRevision
+                self.unavailableUndoOpIds.insert(out.undoneOpId)
                 self.undoStack.removeAll { $0 == out.undoneOpId }
                 return .success(())
             case .failure(.ruleRefused):
-                // Un-undoable op (e.g. superseded by a later restore or edit): drop from stack so it never blocks earlier ops.
+                // Un-undoable op (e.g. superseded by a later restore or edit): mark unavailable so it never blocks earlier ops.
+                self.unavailableUndoOpIds.insert(opId)
                 self.undoStack.removeAll { $0 == opId }
                 return .failure(.ruleRefused)
             case .failure(.memoryNotFound):
+                self.unavailableUndoOpIds.insert(opId)
                 self.undoStack.removeAll { $0 == opId }
                 return .failure(.memoryNotFound)
             case .failure(let err):
@@ -1176,6 +1204,9 @@ public final class DeskEngineMemoryModel {
 
     private func recordUndoable(_ ids: [String]) {
         guard !ids.isEmpty else { return }
+        for id in ids {
+            unavailableUndoOpIds.remove(id)
+        }
         // `ids` arrives newest-first from the helper; prepend so `undoStack.first` is always newest.
         undoStack.insert(contentsOf: ids, at: 0)
     }
