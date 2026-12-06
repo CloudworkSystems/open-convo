@@ -699,6 +699,10 @@
             "proposedBy": "invented-agent",
             "quote": "Invented medical allergy: peanuts.",
             "recordId": 4,
+            "source": "room",
+            "sourceId": "invented-room-1",
+            "line": 4,
+            "sourceAt": "2026-01-04T09:15:00.000Z",
             "createdAt": "2026-01-05T10:00:14.000Z"
           },
           {
@@ -712,6 +716,10 @@
             "proposedBy": "invented-agent",
             "quote": "Invented Studio uses slate headers.",
             "recordId": 5,
+            "source": "room",
+            "sourceId": "invented-room-1",
+            "line": 5,
+            "sourceAt": "2026-01-04T09:20:00.000Z",
             "createdAt": "2026-01-05T10:00:16.000Z"
           },
           {
@@ -725,6 +733,10 @@
             "proposedBy": "invented-agent",
             "quote": "Temporary invented lunch note.",
             "recordId": 6,
+            "source": "room",
+            "sourceId": "invented-room-1",
+            "line": 6,
+            "sourceAt": "2026-01-04T09:25:00.000Z",
             "createdAt": "2026-01-05T10:00:18.000Z"
           }
         ],

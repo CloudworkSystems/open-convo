@@ -159,7 +159,7 @@ In **True Convo Test** only (pointing at an isolated invented `--vault`,
 ## The Helper (Already Built In CONVO-CORE)
 
 Phase A (engine slices 3.1 through 3.3) is already merged and verified in
-CONVO-CORE (`f4cbf36`, `tca/bridge/src/helper/` and `tca/bridge/src/memory/`):
+CONVO-CORE (`080e849`, `tca/bridge/src/helper/` and `tca/bridge/src/memory/`):
 
 - **Multi-process vault safety (3.1):** Exclusive `state.lock` lockfile with
   stale-PID detection, monotonic `vaultRevision` checked against
@@ -177,7 +177,7 @@ CONVO-CORE (`f4cbf36`, `tca/bridge/src/helper/` and `tca/bridge/src/memory/`):
   `LaunchRules.swift`.
 - **Pinned v2 shared vectors (3.3):** 48 deterministic invented cases in
   `engine-helper-v2.json` pinned at SHA-256
-  `598bcac4f2d361b2976e62d76de21f9ebc10467cfaddaea2f6aea107992d5422`.
+  `771de578f5a6cc1dde69e3fe55b335f1463bc87470879b601aab27c78737bdc6`.
 
 ## The Safety Model
 

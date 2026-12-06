@@ -137,7 +137,12 @@ Notes on read shapes and validation:
   - `recentUndoableOps`: up to 20 newest-first `{opId, type, at}` entries of
     non-reversed undoable ops for that memory.
 - **Proposal card** (in `memory.inbox`):
-  `{id, kind, text, targets, space, subject, sensitive, proposedBy, quote, recordId, createdAt}`.
+  `{id, kind, text, targets, space, subject, sensitive, proposedBy, quote, recordId, source, sourceId, line, sourceAt, createdAt}`.
+  `source` (`"room" | "job" | "interview" | "chat"`), `sourceId`, `line`, and
+  `sourceAt` (the source record's timestamp) are read from `memory.db` by
+  `recordId` so the Memory Inbox can show where and when the person said the
+  quote before Keep, Edit, or Drop; each is `null` if the source record is
+  absent from `memory.db`.
 - **Trash item** (in `memory.trash`):
   `{id, text, forgottenAt, daysRemaining, forgetOpId}`. `daysRemaining` is
   clamped `0..30`. `forgetOpId` is the latest non-reversed `forget` op ID while
@@ -202,9 +207,9 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
 
 - Field clipping: memory/proposal/trash/history `text` at 2,000 chars; search
   hit `text` at 1,000 chars; `quote` at 1,000 chars; `proposedBy`, `author`,
-  `actor`, and space `name` at 120 chars; `sourceId` and project keys at 200
-  chars; `shares` and `targets` at 20 entries; `spaces` at 20 entries;
-  `projects` at 500 entries.
+  `actor`, and space `name` at 120 chars; proposal `source` at 80 chars;
+  `sourceId` and project keys at 200 chars; `shares` and `targets` at 20
+  entries; `spaces` at 20 entries; `projects` at 500 entries.
 - List bounds: `memory.list`, `memory.inbox`, and `memory.trash` cap at 200
   items (default 100); `memory.search` caps at 50 hits (default 10). If the
   serialized reply would exceed 1 MiB, trailing items are trimmed until it fits
@@ -249,8 +254,8 @@ line-size refusals remain covered in `engine-helper-v1.json`), and
 - The engine replays every case through its helper and pins the file's SHA-256,
   so a change on one side fails the other's tests until both change together.
   The 48-case file's SHA-256 is
-  `598bcac4f2d361b2976e62d76de21f9ebc10467cfaddaea2f6aea107992d5422`, pinned in
-  the engine's copy (CONVO-CORE commit `f4cbf36`,
+  `771de578f5a6cc1dde69e3fe55b335f1463bc87470879b601aab27c78737bdc6`, pinned in
+  the engine's copy (CONVO-CORE commit `080e849`,
   `tca/bridge/scripts/helper-vectors-v2.mts`).
 - The Swift side (pull request 2) parses every reply into its own types,
   refuses what its types don't allow, and uses the cases as the replies of its
