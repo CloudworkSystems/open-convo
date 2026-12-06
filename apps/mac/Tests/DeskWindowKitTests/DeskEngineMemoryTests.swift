@@ -394,6 +394,7 @@ final class DeskEngineMemoryTests: XCTestCase {
             DeskEngineMemoryWording.vaultLocked,
             DeskEngineMemoryWording.vaultUnreadable,
             DeskEngineMemoryWording.revisionConflict,
+            DeskEngineMemoryWording.removedWithDraft,
             DeskEngineMemoryWording.proposalGone,
             DeskEngineMemoryWording.memoryGone,
             DeskEngineMemoryWording.sensitiveRequiresSave,
@@ -522,5 +523,58 @@ final class DeskEngineMemoryTests: XCTestCase {
         await window.model.selectItem("p-sens")
         XCTAssertEqual(window.keepButton.title, DeskEngineMemoryWording.saveSensitiveButton)
         XCTAssertEqual(window.editKeepButton.title, DeskEngineMemoryWording.editSaveSensitiveButton)
+    }
+
+    func testRemovedTargetDuringRevisionConflictKeepsDraftVisibleInWindow() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        fake.correctHandler = { _, _, _ in
+            // Concurrent process forgot/removed m-1 so the reloaded list is empty.
+            fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 16, memories: []))
+            return .failure(.revisionConflict)
+        }
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+        window.model.setDraftText("Owner draft after target removal")
+        await window.model.correctSelectedMemory(text: "Owner draft after target removal")
+
+        XCTAssertNil(window.model.selectedId)
+        XCTAssertTrue(window.model.hasOrphanedDraft)
+        XCTAssertFalse(window.draftField.isHidden, "draft field must remain visible when target was removed on conflict")
+        XCTAssertEqual(window.draftField.stringValue, "Owner draft after target removal")
+        XCTAssertEqual(window.detailText.string, DeskEngineMemoryWording.removedWithDraft)
+        XCTAssertEqual(window.noticeLabel.stringValue, DeskEngineMemoryWording.revisionConflict)
+    }
+
+    func testShareDisabledForAlreadySharedSpaceWhileMoveStaysEnabled() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        var sharedMemory = FakeEngineMemory.sampleMemory
+        sharedMemory.shares = ["workshop"]
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 15, memories: [sharedMemory]))
+
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.selectTab(.memories)
+        await window.model.selectItem("m-1")
+
+        // Spaces excluding "studio" are ["personal", "workshop"] in order.
+        XCTAssertEqual(window.targetSpacePopup.numberOfItems, 2)
+        // Index 0 ("personal"): not yet shared -> both Share and Move enabled.
+        window.targetSpacePopup.selectItem(at: 0)
+        window.targetSpaceChanged(nil)
+        XCTAssertTrue(window.shareButton.isEnabled)
+        XCTAssertTrue(window.moveButton.isEnabled)
+
+        // Index 1 ("workshop"): already shared -> Share disabled, Move stays enabled.
+        window.targetSpacePopup.selectItem(at: 1)
+        window.targetSpaceChanged(nil)
+        XCTAssertFalse(window.shareButton.isEnabled, "Share must be disabled for a space that already has the memory")
+        XCTAssertTrue(window.moveButton.isEnabled, "Move into an already-shared space stays valid")
     }
 }

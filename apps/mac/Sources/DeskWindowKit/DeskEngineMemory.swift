@@ -478,6 +478,7 @@ public enum DeskEngineMemoryWording {
     public static let vaultLocked = "Your memory safe is locked because its Mac Keychain key could not be read. Nothing was changed or reset. Press Retry after unlocking, or restore with your recovery key."
     public static let vaultUnreadable = "Your memory safe could not be opened. Nothing was changed or reset."
     public static let revisionConflict = "Memory updated elsewhere — review the latest item and try again."
+    public static let removedWithDraft = "The item you were editing was removed elsewhere. Your typed draft is kept below so you can copy or review it."
     public static let proposalGone = "That proposal is no longer waiting in your inbox."
     public static let memoryGone = "That memory could not be found."
     public static let sensitiveRequiresSave = "This sensitive memory requires clicking Save Sensitive to confirm."
@@ -640,6 +641,9 @@ public final class DeskEngineMemoryModel {
     public private(set) var notice: String? = nil
     /// Draft text in the edit box; preserved across `revisionConflict` and helper crash.
     public private(set) var draftText: String = ""
+    /// True when the item being edited disappeared on refresh while `draftText` is non-empty,
+    /// so the window keeps the draft box visible for review and copy.
+    public private(set) var hasOrphanedDraft = false
     /// Newest-first stack of undoable op IDs from this session's mutations.
     public private(set) var undoStack: [String] = []
     public var onChange: (@MainActor () -> Void)?
@@ -707,6 +711,9 @@ public final class DeskEngineMemoryModel {
     public func setDraftText(_ text: String) {
         guard draftText != text else { return }
         draftText = text
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hasOrphanedDraft = false
+        }
         onChange?()
     }
 
@@ -716,6 +723,7 @@ public final class DeskEngineMemoryModel {
         selectedId = nil
         selectedMemoryDetail = nil
         draftText = ""
+        hasOrphanedDraft = false
         onChange?()
         await refresh(preserveDraft: false)
     }
@@ -727,6 +735,7 @@ public final class DeskEngineMemoryModel {
             selectedId = nil
             selectedMemoryDetail = nil
             draftText = ""
+            hasOrphanedDraft = false
         }
         onChange?()
         await refresh(preserveDraft: false)
@@ -736,6 +745,7 @@ public final class DeskEngineMemoryModel {
         guard selectedId != id else { return }
         selectedId = id
         selectedMemoryDetail = nil
+        hasOrphanedDraft = false
         if let id {
             switch activeTab {
             case .inbox:
@@ -796,7 +806,12 @@ public final class DeskEngineMemoryModel {
                 listTruncated = res.truncated
                 if let sel = selectedId, !proposals.contains(where: { $0.id == sel }) {
                     selectedId = nil
-                    if !preserveDraft { draftText = "" }
+                    if preserveDraft && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hasOrphanedDraft = true
+                    } else {
+                        draftText = ""
+                        hasOrphanedDraft = false
+                    }
                 }
             case .failure(let error):
                 applyError(error, preserveDraft: preserveDraft)
@@ -811,11 +826,17 @@ public final class DeskEngineMemoryModel {
                 listTruncated = res.truncated
                 if let sel = selectedId {
                     if memories.contains(where: { $0.id == sel }) {
+                        hasOrphanedDraft = false
                         await loadMemoryDetail(id: sel)
                     } else {
                         selectedId = nil
                         selectedMemoryDetail = nil
-                        if !preserveDraft { draftText = "" }
+                        if preserveDraft && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            hasOrphanedDraft = true
+                        } else {
+                            draftText = ""
+                            hasOrphanedDraft = false
+                        }
                     }
                 }
             case .failure(let error):
@@ -989,9 +1010,12 @@ public final class DeskEngineMemoryModel {
     }
 
     public func shareSelectedMemory(spaceId: String) async {
-        guard let id = selectedMemory?.id, let rev = readyRevision() else { return }
+        guard let memory = selectedMemory,
+              memory.space != spaceId,
+              !memory.shares.contains(spaceId),
+              let rev = readyRevision() else { return }
         await performWrite(clearDraftOnSuccess: false) {
-            switch await self.provider.share(expectedRevision: rev, memoryId: id, spaceId: spaceId) {
+            switch await self.provider.share(expectedRevision: rev, memoryId: memory.id, spaceId: spaceId) {
             case .success(let out):
                 self.recordUndoable(out.undoableOpIds)
                 self.vaultRevision = out.vaultRevision
@@ -1103,7 +1127,10 @@ public final class DeskEngineMemoryModel {
         switch result {
         case .success:
             notice = nil
-            if clearDraftOnSuccess { draftText = "" }
+            if clearDraftOnSuccess {
+                draftText = ""
+                hasOrphanedDraft = false
+            }
             await refresh(preserveDraft: !clearDraftOnSuccess)
         case .failure(.revisionConflict):
             // Critical safety rule: keep the owner's draft text intact, reload latest items,

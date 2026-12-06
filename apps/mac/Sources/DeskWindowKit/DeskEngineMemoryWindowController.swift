@@ -165,6 +165,8 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         configureButton(saveEditButton, action: #selector(saveEditPressed(_:)))
         configureButton(pinButton, action: #selector(pinPressed(_:)))
         configureButton(allowCloudButton, action: #selector(allowCloudPressed(_:)))
+        targetSpacePopup.target = self
+        targetSpacePopup.action = #selector(targetSpaceChanged(_:))
         configureButton(shareButton, action: #selector(sharePressed(_:)))
         configureButton(moveButton, action: #selector(movePressed(_:)))
         configureButton(forgetButton, action: #selector(forgetPressed(_:)))
@@ -279,6 +281,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
 
         let showDraft = (model.activeTab == .inbox && model.selectedProposal != nil)
             || (model.activeTab == .memories && model.selectedMemory != nil)
+            || model.hasOrphanedDraft
         draftField.isHidden = !showDraft
         draftField.isEditable = showDraft && !model.isBusy
 
@@ -308,8 +311,11 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
             allowCloudButton.isEnabled = canWrite && !memory.cloud
             refreshTargetSpacePopup(excluding: memory.space)
             let hasTargetSpace = !shownTargetSpaceIds.isEmpty
+            let targetIndex = targetSpacePopup.indexOfSelectedItem
+            let selectedTargetSpaceId = shownTargetSpaceIds.indices.contains(targetIndex) ? shownTargetSpaceIds[targetIndex] : nil
+            let canShareTarget = selectedTargetSpaceId.map { !memory.shares.contains($0) } ?? false
             targetSpacePopup.isEnabled = canWrite && hasTargetSpace
-            shareButton.isEnabled = canWrite && hasTargetSpace
+            shareButton.isEnabled = canWrite && canShareTarget
             moveButton.isEnabled = canWrite && hasTargetSpace
             forgetButton.isEnabled = canWrite
         } else {
@@ -378,11 +384,13 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         switch model.activeTab {
         case .inbox:
             if let proposal = model.selectedProposal { return DeskEngineMemoryWording.proposalDetail(proposal) }
+            if model.hasOrphanedDraft { return DeskEngineMemoryWording.removedWithDraft }
             return model.proposals.isEmpty ? "" : DeskEngineMemoryWording.pickAnItem
         case .memories:
             if let memory = model.selectedMemory {
                 return DeskEngineMemoryWording.memoryDetail(memory, detail: model.selectedMemoryDetail)
             }
+            if model.hasOrphanedDraft { return DeskEngineMemoryWording.removedWithDraft }
             return model.memories.isEmpty ? "" : DeskEngineMemoryWording.pickAnItem
         case .trash:
             if let item = model.selectedTrashItem { return DeskEngineMemoryWording.trashDetail(item) }
@@ -453,6 +461,10 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
 
     @objc func allowCloudPressed(_ sender: Any?) {
         Task { await model.allowCloudSelectedMemory() }
+    }
+
+    @objc func targetSpaceChanged(_ sender: Any?) {
+        renderActions()
     }
 
     @objc func sharePressed(_ sender: Any?) {
