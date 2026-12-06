@@ -84,9 +84,10 @@ chats only). Scope:
   ([results](docs/plans/engine-join-owner-trial.md)). Plan:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
 - Engine join, slice 3 (one shared memory): plan, Contract v2, and 48 pinned
-  shared test vectors drafted (PR 1, docs-only; engine slices 3.1 to 3.3 are
-  merged in CONVO-CORE). Code PRs start after the owner's yes and active
-  `apps/mac` claims clear. Plan:
+  shared test vectors merged (#353; engine slices 3.1 to 3.3 are merged in
+  CONVO-CORE). PR 2a adds the Contract v2 Swift client, settings guards, and
+  48-vector tests in `EngineHelperClient` (inactive; `CODEOWNERS`-protected
+  supervisor/spawner/wiring waits on #338). Plan:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
