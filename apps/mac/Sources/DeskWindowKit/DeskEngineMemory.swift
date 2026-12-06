@@ -864,7 +864,11 @@ public final class DeskEngineMemoryModel {
 
     /// Reloads overview and the active tab. Preserves `draftText` when `preserveDraft` is true
     /// (default), so refreshes, `revisionConflict`, and helper crashes never discard user edits.
-    public func refresh(preserveDraft: Bool = true, keepNotice: String? = nil) async {
+    /// `rebaseDirtyDraft` is true only after a draft-submitting action (`Save Edit` / `Edit & Keep`)
+    /// hit `revisionConflict` and showed the latest item for intentional retry.
+    public func refresh(preserveDraft: Bool = true,
+                        keepNotice: String? = nil,
+                        rebaseDirtyDraft: Bool = false) async {
         guard !isBusy else { return }
         isBusy = true
         onChange?()
@@ -923,8 +927,8 @@ public final class DeskEngineMemoryModel {
                                 draftText = current.text
                                 draftBaseText = current.text
                                 draftBaseRevision = vaultRevision
-                            } else if keepNotice == DeskEngineMemoryWording.revisionConflict {
-                                // Owner just saw the conflict notice and latest item; rebase so an intentional retry uses the new revision.
+                            } else if rebaseDirtyDraft {
+                                // Owner's draft save just hit revisionConflict and reloaded the latest item; rebase for intentional retry.
                                 draftBaseText = current.text
                                 draftBaseRevision = vaultRevision
                             }
@@ -938,7 +942,7 @@ public final class DeskEngineMemoryModel {
                         let hadUserEdits = draftText != draftBaseText
                         let keepOrphan = preserveDraft
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
+                            && (hadUserEdits || rebaseDirtyDraft)
                         selectedId = nil
                         resetProposalTargets()
                         if keepOrphan {
@@ -972,8 +976,8 @@ public final class DeskEngineMemoryModel {
                             draftText = current.text
                             draftBaseText = current.text
                             draftBaseRevision = vaultRevision
-                        } else if keepNotice == DeskEngineMemoryWording.revisionConflict {
-                            // Owner just saw the conflict notice and latest item; rebase so an intentional retry uses the new revision.
+                        } else if rebaseDirtyDraft {
+                            // Owner's draft save just hit revisionConflict and reloaded the latest item; rebase for intentional retry.
                             draftBaseText = current.text
                             draftBaseRevision = vaultRevision
                         }
@@ -982,7 +986,7 @@ public final class DeskEngineMemoryModel {
                         let hadUserEdits = draftText != draftBaseText
                         let keepOrphan = preserveDraft
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && (hadUserEdits || keepNotice == DeskEngineMemoryWording.revisionConflict)
+                            && (hadUserEdits || rebaseDirtyDraft)
                         selectedId = nil
                         selectedMemoryDetail = nil
                         if keepOrphan {
@@ -1090,7 +1094,7 @@ public final class DeskEngineMemoryModel {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let rev = (selectedId == id ? draftExpectedRevision() : readyRevision())
         guard !trimmed.isEmpty, let rev, proposalTargetsReady(for: id) else { return }
-        await performWrite(clearDraftOnSuccess: true) {
+        await performWrite(clearDraftOnSuccess: true, rebaseDraftOnConflict: selectedId == id) {
             switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .edit, text: trimmed, space: space, subject: subject, save: explicitSave) {
             case .success(let out):
                 self.recordUndoable(out.undoableOpIds)
@@ -1119,7 +1123,7 @@ public final class DeskEngineMemoryModel {
     public func correctSelectedMemory(text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let id = selectedMemory?.id, !trimmed.isEmpty, let rev = draftExpectedRevision() else { return }
-        await performWrite(clearDraftOnSuccess: false) {
+        await performWrite(clearDraftOnSuccess: false, rebaseDraftOnConflict: true) {
             switch await self.provider.correct(expectedRevision: rev, memoryId: id, text: trimmed) {
             case .success(let out):
                 self.recordUndoable(out.undoableOpIds)
@@ -1349,6 +1353,7 @@ public final class DeskEngineMemoryModel {
     }
 
     private func performWrite(clearDraftOnSuccess: Bool,
+                              rebaseDraftOnConflict: Bool = false,
                               _ operation: @MainActor () async -> Result<Void, DeskEngineMemoryError>) async {
         guard !isBusy else { return }
         isBusy = true
@@ -1365,8 +1370,10 @@ public final class DeskEngineMemoryModel {
             await refresh(preserveDraft: !clearDraftOnSuccess)
         case .failure(.revisionConflict):
             // Critical safety rule: keep the owner's draft text intact, reload latest items,
-            // and show the plain concurrent-edit notice.
-            await refresh(preserveDraft: true, keepNotice: DeskEngineMemoryWording.revisionConflict)
+            // and show the plain concurrent-edit notice. Only draft-submitting writes rebase the draft.
+            await refresh(preserveDraft: true,
+                          keepNotice: DeskEngineMemoryWording.revisionConflict,
+                          rebaseDirtyDraft: rebaseDraftOnConflict)
         case .failure(let error):
             applyError(error, preserveDraft: true)
             onChange?()

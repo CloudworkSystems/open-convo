@@ -716,6 +716,13 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertEqual(window.model.draftBaseRevision, 15, "dirty draft must stay tied to its original base revision across refreshes")
         XCTAssertEqual(window.model.draftText, "Owner draft based on rev 15")
 
+        // An unrelated metadata write (Pin) hitting revisionConflict must NOT rebase the dirty draft.
+        fake.pinHandler = { _, _, _ in .failure(.revisionConflict) }
+        await window.model.pinSelectedMemory(true)
+        XCTAssertEqual(window.model.notice, DeskEngineMemoryWording.revisionConflict)
+        XCTAssertEqual(window.model.draftBaseRevision, 15, "unrelated Pin revisionConflict must keep dirty draft pinned to rev 15")
+        XCTAssertEqual(window.model.draftText, "Owner draft based on rev 15")
+
         // First Save Edit sends expectedRevision 15 -> triggers revisionConflict instead of silently overwriting rev 16.
         await window.model.correctSelectedMemory(text: "Owner draft based on rev 15")
         XCTAssertEqual(seenRevisions, [15])
