@@ -482,11 +482,14 @@ public enum EngineHelperV2Handshake: Equatable, Sendable {
 }
 
 /// Typed Contract v2 client covering all 21 operations over any line transport.
-/// Enforces one request at a time, strict v2 envelopes, and explicit version /
-/// capability verification on `handshake()` / `hello()`.
+/// Enforces one in-flight request at a time via an explicit FIFO turn gate
+/// (preventing Swift actor reentrancy across `await transport.exchange`), strict
+/// v2 envelopes, and explicit version / capability verification on `handshake()` / `hello()`.
 public actor EngineHelperMemoryClient {
     private let transport: any EngineHelperV2Transport
     private let idGenerator: @Sendable () -> String
+    private var isExchanging = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(transport: any EngineHelperV2Transport,
                 idGenerator: @escaping @Sendable () -> String = { UUID().uuidString.lowercased() }) {
@@ -661,7 +664,29 @@ public actor EngineHelperMemoryClient {
         try await ask(EngineHelperByeReply.self, "bye", [:])
     }
 
+    private func acquireTurn() async {
+        if !isExchanging {
+            isExchanging = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func releaseTurn() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            isExchanging = false
+        }
+    }
+
     private func ask<T: Decodable>(_ type: T.Type, _ operation: String, _ payload: [String: Any]) async throws -> T {
+        await acquireTurn()
+        defer { releaseTurn() }
+
         let id = idGenerator()
         guard let line = EngineHelperCodecV2.requestLine(id: id, operation: operation, payload: payload) else {
             throw EngineHelperError.badReply

@@ -357,6 +357,86 @@ struct EngineHelperMemoryContractTests {
             _ = try await client2.handshake()
         }
     }
+
+    @Test("Concurrent client calls serialize strictly one exchange at a time and recover after transport errors")
+    func concurrentCallsSerializeExchanges() async throws {
+        final class SerialCheckingTransport: EngineHelperV2Transport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var active = 0
+            private(set) var maxConcurrent = 0
+            private(set) var completedOperations: [String] = []
+            private let failOperation: String?
+
+            init(failOperation: String? = nil) {
+                self.failOperation = failOperation
+            }
+
+            func exchange(_ requestLine: Data) async throws -> Data {
+                let trimmed = requestLine.last == 0x0A ? requestLine.dropLast() : requestLine[...]
+                let req = try JSONSerialization.jsonObject(with: Data(trimmed)) as! [String: Any]
+                let op = req["operation"] as! String
+                let id = req["requestId"] as! String
+
+                lock.withLock {
+                    active += 1
+                    if active > maxConcurrent { maxConcurrent = active }
+                }
+
+                defer {
+                    lock.withLock {
+                        active -= 1
+                    }
+                }
+
+                try? await Task.sleep(for: .milliseconds(25))
+
+                if op == failOperation {
+                    throw EngineHelperError.stopped
+                }
+
+                lock.withLock {
+                    completedOperations.append(op)
+                }
+
+                let caseName: String
+                switch op {
+                case "memory.overview": caseName = "memory.overview, ready sample vault"
+                case "memory.list": caseName = "memory.list, ready sample vault"
+                case "memory.inbox": caseName = "memory.inbox, ready sample vault"
+                case "memory.trash": caseName = "memory.trash, ready sample vault with daysRemaining and forgetOpId"
+                default: caseName = "bye under v2"
+                }
+                var reply = CasesV2.entry(caseName)["reply"] as! [String: Any]
+                reply["requestId"] = id
+                return try JSONSerialization.data(withJSONObject: reply)
+            }
+        }
+
+        let transport = SerialCheckingTransport()
+        let client = EngineHelperMemoryClient(transport: transport)
+
+        async let ov = client.overview()
+        async let list = client.listMemories()
+        async let inbox = client.inbox()
+        async let trash = client.trash()
+        let (r1, r2, r3, r4) = try await (ov, list, inbox, trash)
+        #expect(r1.counts.inbox == 3)
+        #expect(r2.memories.count == 2)
+        #expect(r3.proposals.count == 3)
+        #expect(r4.items.count == 1)
+        #expect(transport.maxConcurrent == 1, "transport must never see overlapping exchanges")
+        #expect(transport.completedOperations.count == 4)
+
+        // Verify a failing exchange still releases the turn for the next queued caller.
+        let failingTransport = SerialCheckingTransport(failOperation: "memory.overview")
+        let client2 = EngineHelperMemoryClient(transport: failingTransport)
+        let firstTask = Task { try await client2.overview() }
+        let secondTask = Task { try await client2.inbox() }
+        await #expect(throws: EngineHelperError.stopped) { _ = try await firstTask.value }
+        let secondInbox = try await secondTask.value
+        #expect(secondInbox.proposals.count == 3)
+        #expect(failingTransport.maxConcurrent == 1)
+    }
 }
 
 @Suite("Engine helper memory settings: real-vault prefix, symlink, and keychain refusals")
