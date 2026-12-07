@@ -348,6 +348,11 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         case .notRunning?, .stuck?, .stopped?, .badReply?, nil:
             switch status {
             case .notSet: return .notSet
+            case .memoryRefused(let reason):
+                if let mapped = Self.memorySettingsRefusal(reason) {
+                    return .settingsRefused(mapped)
+                }
+                return .notSet
             case .versionMismatch(let seen): return .versionMismatch(seen: seen, expected: expectedVersion)
             default: return .engineNotRunning
             }
@@ -379,10 +384,25 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         onChange?()
     }
 
+    nonisolated static func memorySettingsRefusal(_ reason: EngineHelperMemorySettingsRefusal) -> DeskEngineMemorySettingsRefusal? {
+        switch reason {
+        case .notSet: return nil
+        case .invalidPath: return .invalidPath
+        case .refusedRealVault: return .realVault
+        case .refusedRealMemoryDb: return .realMemoryDb
+        case .refusedRealKeychain: return .realKeychain
+        }
+    }
+
     nonisolated static func state(_ status: EngineHelperStatus, expectedVersion: Int = EngineHelperContract.version) -> DeskEngineState {
         switch status {
         case .notStarted: return .notStarted
         case .notSet: return .notSet
+        case .memoryRefused(let reason):
+            if let mapped = Self.memorySettingsRefusal(reason) {
+                return .memorySettingsRefused(mapped)
+            }
+            return .notSet
         case .notFound(let path): return .notFound(path: path)
         case .starting: return .starting
         case .running(let version): return .running(version: version)

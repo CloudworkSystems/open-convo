@@ -59,7 +59,7 @@ public struct EngineHelperSettings: Equatable, Sendable {
                                                           realVaultDir: realVaultDir,
                                                           realMemoryDbPath: realMemoryDbPath),
            memoryRefusal != .notSet {
-            return .notSet
+            return .memoryRefused(memoryRefusal)
         }
         guard EngineHelperCommandLineRule.isValidPath(nodePath), fileManager.isExecutableFile(atPath: nodePath) else {
             return .notFound(path: nodePath)
@@ -115,6 +115,8 @@ public enum EngineHelperStatus: Equatable, Sendable {
     case notStarted
     /// The logbook setting is empty or names the real logbook.
     case notSet
+    /// Memory settings point at the real vault, real `memory.db`, real Keychain, or an invalid path.
+    case memoryRefused(EngineHelperMemorySettingsRefusal)
     /// Node or the helper isn't at the path set.
     case notFound(path: String)
     case starting
@@ -132,6 +134,7 @@ public enum EngineHelperStatus: Equatable, Sendable {
         switch self {
         case .notStarted: return "Engine: not started"
         case .notSet: return "Engine: not started, set a test logbook"
+        case .memoryRefused(let reason): return "Engine: \(reason.plainWords)"
         case .notFound(let path): return "Engine: not found (tried \(path))"
         case .starting: return "Engine: starting"
         case .running(let version): return "Engine: running (\(version))"
@@ -539,11 +542,16 @@ public actor EngineHelperConnection {
             if process.writeInput(line) { _ = await waitCleared(for: .seconds(2)) }
         }
         await endProcess()
-        if status != .notSet, !isNotFound { status = .stopped }
+        if status != .notSet, !isNotFound, !isMemoryRefused { status = .stopped }
     }
 
     private var isNotFound: Bool {
         if case .notFound = status { return true }
+        return false
+    }
+
+    private var isMemoryRefused: Bool {
+        if case .memoryRefused = status { return true }
         return false
     }
 

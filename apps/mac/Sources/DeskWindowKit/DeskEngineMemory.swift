@@ -408,6 +408,7 @@ public struct DeskEngineMemoryPinOutcome: Equatable, Sendable {
 /// Plain error cases the Memory window handles without ever exposing raw errors.
 public enum DeskEngineMemoryError: Error, Equatable, Sendable {
     case notSet
+    case settingsRefused(DeskEngineMemorySettingsRefusal)
     case engineNotRunning
     case versionMismatch(seen: Int, expected: Int)
     case vaultMissing
@@ -501,6 +502,19 @@ public enum DeskEngineMemoryWording {
 
     public static func versionMismatch(seen: Int, expected: Int) -> String {
         "Engine version \(seen) does not match this app's version \(expected). Nothing was changed."
+    }
+
+    public static func settingsRefused(_ reason: DeskEngineMemorySettingsRefusal) -> String {
+        switch reason {
+        case .invalidPath:
+            return "Engine memory is not connected — set valid test vault and memory database paths."
+        case .realVault:
+            return "True Convo Test will not open your real memory vault. Set a separate test vault folder."
+        case .realMemoryDb:
+            return "True Convo Test will not open your real memory database. Set a separate test memory database path."
+        case .realKeychain:
+            return "True Convo Test cannot use the real Keychain key mode."
+        }
     }
 
     public static func proposalRow(_ proposal: DeskEngineMemoryProposal) -> String {
@@ -1462,6 +1476,12 @@ public final class DeskEngineMemoryModel {
             hasVersionMismatch = false
             offersRetry = false
             notice = DeskEngineMemoryWording.notSet
+        case .settingsRefused(let reason):
+            vaultState = .unknown
+            vaultRevision = nil
+            hasVersionMismatch = false
+            offersRetry = true
+            notice = DeskEngineMemoryWording.settingsRefused(reason)
         case .engineNotRunning:
             hasVersionMismatch = false
             offersRetry = true

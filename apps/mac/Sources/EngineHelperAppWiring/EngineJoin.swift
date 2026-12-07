@@ -117,6 +117,7 @@ public final class EngineJoin {
         switch state {
         case .notStarted: return "not-started"
         case .notSet: return "not-set"
+        case .memorySettingsRefused: return "memory-settings-refused"
         case .notFound: return "not-found"
         case .starting: return "starting"
         case .running: return "running"

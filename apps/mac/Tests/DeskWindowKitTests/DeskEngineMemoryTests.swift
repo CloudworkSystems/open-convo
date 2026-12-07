@@ -1044,4 +1044,23 @@ final class DeskEngineMemoryTests: XCTestCase {
         await window.model.editProposal(id: "p-nospace", text: "Edited space-less proposal")
         XCTAssertEqual(capturedSpaces, ["workshop", "workshop"])
     }
+
+    func testSettingsRefusedSurfacesExactPlainEnglishMessagePerReason() async {
+        let fake = FakeEngineMemory()
+        let model = DeskEngineMemoryModel(provider: fake)
+        let reasons: [(DeskEngineMemorySettingsRefusal, String)] = [
+            (.realVault, "real memory vault"),
+            (.realMemoryDb, "real memory database"),
+            (.realKeychain, "real Keychain"),
+            (.invalidPath, "valid test vault and memory database paths"),
+        ]
+        for (reason, expectedPhrase) in reasons {
+            fake.overviewResult = .failure(.settingsRefused(reason))
+            await model.refresh()
+            XCTAssertEqual(model.notice, DeskEngineMemoryWording.settingsRefused(reason))
+            XCTAssertTrue(model.notice?.contains(expectedPhrase) == true, "Missing phrase '\(expectedPhrase)' in \(model.notice ?? "nil")")
+            XCTAssertNotEqual(model.notice, DeskEngineMemoryWording.notSet)
+            XCTAssertTrue(model.offersRetry)
+        }
+    }
 }

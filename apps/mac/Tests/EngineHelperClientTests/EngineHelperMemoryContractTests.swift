@@ -679,42 +679,43 @@ struct EngineHelperMemorySettingsTests {
         #expect(halfSet.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
         #expect(halfSet.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
 
-        // Half-set memory pointing at real vault, real memory.db, relative path, or real Keychain -> refuses startup!
+        // Half-set memory pointing at real vault, real memory.db, relative path, or real Keychain -> refuses startup with exact reason!
         let halfRealVault = EngineHelperSettings(
             nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
             memory: EngineHelperMemorySettings(vaultDir: realVault + "/sub", memoryDbPath: "", keysMode: .testKeychain)
         )
         #expect(halfRealVault.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .refusedRealVault)
-        #expect(halfRealVault.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+        #expect(halfRealVault.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .memoryRefused(.refusedRealVault))
 
         let halfRealDb = EngineHelperSettings(
             nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
             memory: EngineHelperMemorySettings(vaultDir: "", memoryDbPath: realMemDb, keysMode: .testKeychain)
         )
         #expect(halfRealDb.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .refusedRealMemoryDb)
-        #expect(halfRealDb.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+        #expect(halfRealDb.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .memoryRefused(.refusedRealMemoryDb))
 
         let halfRelative = EngineHelperSettings(
             nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
             memory: EngineHelperMemorySettings(vaultDir: "relative/vault", memoryDbPath: "", keysMode: .testKeychain)
         )
         #expect(halfRelative.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .invalidPath)
-        #expect(halfRelative.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+        #expect(halfRelative.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .memoryRefused(.invalidPath))
 
         let emptyRealKeychain = EngineHelperSettings(
             nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
             memory: EngineHelperMemorySettings(vaultDir: "", memoryDbPath: "", keysMode: .keychain)
         )
         #expect(emptyRealKeychain.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .refusedRealKeychain)
-        #expect(emptyRealKeychain.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+        #expect(emptyRealKeychain.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .memoryRefused(.refusedRealKeychain))
 
-        // Real vault -> refuses to start helper at all.
+        // Real vault -> refuses to start helper with exact refusal reason.
         let hitRealVault = EngineHelperSettings(
             nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
             memory: EngineHelperMemorySettings(vaultDir: realVault + "/sub", memoryDbPath: testMemDb, keysMode: .testKeychain)
         )
-        #expect(hitRealVault.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+        #expect(hitRealVault.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .memoryRefused(.refusedRealVault))
         #expect(hitRealVault.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+        #expect(EngineHelperStatus.memoryRefused(.refusedRealVault).line.contains(EngineHelperMemorySettingsRefusal.refusedRealVault.plainWords))
 
         // Valid isolated test paths -> allowed in Contract v2 with --keys test-keychain.
         let validV2 = EngineHelperSettings(

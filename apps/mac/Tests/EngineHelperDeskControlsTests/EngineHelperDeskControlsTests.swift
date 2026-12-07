@@ -150,9 +150,46 @@ struct EngineHelperDeskControlsTests {
         #expect(C.memoryError(EngineHelperError.refused("rule-refused"), status: .running(version: "2.0.0"), expectedVersion: 2) == .ruleRefused)
         #expect(C.memoryError(EngineHelperError.refused("invalid-payload"), status: .running(version: "2.0.0"), expectedVersion: 2) == .couldNotAnswer)
         #expect(C.memoryError(EngineHelperError.notRunning, status: .notSet, expectedVersion: 1) == .notSet)
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.refusedRealVault), expectedVersion: 1) == .settingsRefused(.realVault))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.refusedRealMemoryDb), expectedVersion: 1) == .settingsRefused(.realMemoryDb))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.refusedRealKeychain), expectedVersion: 1) == .settingsRefused(.realKeychain))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.invalidPath), expectedVersion: 1) == .settingsRefused(.invalidPath))
         #expect(C.memoryError(EngineHelperError.notRunning, status: .versionMismatch(seen: 1), expectedVersion: 2) == .versionMismatch(seen: 1, expected: 2))
         #expect(C.memoryError(EngineHelperError.stopped, status: .stopped, expectedVersion: 2) == .engineNotRunning)
         #expect(C.state(.versionMismatch(seen: 1), expectedVersion: 2) == .versionMismatch(seen: 1, expected: 2))
+        #expect(C.state(.memoryRefused(.refusedRealVault)) == .memorySettingsRefused(.realVault))
+        #expect(C.state(.memoryRefused(.refusedRealMemoryDb)) == .memorySettingsRefused(.realMemoryDb))
+        #expect(C.state(.memoryRefused(.refusedRealKeychain)) == .memorySettingsRefused(.realKeychain))
+        #expect(C.state(.memoryRefused(.invalidPath)) == .memorySettingsRefused(.invalidPath))
+    }
+
+    @Test("Memory settings refusal propagates from EngineHelperConnection through DeskControls to Memory overview")
+    func memorySettingsRefusalEndToEnd() async {
+        let settings = EngineHelperSettings(
+            nodePath: "/bin/sh",
+            helperPath: "/invented/helper.js",
+            logbookPath: "/invented/test/trace.db",
+            memory: EngineHelperMemorySettings(
+                vaultDir: "/invented/real/memory-vault",
+                memoryDbPath: "/invented/test/memory.db",
+                keysMode: .testKeychain
+            )
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: "/invented/supervisor",
+            workParent: FileManager.default.temporaryDirectory,
+            timeout: .seconds(1),
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db"
+        )
+        let controls = EngineHelperDeskControls(connection: conn)
+        await controls.start()
+        #expect(controls.state == .memorySettingsRefused(.realVault))
+        #expect(await controls.overview() == .failure(.settingsRefused(.realVault)))
+        await controls.shutDown()
+        #expect(controls.state == .memorySettingsRefused(.realVault))
     }
 }
 
