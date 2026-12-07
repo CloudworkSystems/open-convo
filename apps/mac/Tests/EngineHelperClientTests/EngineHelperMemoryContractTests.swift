@@ -446,9 +446,16 @@ struct EngineHelperMemoryContractTests {
 struct EngineHelperMemorySettingsTests {
     @Test("Unset paths return .notSet so Runs keeps working in v1")
     func unsetPaths() {
-        #expect(EngineHelperMemorySettings(vaultDir: "", memoryDbPath: "/invented/memory.db").refusal() == .notSet)
-        #expect(EngineHelperMemorySettings(vaultDir: "   ", memoryDbPath: "/invented/memory.db").refusal() == .notSet)
-        #expect(EngineHelperMemorySettings(vaultDir: "/invented/vault", memoryDbPath: "").refusal() == .notSet)
+        let realVault = "/invented/real/memory-vault"
+        let realDb = "/invented/real/memory.db"
+        #expect(EngineHelperMemorySettings(vaultDir: "", memoryDbPath: "/invented/memory.db")
+            .refusal(realVaultDir: realVault, realMemoryDbPath: realDb) == .notSet)
+        #expect(EngineHelperMemorySettings(vaultDir: "   ", memoryDbPath: "/invented/memory.db")
+            .refusal(realVaultDir: realVault, realMemoryDbPath: realDb) == .notSet)
+        #expect(EngineHelperMemorySettings(vaultDir: "/invented/vault", memoryDbPath: "")
+            .refusal(realVaultDir: realVault, realMemoryDbPath: realDb) == .notSet)
+        #expect(EngineHelperMemorySettings(vaultDir: "", memoryDbPath: "")
+            .refusal(realVaultDir: realVault, realMemoryDbPath: realDb) == .notSet)
     }
 
     @Test("Real vault (exact, nested non-existent subdir, symlink, .. traversal), real memory.db, and real keychain are refused")
