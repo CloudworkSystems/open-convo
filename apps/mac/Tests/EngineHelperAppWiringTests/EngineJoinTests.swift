@@ -186,6 +186,7 @@ struct EngineJoinTests {
     @Test("The log names a state with a fixed word, never a path or a version")
     func logNames() {
         #expect(EngineJoin.logName(.notFound(path: "/invented/secret/path")) == "not-found")
+        #expect(EngineJoin.logName(.memorySettingsRefused(.realVault)) == "memory-settings-refused")
         #expect(EngineJoin.logName(.running(version: "9.9.9")) == "running")
         #expect(EngineJoin.logName(.versionMismatch(seen: 2, expected: 1)) == "version-mismatch")
     }

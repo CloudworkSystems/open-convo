@@ -980,4 +980,87 @@ final class DeskEngineMemoryTests: XCTestCase {
         XCTAssertTrue(window.selectionShouldChange(in: window.table))
         XCTAssertTrue(window.pinButton.isEnabled)
     }
+
+    func testSpaceLessProposalRequiresSpacePickerAndForwardsChosenSpaceOnKeepAndEdit() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        var capturedSpaces: [String?] = []
+        fake.decideHandler = { rev, _, _, _, space, _, _ in
+            capturedSpaces.append(space)
+            return .success(DeskEngineMemoryDecideOutcome(vaultRevision: rev + 1, undoableOpIds: ["op-space-pick"]))
+        }
+        let spaceLess = DeskEngineMemoryProposal(
+            id: "p-nospace",
+            kind: "new",
+            text: "Invented proposal without a space.",
+            targets: [],
+            space: nil,
+            subject: "notes",
+            sensitive: false,
+            proposedBy: "invented-agent",
+            quote: "Invented quote with no space.",
+            source: "room",
+            sourceId: "invented-room-1",
+            line: 12,
+            sourceAt: "2026-01-05T12:00:00Z",
+            createdAt: "2026-01-05T12:01:00Z"
+        )
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 15, proposals: [spaceLess]))
+
+        // 1. If no spaces exist, Keep/Edit & Keep stay disabled while Drop remains enabled.
+        fake.overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready, vaultRevision: 15, spaces: [],
+            counts: DeskEngineMemoryCounts(memories: 0, inbox: 1, trash: 0, records: 1)
+        ))
+        let window = DeskEngineMemoryWindowController(provider: fake)
+        defer { window.shutDown() }
+
+        await window.model.refresh()
+        await window.model.selectItem("p-nospace")
+        XCTAssertTrue(window.model.selectedProposalNeedsSpace)
+        XCTAssertFalse(window.proposalSpacePopup.isHidden)
+        XCTAssertFalse(window.model.canAcceptSelectedProposal)
+        XCTAssertFalse(window.keepButton.isEnabled)
+        XCTAssertFalse(window.editKeepButton.isEnabled)
+        XCTAssertTrue(window.dropButton.isEnabled)
+        XCTAssertTrue(window.detailText.string.contains("Not set yet — pick a space below before keeping"))
+
+        // 2. Once spaces load, picking "workshop" enables Keep and Edit & Keep and forwards "workshop".
+        fake.overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready, vaultRevision: 15, spaces: FakeEngineMemory.spaces,
+            counts: DeskEngineMemoryCounts(memories: 0, inbox: 1, trash: 0, records: 1)
+        ))
+        await window.model.refresh(preserveDraft: true)
+        XCTAssertEqual(window.proposalSpacePopup.numberOfItems, 3)
+        // Index 2 is "workshop" in FakeEngineMemory.spaces.
+        window.proposalSpacePopup.selectItem(at: 2)
+        window.proposalSpaceChanged(nil)
+        XCTAssertEqual(window.model.selectedProposalSpaceId, "workshop")
+        XCTAssertTrue(window.model.canAcceptSelectedProposal)
+        XCTAssertTrue(window.keepButton.isEnabled)
+        XCTAssertTrue(window.editKeepButton.isEnabled)
+
+        await window.model.keepProposal(id: "p-nospace")
+        await window.model.editProposal(id: "p-nospace", text: "Edited space-less proposal")
+        XCTAssertEqual(capturedSpaces, ["workshop", "workshop"])
+    }
+
+    func testSettingsRefusedSurfacesExactPlainEnglishMessagePerReason() async {
+        let fake = FakeEngineMemory()
+        let model = DeskEngineMemoryModel(provider: fake)
+        let reasons: [(DeskEngineMemorySettingsRefusal, String)] = [
+            (.realVault, "real memory vault"),
+            (.realMemoryDb, "real memory database"),
+            (.realKeychain, "real Keychain"),
+            (.invalidPath, "valid test vault and memory database paths"),
+        ]
+        for (reason, expectedPhrase) in reasons {
+            fake.overviewResult = .failure(.settingsRefused(reason))
+            await model.refresh()
+            XCTAssertEqual(model.notice, DeskEngineMemoryWording.settingsRefused(reason))
+            XCTAssertTrue(model.notice?.contains(expectedPhrase) == true, "Missing phrase '\(expectedPhrase)' in \(model.notice ?? "nil")")
+            XCTAssertNotEqual(model.notice, DeskEngineMemoryWording.notSet)
+            XCTAssertTrue(model.offersRetry)
+        }
+    }
 }

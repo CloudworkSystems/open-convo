@@ -102,17 +102,30 @@ public enum NetworkBlockRule {
 }
 
 /// The engine helper's command line (docs/plans/engine-join-runs.md,
-/// "Revision, November 29"): the supervisor's second and only other launch.
-/// The binary is `NetworkBlockRule.toolPath`, and the arguments are exactly
-/// `-p <profile> <node> <helper> --db <logbook>`, optionally followed by
-/// `--test-stop-answering`. Every path is absolute; the helper ends in `.js`
-/// or `.mjs`.
+/// "Revision, November 29"; docs/plans/engine-join-memory.md, Contract v2):
+/// the supervisor's second and only other launch.
+/// The binary is `NetworkBlockRule.toolPath`, and the arguments are either:
+/// - Contract v1: `-p <profile> <node> <helper> --db <logbook> [--test-stop-answering]`
+/// - Contract v2: `-p <profile> <node> <helper> --contract 2 --db <logbook> --vault <vault> --memory-db <memoryDb> --keys <test-keychain|memory> [--test-stop-answering]`
+/// Every path is absolute; the helper ends in `.js` or `.mjs`.
 public enum EngineHelperCommandLineRule {
     public static let testStopAnswering = "--test-stop-answering"
+    /// Keys modes allowed by the supervisor in Contract v2 (never real `keychain` in Test).
+    public static let allowedV2KeysModes = ["test-keychain", "memory"]
 
     public static func arguments(nodePath: String, helperPath: String, logbookPath: String,
                                  stopAnswering: Bool = false) -> [String] {
         ["-p", NetworkBlockRule.profile, nodePath, helperPath, "--db", logbookPath]
+            + (stopAnswering ? [testStopAnswering] : [])
+    }
+
+    public static func argumentsV2(nodePath: String, helperPath: String, logbookPath: String,
+                                   vaultDir: String, memoryDbPath: String, keysMode: String,
+                                   stopAnswering: Bool = false) -> [String] {
+        ["-p", NetworkBlockRule.profile, nodePath, helperPath,
+         "--contract", "2", "--db", logbookPath,
+         "--vault", vaultDir, "--memory-db", memoryDbPath,
+         "--keys", keysMode]
             + (stopAnswering ? [testStopAnswering] : [])
     }
 
@@ -125,13 +138,26 @@ public enum EngineHelperCommandLineRule {
         return !path.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }
     }
 
-    /// True for exactly the pinned binary and argument list, with valid paths.
+    /// True for exactly the pinned binary and argument list (Contract v1 or v2), with valid paths.
     public static func isPinned(binary: String, arguments: [String]) -> Bool {
-        guard binary == NetworkBlockRule.toolPath, arguments.count == 6 || arguments.count == 7 else { return false }
-        guard arguments[0] == "-p", arguments[1] == NetworkBlockRule.profile, arguments[4] == "--db" else { return false }
-        let node = arguments[2], helper = arguments[3], logbook = arguments[5]
-        guard isValidPath(node), isValidPath(helper), isValidPath(logbook),
+        guard binary == NetworkBlockRule.toolPath, arguments.count >= 6 else { return false }
+        guard arguments[0] == "-p", arguments[1] == NetworkBlockRule.profile else { return false }
+        let node = arguments[2], helper = arguments[3]
+        guard isValidPath(node), isValidPath(helper),
               helper.hasSuffix(".js") || helper.hasSuffix(".mjs") else { return false }
-        return arguments.count == 6 || arguments[6] == testStopAnswering
+
+        if arguments.count == 6 || arguments.count == 7 {
+            guard arguments[4] == "--db", isValidPath(arguments[5]) else { return false }
+            return arguments.count == 6 || arguments[6] == testStopAnswering
+        }
+        if arguments.count == 14 || arguments.count == 15 {
+            guard arguments[4] == "--contract", arguments[5] == "2",
+                  arguments[6] == "--db", isValidPath(arguments[7]),
+                  arguments[8] == "--vault", isValidPath(arguments[9]),
+                  arguments[10] == "--memory-db", isValidPath(arguments[11]),
+                  arguments[12] == "--keys", allowedV2KeysModes.contains(arguments[13]) else { return false }
+            return arguments.count == 14 || arguments[14] == testStopAnswering
+        }
+        return false
     }
 }

@@ -30,6 +30,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     let draftField = NSTextField()
 
     // Action buttons
+    let proposalSpacePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let keepButton = NSButton(title: DeskEngineMemoryWording.keepButton, target: nil, action: nil)
     let editKeepButton = NSButton(title: DeskEngineMemoryWording.editKeepButton, target: nil, action: nil)
     let dropButton = NSButton(title: DeskEngineMemoryWording.dropButton, target: nil, action: nil)
@@ -51,6 +52,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     private let trashActions = NSStackView()
     private var shownRows: [String] = []
     private var shownSpaceIds: [String?] = [nil]
+    private var shownProposalSpaceIds: [String] = []
     private var shownTargetSpaceIds: [String] = []
     /// Suppresses re-entrant `tableViewSelectionDidChange` callbacks during programmatic `render()`.
     private var isRendering = false
@@ -155,12 +157,14 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         draftField.usesSingleLineMode = false
         draftField.lineBreakMode = .byWordWrapping
 
+        proposalSpacePopup.target = self
+        proposalSpacePopup.action = #selector(proposalSpaceChanged(_:))
         configureButton(keepButton, action: #selector(keepPressed(_:)))
         configureButton(editKeepButton, action: #selector(editKeepPressed(_:)))
         configureButton(dropButton, action: #selector(dropPressed(_:)))
         inboxActions.orientation = .horizontal
         inboxActions.spacing = 8
-        inboxActions.setViews([keepButton, editKeepButton, dropButton], in: .leading)
+        inboxActions.setViews([proposalSpacePopup, keepButton, editKeepButton, dropButton], in: .leading)
 
         configureButton(saveEditButton, action: #selector(saveEditPressed(_:)))
         configureButton(pinButton, action: #selector(pinPressed(_:)))
@@ -295,6 +299,14 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         if let proposal = model.selectedProposal {
             inboxActions.isHidden = false
             let isRetire = proposal.kind == "retire"
+            let needsSpace = model.selectedProposalNeedsSpace
+            if needsSpace {
+                refreshProposalSpacePopup()
+                proposalSpacePopup.isHidden = false
+                proposalSpacePopup.isEnabled = canWrite && !shownProposalSpaceIds.isEmpty
+            } else {
+                proposalSpacePopup.isHidden = true
+            }
             keepButton.title = isRetire
                 ? (proposal.sensitive ? DeskEngineMemoryWording.retireSensitiveButton : DeskEngineMemoryWording.retireButton)
                 : (proposal.sensitive ? DeskEngineMemoryWording.saveSensitiveButton : DeskEngineMemoryWording.keepButton)
@@ -348,6 +360,20 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         }
         if let idx = shownSpaceIds.firstIndex(of: model.selectedSpaceId) {
             spacePopup.selectItem(at: idx)
+        }
+    }
+
+    private func refreshProposalSpacePopup() {
+        let ids = model.spaces.map(\.id)
+        if ids != shownProposalSpaceIds {
+            shownProposalSpaceIds = ids
+            proposalSpacePopup.removeAllItems()
+            for space in model.spaces {
+                proposalSpacePopup.menu?.addItem(NSMenuItem(title: space.name, action: nil, keyEquivalent: ""))
+            }
+        }
+        if let picked = model.selectedProposalSpaceId, let idx = shownProposalSpaceIds.firstIndex(of: picked) {
+            proposalSpacePopup.selectItem(at: idx)
         }
     }
 
@@ -438,16 +464,24 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         Task { await model.undoLast() }
     }
 
+    @objc func proposalSpaceChanged(_ sender: Any?) {
+        let idx = proposalSpacePopup.indexOfSelectedItem
+        let spaceId = shownProposalSpaceIds.indices.contains(idx) ? shownProposalSpaceIds[idx] : nil
+        model.selectProposalSpace(spaceId)
+    }
+
     @objc func keepPressed(_ sender: Any?) {
         guard let proposal = model.selectedProposal else { return }
-        Task { await model.keepProposal(id: proposal.id, explicitSave: proposal.sensitive) }
+        let pickedSpace = model.selectedProposalNeedsSpace ? model.selectedProposalSpaceId : nil
+        Task { await model.keepProposal(id: proposal.id, space: pickedSpace, explicitSave: proposal.sensitive) }
     }
 
     @objc func editKeepPressed(_ sender: Any?) {
         guard let proposal = model.selectedProposal else { return }
         let text = draftField.stringValue
         model.setDraftText(text)
-        Task { await model.editProposal(id: proposal.id, text: text, explicitSave: proposal.sensitive) }
+        let pickedSpace = model.selectedProposalNeedsSpace ? model.selectedProposalSpaceId : nil
+        Task { await model.editProposal(id: proposal.id, text: text, space: pickedSpace, explicitSave: proposal.sensitive) }
     }
 
     @objc func dropPressed(_ sender: Any?) {

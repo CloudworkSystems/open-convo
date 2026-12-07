@@ -76,6 +76,7 @@ final class DeskEngineStatusControlsTests: XCTestCase {
         let cases: [(DeskEngineState, String, retry: Bool, detail: Bool)] = [
             (.notStarted, "Engine: not started", true, false),
             (.notSet, "Engine: not started, set a test logbook", true, true),
+            (.memorySettingsRefused(.realVault), "Engine: not started, check test memory settings", true, true),
             (.notFound(path: "/invented/node"), "Engine: not found (tried /invented/node)", true, true),
             (.starting, "Engine: starting", false, false),
             (.running(version: "0.1.0"), "Engine: running (0.1.0)", false, false),
@@ -158,7 +159,10 @@ final class DeskEngineStatusControlsTests: XCTestCase {
     }
 
     func testTheWordsArePlain() {
-        let states: [DeskEngineState] = [.notStarted, .notSet, .notFound(path: "/invented/helper.js"), .starting,
+        let states: [DeskEngineState] = [.notStarted, .notSet,
+                                         .memorySettingsRefused(.realVault), .memorySettingsRefused(.realMemoryDb),
+                                         .memorySettingsRefused(.realKeychain), .memorySettingsRefused(.invalidPath),
+                                         .notFound(path: "/invented/helper.js"), .starting,
                                          .running(version: "0.1.0"), .versionMismatch(seen: 2, expected: 1), .stopped]
         for state in states {
             let text = DeskEngineStatusWording.line(state) + " " + (DeskEngineStatusWording.detail(state) ?? "")
