@@ -262,18 +262,25 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     let engineRuns: DeskEngineRunsProviding?
     let engineRunsButton = NSButton(title: DeskEngineRunsWording.openButton, target: nil, action: nil)
     private(set) var engineRunsWindow: DeskEngineRunsWindowController?
+    /// The Memory screen (Join Slice 3, PR 4), only with `engineMemory`: a native
+    /// AppKit button on the status line in True Convo Test only.
+    let engineMemory: DeskEngineMemoryProviding?
+    let engineMemoryButton = NSButton(title: DeskEngineMemoryWording.openButton, target: nil, action: nil)
+    private(set) var engineMemoryWindow: DeskEngineMemoryWindowController?
     /// Formats a confirmation's time for the state line (local, short).
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
 
     public init(session: DeskSession, verifier: DeskUnlockVerifier, prompt: DeskUnsavedWorkPrompting? = nil,
                 log: @escaping DeskSession.Log = { _, _ in },
                 engineStatus: DeskEngineStatusControlling? = nil, engineRuns: DeskEngineRunsProviding? = nil,
+                engineMemory: DeskEngineMemoryProviding? = nil,
                 paidUsage: DeskPaidUsageControlling? = nil,
                 statement: DeskPaidUsageStatementPrompting? = nil, recoveryPrompt: DeskRecoveryKeyPrompting? = nil,
                 hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil) {
         self.engineStatus = engineStatus
-        // The Runs screen opens from the status line, so it needs one.
+        // The Runs and Memory screens open from the status line, so they need one.
         self.engineRuns = engineStatus == nil ? nil : engineRuns
+        self.engineMemory = engineStatus == nil ? nil : (engineMemory ?? (engineStatus as? DeskEngineMemoryProviding))
         self.session = session
         self.recoveryPrompt = recoveryPrompt ?? SheetRecoveryKeyPrompt()
         self.verifier = verifier
@@ -641,6 +648,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         approvalStatement?.dismiss()
         paidUsage?.abandonPendingConfirmation()
         closeEngineRuns()
+        closeEngineMemory()
         await session.close()
         closingNow = true
         window?.close()
@@ -846,6 +854,13 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
             engineRunsButton.setContentHuggingPriority(.required, for: .horizontal)
             views.append(engineRunsButton)
         }
+        if engineMemory != nil {
+            engineMemoryButton.target = self
+            engineMemoryButton.action = #selector(engineMemoryPressed(_:))
+            engineMemoryButton.bezelStyle = .rounded
+            engineMemoryButton.setContentHuggingPriority(.required, for: .horizontal)
+            views.append(engineMemoryButton)
+        }
         let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -883,6 +898,26 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     func closeEngineRuns() {
         engineRunsWindow?.shutDown()
         engineRunsWindow = nil
+    }
+
+    @objc func engineMemoryPressed(_ sender: Any?) {
+        openEngineMemory()
+    }
+
+    /// Opens the Memory window (one per Desk window), or brings it forward.
+    @discardableResult
+    func openEngineMemory() -> DeskEngineMemoryWindowController? {
+        guard let engineMemory else { return nil }
+        let memory = engineMemoryWindow ?? DeskEngineMemoryWindowController(provider: engineMemory)
+        engineMemoryWindow = memory
+        memory.open()
+        return memory
+    }
+
+    /// The Desk window closing, or quit: the Memory window goes with it.
+    func closeEngineMemory() {
+        engineMemoryWindow?.shutDown()
+        engineMemoryWindow = nil
     }
 
     @objc func engineRetryPressed(_ sender: Any?) {

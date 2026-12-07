@@ -85,9 +85,11 @@ chats only). Scope:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
 - Engine join, slice 3 (one shared memory): plan, Contract v2, and 48 pinned
   shared test vectors merged (#353; engine slices 3.1 to 3.3 are merged in
-  CONVO-CORE). PR 2a adds the Contract v2 Swift client, settings guards, and
-  48-vector tests in `EngineHelperClient` (inactive; `CODEOWNERS`-protected
-  supervisor/spawner/wiring waits on #338). Plan:
+  CONVO-CORE), Contract v2 Swift client and settings guards merged (#354), and
+  native AppKit Memory window merged (#355). PR 2b/4 wires Contract v2 into
+  supervisor launch rules, spawner, `EngineHelperConnection`,
+  `EngineHelperDeskControls`, `EngineJoin`, and True Convo Test's Desk status
+  row (real app untouched; awaits owner approval and trial). Plan:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).

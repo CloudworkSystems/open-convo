@@ -134,6 +134,26 @@ struct EngineHelperDeskControlsTests {
         await controls.shutDown()
         #expect(controls.state == .notFound(path: "/invented/no/node"))
     }
+
+    @Test("Memory error mapping translates vault-busy, refusal reasons, notSet, and v2 version mismatch")
+    func memoryErrorMappingAndExpectedVersion() {
+        typealias C = EngineHelperDeskControls
+        #expect(C.memoryError(EngineHelperError.refused("memory-not-set"), status: .running(version: "1.0.0"), expectedVersion: 1) == .notSet)
+        #expect(C.memoryError(EngineHelperError.refused("vault-missing"), status: .running(version: "2.0.0"), expectedVersion: 2) == .vaultMissing)
+        #expect(C.memoryError(EngineHelperError.refused("vault-locked"), status: .running(version: "2.0.0"), expectedVersion: 2) == .vaultLocked)
+        #expect(C.memoryError(EngineHelperError.refused("vault-unreadable"), status: .running(version: "2.0.0"), expectedVersion: 2) == .vaultUnreadable)
+        #expect(C.memoryError(EngineHelperError.refused("revision-conflict"), status: .running(version: "2.0.0"), expectedVersion: 2) == .revisionConflict)
+        #expect(C.memoryError(EngineHelperError.refused("vault-busy"), status: .running(version: "2.0.0"), expectedVersion: 2) == .revisionConflict)
+        #expect(C.memoryError(EngineHelperError.refused("proposal-not-found"), status: .running(version: "2.0.0"), expectedVersion: 2) == .proposalNotFound)
+        #expect(C.memoryError(EngineHelperError.refused("memory-not-found"), status: .running(version: "2.0.0"), expectedVersion: 2) == .memoryNotFound)
+        #expect(C.memoryError(EngineHelperError.refused("sensitive-requires-save"), status: .running(version: "2.0.0"), expectedVersion: 2) == .sensitiveRequiresSave)
+        #expect(C.memoryError(EngineHelperError.refused("rule-refused"), status: .running(version: "2.0.0"), expectedVersion: 2) == .ruleRefused)
+        #expect(C.memoryError(EngineHelperError.refused("invalid-payload"), status: .running(version: "2.0.0"), expectedVersion: 2) == .couldNotAnswer)
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .notSet, expectedVersion: 1) == .notSet)
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .versionMismatch(seen: 1), expectedVersion: 2) == .versionMismatch(seen: 1, expected: 2))
+        #expect(C.memoryError(EngineHelperError.stopped, status: .stopped, expectedVersion: 2) == .engineNotRunning)
+        #expect(C.state(.versionMismatch(seen: 1), expectedVersion: 2) == .versionMismatch(seen: 1, expected: 2))
+    }
 }
 
 final class SettingsBox: @unchecked Sendable {

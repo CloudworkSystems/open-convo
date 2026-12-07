@@ -566,6 +566,8 @@ public enum DeskEngineMemoryWording {
         }
         if let space = proposal.space {
             lines.append("Space: \(space) · Subject: \(proposal.subject)")
+        } else if proposal.kind == "new" || proposal.kind == "merge" {
+            lines.append("Space: Not set yet — pick a space below before keeping · Subject: \(proposal.subject)")
         } else {
             lines.append("Subject: \(proposal.subject)")
         }
@@ -672,6 +674,8 @@ public final class DeskEngineMemoryModel {
     public private(set) var selectedId: String? = nil
     public private(set) var selectedMemoryDetail: DeskEngineMemoryDetail? = nil
     public private(set) var selectedProposalTargetsState: DeskEngineMemoryProposalTargetsState = .none
+    /// Space chosen in the Inbox review pane for a space-less `new` or `merge` proposal.
+    public private(set) var selectedProposalSpaceId: String? = nil
     public private(set) var listTruncated = false
     public private(set) var hasLoaded = false
     public private(set) var isStale = false
@@ -733,15 +737,30 @@ public final class DeskEngineMemoryModel {
         writesEnabled && nextUndoableOpId != nil
     }
 
-    /// True only when writes are enabled and, for update/merge/retire proposals that affect
-    /// existing memories, all named target memories have been loaded (and none are missing) for review.
+    /// True when the selected Inbox proposal needs the owner to pick a destination space before keeping.
+    public var selectedProposalNeedsSpace: Bool {
+        guard let proposal = selectedProposal else { return false }
+        return proposal.space == nil && (proposal.kind == "new" || proposal.kind == "merge")
+    }
+
+    /// True only when writes are enabled, all named target memories have been loaded (with none missing),
+    /// and any space-less `new`/`merge` proposal has a valid destination space picked.
     public var canAcceptSelectedProposal: Bool {
         guard writesEnabled, let proposal = selectedProposal else { return false }
+        if selectedProposalNeedsSpace {
+            guard let picked = selectedProposalSpaceId, spaces.contains(where: { $0.id == picked }) else { return false }
+        }
         if proposal.targets.isEmpty { return proposal.kind == "new" }
         if case .loaded(_, let missingIds) = selectedProposalTargetsState {
             return missingIds.isEmpty
         }
         return false
+    }
+
+    public func selectProposalSpace(_ spaceId: String?) {
+        guard selectedProposalSpaceId != spaceId else { return }
+        selectedProposalSpaceId = spaceId
+        onChange?()
     }
 
     public var selectedProposal: DeskEngineMemoryProposal? {
@@ -804,6 +823,7 @@ public final class DeskEngineMemoryModel {
         activeTab = tab
         selectedId = nil
         selectedMemoryDetail = nil
+        selectedProposalSpaceId = nil
         resetProposalTargets()
         clearDraft()
         onChange?()
@@ -816,6 +836,7 @@ public final class DeskEngineMemoryModel {
         if activeTab == .memories || activeTab == .search {
             selectedId = nil
             selectedMemoryDetail = nil
+            selectedProposalSpaceId = nil
             resetProposalTargets()
             clearDraft()
         }
@@ -827,12 +848,16 @@ public final class DeskEngineMemoryModel {
         guard !isBusy, selectedId != id else { return }
         selectedId = id
         selectedMemoryDetail = nil
+        selectedProposalSpaceId = nil
         resetProposalTargets()
         hasOrphanedDraft = false
         if let id {
             switch activeTab {
             case .inbox:
                 let proposal = proposals.first { $0.id == id }
+                if let proposal, proposal.space == nil, proposal.kind == "new" || proposal.kind == "merge" {
+                    selectedProposalSpaceId = spaces.first?.id
+                }
                 if proposal?.kind == "retire" {
                     clearDraft()
                 } else {
@@ -944,6 +969,15 @@ public final class DeskEngineMemoryModel {
                                 draftBaseRevision = vaultRevision
                             }
                         }
+                        if current.space == nil && (current.kind == "new" || current.kind == "merge") {
+                            if let picked = selectedProposalSpaceId, spaces.contains(where: { $0.id == picked }) {
+                                // Keep the owner's chosen destination space across refresh.
+                            } else {
+                                selectedProposalSpaceId = spaces.first?.id
+                            }
+                        } else {
+                            selectedProposalSpaceId = nil
+                        }
                         if current.targets.isEmpty {
                             resetProposalTargets()
                         } else {
@@ -955,6 +989,7 @@ public final class DeskEngineMemoryModel {
                             && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             && (hadUserEdits || rebaseDirtyDraft)
                         selectedId = nil
+                        selectedProposalSpaceId = nil
                         resetProposalTargets()
                         if keepOrphan {
                             hasOrphanedDraft = true
@@ -1086,10 +1121,13 @@ public final class DeskEngineMemoryModel {
 
     // MARK: - Human-only write actions
 
-    public func keepProposal(id: String, explicitSave: Bool = false) async {
-        guard let rev = readyRevision(), proposalTargetsReady(for: id) else { return }
+    public func keepProposal(id: String, space: String? = nil, explicitSave: Bool = false) async {
+        let resolvedSpace = resolvedSpaceForProposal(id: id, explicitSpace: space)
+        guard let rev = readyRevision(),
+              proposalTargetsReady(for: id),
+              proposalSpaceReady(for: id, resolvedSpace: resolvedSpace) else { return }
         await performWrite(clearDraftOnSuccess: true) {
-            switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .keep, text: nil, space: nil, subject: nil, save: explicitSave) {
+            switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .keep, text: nil, space: resolvedSpace, subject: nil, save: explicitSave) {
             case .success(let out):
                 self.recordUndoable(out.undoableOpIds)
                 self.vaultRevision = out.vaultRevision
@@ -1104,9 +1142,13 @@ public final class DeskEngineMemoryModel {
         guard proposals.first(where: { $0.id == id })?.kind != "retire" else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let rev = (selectedId == id ? draftExpectedRevision() : readyRevision())
-        guard !trimmed.isEmpty, let rev, proposalTargetsReady(for: id) else { return }
+        let resolvedSpace = resolvedSpaceForProposal(id: id, explicitSpace: space)
+        guard !trimmed.isEmpty,
+              let rev,
+              proposalTargetsReady(for: id),
+              proposalSpaceReady(for: id, resolvedSpace: resolvedSpace) else { return }
         await performWrite(clearDraftOnSuccess: true, rebaseDraftOnConflict: selectedId == id) {
-            switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .edit, text: trimmed, space: space, subject: subject, save: explicitSave) {
+            switch await self.provider.decide(expectedRevision: rev, proposalId: id, action: .edit, text: trimmed, space: resolvedSpace, subject: subject, save: explicitSave) {
             case .success(let out):
                 self.recordUndoable(out.undoableOpIds)
                 self.vaultRevision = out.vaultRevision
@@ -1302,6 +1344,22 @@ public final class DeskEngineMemoryModel {
         }
         // `ids` arrives newest-first from the helper; prepend so `undoStack.first` is always newest.
         undoStack.insert(contentsOf: ids, at: 0)
+    }
+
+    private func resolvedSpaceForProposal(id: String, explicitSpace: String?) -> String? {
+        if let explicitSpace, !explicitSpace.isEmpty { return explicitSpace }
+        guard let proposal = proposals.first(where: { $0.id == id }),
+              proposal.space == nil,
+              proposal.kind == "new" || proposal.kind == "merge",
+              selectedId == id else { return nil }
+        return selectedProposalSpaceId
+    }
+
+    private func proposalSpaceReady(for proposalId: String, resolvedSpace: String?) -> Bool {
+        guard let proposal = proposals.first(where: { $0.id == proposalId }) else { return true }
+        guard proposal.space == nil && (proposal.kind == "new" || proposal.kind == "merge") else { return true }
+        guard let resolvedSpace, !resolvedSpace.isEmpty else { return false }
+        return spaces.isEmpty || spaces.contains(where: { $0.id == resolvedSpace })
     }
 
     private func resetProposalTargets() {
