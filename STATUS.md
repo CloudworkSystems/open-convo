@@ -83,13 +83,12 @@ chats only). Scope:
   trial passed on December 3 and 5
   ([results](docs/plans/engine-join-owner-trial.md)). Plan:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
-- Engine join, slice 3 (one shared memory): plan, Contract v2, and 48 pinned
-  shared test vectors merged (#353; engine slices 3.1 to 3.3 are merged in
-  CONVO-CORE), Contract v2 Swift client and settings guards merged (#354), and
-  native AppKit Memory window merged (#355). PR 2b/4 wires Contract v2 into
-  supervisor launch rules, spawner, `EngineHelperConnection`,
-  `EngineHelperDeskControls`, `EngineJoin`, and True Convo Test's Desk status
-  row (real app untouched; awaits owner approval and trial). Plan:
+- Engine join, slice 3 (one shared memory): built. True Convo Test starts the
+  Contract v2 engine helper against an isolated invented test safe and opens the
+  native AppKit Memory window (#353, #354, #355, #358, #359; engine slices 3.1
+  to 3.3 are merged in CONVO-CORE); the real app is unchanged. The owner's trial
+  passed all 11 checks on December 6 and 7, 2026
+  ([results](docs/plans/engine-join-memory-owner-trial.md)). Plan:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
