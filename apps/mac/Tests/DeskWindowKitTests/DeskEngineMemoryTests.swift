@@ -1063,4 +1063,50 @@ final class DeskEngineMemoryTests: XCTestCase {
             XCTAssertTrue(model.offersRetry)
         }
     }
+
+    func testWindowLayoutDoesNotCollapseOnEmptyVaultAndShowsListAndDetailWhenPopulated() async throws {
+        _ = NSApplication.shared
+        let fake = FakeEngineMemory()
+        fake.overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready, vaultRevision: 0, spaces: FakeEngineMemory.spaces,
+            counts: DeskEngineMemoryCounts(memories: 0, inbox: 0, trash: 0, records: 0)
+        ))
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 0, proposals: []))
+        fake.listResult = .success(DeskEngineMemoryList(vaultState: .ready, vaultRevision: 0, memories: []))
+
+        let controller = DeskEngineMemoryWindowController(provider: fake)
+        defer { controller.shutDown() }
+        let window = try XCTUnwrap(controller.window)
+
+        // Initial layout before refresh must not collapse vertically.
+        window.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(window.contentLayoutRect.height, 480)
+        XCTAssertGreaterThanOrEqual(controller.splitView.frame.height, 360)
+
+        // Empty initialized vault: empty-state message and right detail pane stay visible with non-zero frames.
+        await controller.model.refresh()
+        window.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(window.contentLayoutRect.height, 480)
+        XCTAssertFalse(controller.emptyLabel.isHidden)
+        XCTAssertEqual(controller.emptyLabel.stringValue, DeskEngineMemoryWording.emptyVault)
+        XCTAssertGreaterThanOrEqual(controller.emptyLabel.frame.width, 200)
+        XCTAssertGreaterThanOrEqual(controller.emptyLabel.frame.height, 20)
+        XCTAssertGreaterThanOrEqual(controller.detailScroll.frame.width, 300)
+        XCTAssertGreaterThanOrEqual(controller.detailScroll.frame.height, 160)
+
+        // Populated inbox + selection: list, detail scroll, and draft box all have real visible frames.
+        fake.overviewResult = .success(DeskEngineMemoryOverview(
+            vaultState: .ready, vaultRevision: 1, spaces: FakeEngineMemory.spaces,
+            counts: DeskEngineMemoryCounts(memories: 0, inbox: 1, trash: 0, records: 1)
+        ))
+        fake.inboxResult = .success(DeskEngineMemoryInbox(vaultState: .ready, vaultRevision: 1, proposals: [FakeEngineMemory.sampleRegularProposal]))
+        await controller.model.refresh()
+        await controller.model.selectItem(FakeEngineMemory.sampleRegularProposal.id)
+        window.layoutIfNeeded()
+        XCTAssertFalse(controller.listScroll.isHidden)
+        XCTAssertGreaterThanOrEqual(controller.listScroll.frame.height, 200)
+        XCTAssertGreaterThanOrEqual(controller.detailScroll.frame.height, 160)
+        XCTAssertFalse(controller.draftField.isHidden)
+        XCTAssertGreaterThanOrEqual(controller.draftField.frame.height, 64)
+    }
 }
