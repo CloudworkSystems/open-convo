@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 @testable import EngineHelperClient
 import ParticipantProcess
@@ -663,13 +664,42 @@ struct EngineHelperMemorySettingsTests {
         #expect(unset.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
         #expect(unset.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
 
-        // Half-set memory -> helper still allowed in v1 mode (validatedMemoryLaunch == nil).
+        // Half-set memory with valid isolated path -> helper still allowed in v1 mode (validatedMemoryLaunch == nil).
         let halfSet = EngineHelperSettings(
             nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
             memory: EngineHelperMemorySettings(vaultDir: testVault, memoryDbPath: "", keysMode: .testKeychain)
         )
         #expect(halfSet.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
         #expect(halfSet.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
+
+        // Half-set memory pointing at real vault, real memory.db, relative path, or real Keychain -> refuses startup!
+        let halfRealVault = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: realVault + "/sub", memoryDbPath: "", keysMode: .testKeychain)
+        )
+        #expect(halfRealVault.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .refusedRealVault)
+        #expect(halfRealVault.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+
+        let halfRealDb = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: "", memoryDbPath: realMemDb, keysMode: .testKeychain)
+        )
+        #expect(halfRealDb.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .refusedRealMemoryDb)
+        #expect(halfRealDb.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+
+        let halfRelative = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: "relative/vault", memoryDbPath: "", keysMode: .testKeychain)
+        )
+        #expect(halfRelative.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .invalidPath)
+        #expect(halfRelative.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
+
+        let emptyRealKeychain = EngineHelperSettings(
+            nodePath: fakeNode.path, helperPath: fakeHelper.path, logbookPath: testLogbook,
+            memory: EngineHelperMemorySettings(vaultDir: "", memoryDbPath: "", keysMode: .keychain)
+        )
+        #expect(emptyRealKeychain.memory?.refusal(realVaultDir: realVault, realMemoryDbPath: realMemDb) == .refusedRealKeychain)
+        #expect(emptyRealKeychain.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == .notSet)
 
         // Real vault -> refuses to start helper at all.
         let hitRealVault = EngineHelperSettings(
@@ -687,5 +717,321 @@ struct EngineHelperMemorySettingsTests {
         #expect(validV2.refusal(realLogbook: realLogbook, realVaultDir: realVault, realMemoryDbPath: realMemDb) == nil)
         let launch = validV2.validatedMemoryLaunch(realVaultDir: realVault, realMemoryDbPath: realMemDb)
         #expect(launch == EngineHelperMemoryLaunch(vaultDir: testVault, memoryDbPath: testMemDb, keysMode: "test-keychain"))
+
+        // EngineHelperStatus.line(expectedVersion:) formats version mismatch with expected version.
+        #expect(EngineHelperStatus.versionMismatch(seen: 1).line(expectedVersion: 2)
+            == "Engine: version 1 doesn't match this app's version 2")
+        #expect(EngineHelperStatus.versionMismatch(seen: 2).line
+            == "Engine: version 2 doesn't match this app's version 1")
+    }
+}
+
+@Suite("Engine helper client v2: live Connection under the real supervisor", .enabled(if: Node.path != nil), .serialized)
+struct EngineHelperV2LiveTests {
+    private static let fakeV2HelperSource = #"""
+    import { readFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    const args = process.argv.slice(2);
+    const flag = (name) => {
+      const idx = args.indexOf(name);
+      return idx >= 0 ? (args[idx + 1] ?? "") : "";
+    };
+    const db = flag("--db");
+    const vault = flag("--vault");
+    const memDb = flag("--memory-db");
+    const keys = flag("--keys");
+    const contract = flag("--contract");
+    const doc = JSON.parse(readFileSync(new URL("./engine-helper-v2.json", import.meta.url), "utf8"));
+    const findCase = (name) => doc.cases.find((c) => c.name === name);
+    const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+    const rl = createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      const req = JSON.parse(line);
+      if (db.includes("v1-mismatch") && req.operation === "hello") {
+        send({ v: 1, requestId: req.requestId, operation: "hello", outcome: "refused", reason: "unsupported-version" });
+        return;
+      }
+      if (db.includes("v1-mode")) {
+        if (req.operation === "hello") {
+          send({ v: 1, requestId: req.requestId, operation: "hello", outcome: "ok", name: "fake-v1", helperVersion: "0.1.0", contractVersion: 1, operations: ["hello", "runs.list", "runs.get", "bye"], logbook: "ready" });
+          return;
+        }
+        if (req.operation === "runs.list") {
+          send({ v: 1, requestId: req.requestId, operation: "runs.list", outcome: "ok", logbook: "ready", runs: [], truncated: false });
+          return;
+        }
+        if (req.operation === "bye") {
+          send({ v: 1, requestId: req.requestId, operation: "bye", outcome: "ok" });
+          process.exit(0);
+        }
+      }
+      // Verify strict Contract v2 CLI flags on launch.
+      if (contract !== "2" || !vault || !memDb || (keys !== "memory" && keys !== "test-keychain")) {
+        send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "invalid-payload" });
+        return;
+      }
+      if (db.includes("bad-v2-reply") && req.operation === "memory.overview") {
+        process.stdout.write("not-json\n");
+        return;
+      }
+      if (req.operation === "hello") {
+        const reply = { ...findCase("hello, sample logbook and ready vault").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "runs.list") {
+        const reply = { ...findCase("runs.list under v2").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "memory.overview") {
+        const reply = { ...findCase("memory.overview, ready sample vault").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "memory.list") {
+        // Strict key + limit clamp verification (matches memory.ts onlyKeys(["space", "limit"]) & max 200).
+        const allowed = new Set(["space", "limit"]);
+        for (const key of Object.keys(req.payload)) {
+          if (!allowed.has(key)) {
+            send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "unknown-field" });
+            return;
+          }
+        }
+        if (req.payload.limit !== undefined && (req.payload.limit < 1 || req.payload.limit > 200)) {
+          send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "invalid-payload" });
+          return;
+        }
+        const reply = { ...findCase("memory.list, ready sample vault").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "memory.get") {
+        // Strict key check: must send "memoryId", never "id".
+        const keysSent = Object.keys(req.payload);
+        if (keysSent.length !== 1 || keysSent[0] !== "memoryId") {
+          send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "unknown-field" });
+          return;
+        }
+        const reply = { ...findCase("memory.get, ready memory with history and recentUndoableOps").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "memory.search") {
+        if (req.payload.limit !== undefined && (req.payload.limit < 1 || req.payload.limit > 50)) {
+          send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "invalid-payload" });
+          return;
+        }
+        const reply = { ...findCase("memory.search, confirmed memory hit in space studio").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "memory.spaceAdd") {
+        const expected = ["expectedRevision", "id", "kind", "name"];
+        const actual = Object.keys(req.payload).sort();
+        if (JSON.stringify(actual) !== JSON.stringify(expected) || !["business", "family"].includes(req.payload.kind)) {
+          send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "invalid-payload" });
+          return;
+        }
+        const reply = { ...findCase("memory.spaceAdd, adds a family space").reply, requestId: req.requestId };
+        send(reply);
+        return;
+      }
+      if (req.operation === "memory.correct") {
+        send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "revision-conflict" });
+        return;
+      }
+      if (req.operation === "bye") {
+        send({ v: 2, requestId: req.requestId, operation: "bye", outcome: "ok" });
+        process.exit(0);
+      }
+      send({ v: 2, requestId: req.requestId, operation: req.operation, outcome: "refused", reason: "unknown-operation" });
+    });
+    rl.on("close", () => process.exit(0));
+    """#
+
+    private struct V2Setup {
+        let root: URL
+        let helper: String
+        let work: URL
+        let token: String
+
+        func path(_ name: String) -> String { root.appendingPathComponent(name).path }
+
+        func processes() -> [String] {
+            let pipe = Pipe()
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            task.arguments = ["-f", token]
+            task.standardOutput = pipe
+            try? task.run()
+            task.waitUntilExit()
+            let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return text.split(separator: "\n").map(String.init)
+        }
+
+        func remove() { try? FileManager.default.removeItem(at: root) }
+    }
+
+    private static func makeSetup() throws -> V2Setup {
+        let token = "invented-engine-v2-\(UUID().uuidString.lowercased())"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(token)
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        _ = chmod(root.path, 0o700)
+        _ = chmod(work.path, 0o700)
+        let helper = root.appendingPathComponent("fake-v2-helper.mjs")
+        try fakeV2HelperSource.write(to: helper, atomically: true, encoding: .utf8)
+        try CasesV2.data.write(to: root.appendingPathComponent("engine-helper-v2.json"))
+        return V2Setup(root: root, helper: helper.path, work: work, token: token)
+    }
+
+    @Test("Live Contract v2 launch verifies wire payloads (memoryId, spaceAdd id, limit clamps), refusals, and clean stop")
+    func liveV2HappyPathAndWirePayloads() async throws {
+        let setup = try Self.makeSetup()
+        defer { setup.remove() }
+
+        let settings = EngineHelperSettings(
+            nodePath: Node.path!,
+            helperPath: setup.helper,
+            logbookPath: setup.path("invented-v2-trace.db"),
+            memory: EngineHelperMemorySettings(
+                vaultDir: setup.path("invented-vault"),
+                memoryDbPath: setup.path("invented-memory.db"),
+                keysMode: .memory
+            )
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: Built.supervisor,
+            workParent: setup.work,
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db"
+        )
+
+        #expect(await conn.start() == .running(version: "0.1.0"))
+        #expect(await conn.activeContractVersion == 2)
+        #expect(await conn.expectedContractVersion == 2)
+
+        let runs = try await conn.listRuns()
+        #expect(runs.runs.count == 1)
+        let ov = try await conn.memoryOverview()
+        #expect(ov.counts.inbox == 3)
+        // Clamps limit=999 -> 200 and omits disallowed keys.
+        let list = try await conn.memoryList(space: "studio", limit: 999)
+        #expect(list.memories.count == 2)
+        // Sends "memoryId" on the wire, never "id".
+        let detail = try await conn.memoryGet(id: "m-0001")
+        #expect(detail.memory.id == "m-0001")
+        // Clamps search limit=999 -> 50.
+        let search = try await conn.memorySearch(query: "Tuesday", space: "studio", limit: 999)
+        #expect(search.hits.count == 1)
+        // Sends "id", "name", "kind" with EngineHelperAddableSpaceKind.
+        let added = try await conn.memorySpaceAdd(expectedRevision: 26, id: "family-hub", name: "Invented Family", kind: .family)
+        #expect(added.space.id == "family-hub")
+
+        // Refusal keeps the live v2 helper running.
+        await #expect(throws: EngineHelperError.refused("revision-conflict")) {
+            _ = try await conn.memoryCorrect(expectedRevision: 1, memoryId: "m-0001", text: "Updated")
+        }
+        #expect(await conn.status == .running(version: "0.1.0"))
+
+        await conn.stop()
+        #expect(await conn.status == .stopped)
+        #expect(await waitUntil(seconds: 10) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+    }
+
+    @Test("Live Contract v2 start against a v1 unsupported-version helper reports versionMismatch(seen: 1) with expectedContractVersion == 2")
+    func liveV2AgainstV1UnsupportedVersion() async throws {
+        let setup = try Self.makeSetup()
+        defer { setup.remove() }
+
+        let settings = EngineHelperSettings(
+            nodePath: Node.path!,
+            helperPath: setup.helper,
+            logbookPath: setup.path("invented-v1-mismatch.db"),
+            memory: EngineHelperMemorySettings(
+                vaultDir: setup.path("invented-vault"),
+                memoryDbPath: setup.path("invented-memory.db"),
+                keysMode: .memory
+            )
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: Built.supervisor,
+            workParent: setup.work,
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db"
+        )
+
+        #expect(await conn.start() == .versionMismatch(seen: 1))
+        #expect(await conn.expectedContractVersion == 2)
+        #expect(await conn.status.line(expectedVersion: 2) == "Engine: version 1 doesn't match this app's version 2")
+        #expect(await waitUntil(seconds: 10) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+    }
+
+    @Test("Live Contract v1 connection refuses memory ops with memory-not-set while Runs continues")
+    func liveV1RefusesMemoryNotSet() async throws {
+        let setup = try Self.makeSetup()
+        defer { setup.remove() }
+
+        let settings = EngineHelperSettings(
+            nodePath: Node.path!,
+            helperPath: setup.helper,
+            logbookPath: setup.path("invented-v1-mode.db"),
+            memory: nil
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: Built.supervisor,
+            workParent: setup.work,
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db"
+        )
+
+        #expect(await conn.start() == .running(version: "0.1.0"))
+        #expect(await conn.activeContractVersion == 1)
+        await #expect(throws: EngineHelperError.refused("memory-not-set")) {
+            _ = try await conn.memoryOverview()
+        }
+        #expect(await conn.status == .running(version: "0.1.0"))
+        _ = try await conn.listRuns()
+        await conn.stop()
+        #expect(await waitUntil(seconds: 10) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
+    }
+
+    @Test("Live Contract v2 bad reply ends helper as stopped and leaves no process behind")
+    func liveV2BadReplyEndsHelper() async throws {
+        let setup = try Self.makeSetup()
+        defer { setup.remove() }
+
+        let settings = EngineHelperSettings(
+            nodePath: Node.path!,
+            helperPath: setup.helper,
+            logbookPath: setup.path("invented-bad-v2-reply.db"),
+            memory: EngineHelperMemorySettings(
+                vaultDir: setup.path("invented-vault"),
+                memoryDbPath: setup.path("invented-memory.db"),
+                keysMode: .memory
+            )
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: Built.supervisor,
+            workParent: setup.work,
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db"
+        )
+
+        #expect(await conn.start() == .running(version: "0.1.0"))
+        await #expect(throws: EngineHelperError.badReply) {
+            _ = try await conn.memoryOverview()
+        }
+        #expect(await conn.status == .stopped)
+        #expect(await waitUntil(seconds: 10) { setup.processes().isEmpty }, "no process left: \(setup.processes())")
     }
 }
