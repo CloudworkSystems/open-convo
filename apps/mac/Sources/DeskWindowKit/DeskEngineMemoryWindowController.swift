@@ -46,7 +46,9 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
     let restoreButton = NSButton(title: DeskEngineMemoryWording.restoreButton, target: nil, action: nil)
     let undoForgetButton = NSButton(title: DeskEngineMemoryWording.undoForgetButton, target: nil, action: nil)
 
-    private let listScroll = NSScrollView()
+    let listScroll = NSScrollView()
+    let detailScroll = NSScrollView()
+    let splitView = NSStackView()
     private let inboxActions = NSStackView()
     private let memoryActions = NSStackView()
     private let trashActions = NSStackView()
@@ -114,14 +116,21 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         toolbar.orientation = .horizontal
         toolbar.alignment = .centerY
         toolbar.spacing = 8
+        toolbar.setContentHuggingPriority(.required, for: .vertical)
+        toolbar.setContentCompressionResistancePriority(.required, for: .vertical)
 
         noticeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        noticeLabel.setContentHuggingPriority(.required, for: .vertical)
+        noticeLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         caveatLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         caveatLabel.textColor = .secondaryLabelColor
+        caveatLabel.setContentHuggingPriority(.required, for: .vertical)
+        caveatLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("memory-row"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.headerView = nil
         table.rowHeight = 40
         table.dataSource = self
@@ -131,31 +140,49 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
 
         listScroll.documentView = table
         listScroll.hasVerticalScroller = true
+        listScroll.borderType = .bezelBorder
         listScroll.translatesAutoresizingMaskIntoConstraints = false
-        listScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
+        listScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+        listScroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        emptyLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         let left = NSStackView(views: [emptyLabel, listScroll])
         left.orientation = .vertical
         left.alignment = .leading
+        left.distribution = .fill
         left.spacing = 8
+        emptyLabel.widthAnchor.constraint(equalTo: left.widthAnchor).isActive = true
         listScroll.widthAnchor.constraint(equalTo: left.widthAnchor).isActive = true
 
+        detailText.frame = NSRect(x: 0, y: 0, width: 460, height: 240)
         detailText.isEditable = false
         detailText.isSelectable = true
         detailText.drawsBackground = false
         detailText.font = .systemFont(ofSize: NSFont.systemFontSize)
         detailText.textContainerInset = NSSize(width: 8, height: 8)
+        detailText.isHorizontallyResizable = false
+        detailText.isVerticallyResizable = true
         detailText.autoresizingMask = [.width]
-        let detailScroll = NSScrollView()
+        detailText.minSize = NSSize(width: 0, height: 0)
+        detailText.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        detailText.textContainer?.widthTracksTextView = true
+        detailText.textContainer?.containerSize = NSSize(width: 460, height: CGFloat.greatestFiniteMagnitude)
         detailScroll.documentView = detailText
         detailScroll.hasVerticalScroller = true
         detailScroll.drawsBackground = false
+        detailScroll.borderType = .bezelBorder
+        detailScroll.translatesAutoresizingMaskIntoConstraints = false
+        detailScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+        detailScroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         draftField.placeholderString = "Edit memory wording here…"
         draftField.delegate = self
         draftField.usesSingleLineMode = false
         draftField.lineBreakMode = .byWordWrapping
+        draftField.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        draftField.setContentCompressionResistancePriority(.required, for: .vertical)
 
         proposalSpacePopup.target = self
         proposalSpacePopup.action = #selector(proposalSpaceChanged(_:))
@@ -165,6 +192,7 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         inboxActions.orientation = .horizontal
         inboxActions.spacing = 8
         inboxActions.setViews([proposalSpacePopup, keepButton, editKeepButton, dropButton], in: .leading)
+        inboxActions.setContentHuggingPriority(.required, for: .vertical)
 
         configureButton(saveEditButton, action: #selector(saveEditPressed(_:)))
         configureButton(pinButton, action: #selector(pinPressed(_:)))
@@ -184,44 +212,60 @@ public final class DeskEngineMemoryWindowController: NSWindowController, NSTable
         memoryActions.alignment = .leading
         memoryActions.spacing = 6
         memoryActions.setViews([memoryRow1, memoryRow2], in: .top)
+        memoryActions.setContentHuggingPriority(.required, for: .vertical)
 
         configureButton(restoreButton, action: #selector(restorePressed(_:)))
         configureButton(undoForgetButton, action: #selector(undoForgetPressed(_:)))
         trashActions.orientation = .horizontal
         trashActions.spacing = 8
         trashActions.setViews([restoreButton, undoForgetButton], in: .leading)
+        trashActions.setContentHuggingPriority(.required, for: .vertical)
 
         let right = NSStackView(views: [detailScroll, draftField, inboxActions, memoryActions, trashActions])
         right.orientation = .vertical
         right.alignment = .leading
+        right.distribution = .fill
         right.spacing = 8
         detailScroll.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
+        detailScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
         draftField.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true
+        draftField.heightAnchor.constraint(greaterThanOrEqualToConstant: 64).isActive = true
 
-        let split = NSStackView(views: [left, right])
-        split.orientation = .horizontal
-        split.distribution = .fill
-        split.spacing = 12
-        left.widthAnchor.constraint(equalTo: split.widthAnchor, multiplier: 0.4).isActive = true
+        splitView.orientation = .horizontal
+        splitView.alignment = .top
+        splitView.distribution = .fill
+        splitView.spacing = 12
+        splitView.setViews([left, right], in: .leading)
+        splitView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        left.widthAnchor.constraint(equalTo: splitView.widthAnchor, multiplier: 0.4).isActive = true
+        left.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        left.heightAnchor.constraint(equalTo: splitView.heightAnchor).isActive = true
+        right.heightAnchor.constraint(equalTo: splitView.heightAnchor).isActive = true
 
-        let all = NSStackView(views: [toolbar, noticeLabel, caveatLabel, split])
+        let all = NSStackView(views: [toolbar, noticeLabel, caveatLabel, splitView])
         all.orientation = .vertical
         all.alignment = .leading
+        all.distribution = .fill
         all.spacing = 8
         all.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         all.translatesAutoresizingMaskIntoConstraints = false
 
-        let content = NSView()
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 920, height: 600))
         content.addSubview(all)
         window.contentView = content
+        window.contentMinSize = NSSize(width: 760, height: 480)
         NSLayoutConstraint.activate([
             all.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             all.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             all.topAnchor.constraint(equalTo: content.topAnchor),
             all.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             toolbar.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
-            split.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
+            noticeLabel.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
+            caveatLabel.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
+            splitView.widthAnchor.constraint(equalTo: all.widthAnchor, constant: -24),
+            splitView.heightAnchor.constraint(greaterThanOrEqualToConstant: 360),
         ])
+        window.setContentSize(NSSize(width: 920, height: 600))
     }
 
     private func configureButton(_ button: NSButton, action: Selector) {
