@@ -721,12 +721,14 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
     (`rename()`) each exact live workspace entry being replaced or removed
     (both modified files and post-job files being deleted — never copy-then-
     overwrite) into a recoverable pre-undo directory inside `--snapshots-dir`
-    AND install the restored file only if the destination path is still absent
-    (exclusive create / `RENAME_EXCL` / `O_CREAT | O_EXCL`, stopping with a
-    conflict if `EEXIST` occurs because an editor saved into the gap between
-    the backup move and snapshot placement). Test an editor save landing
-    specifically between the backup rename and snapshot placement so the latest
-    saved version can never be silently overwritten.
+    AND stage each restored file completely into a hidden temporary file on the
+    destination volume before publishing it atomically at the destination path
+    only if still absent (`renamex_np(..., RENAME_EXCL)` / `link()` +
+    `unlink()`, never writing directly into the live path with
+    `O_CREAT | O_EXCL`, and stopping with a conflict if `EEXIST` occurs because
+    an editor saved into the gap). Test an editor save landing both during the
+    temporary-file copy and between the backup rename and atomic placement so
+    the latest saved version can never be partially or silently overwritten.
 
 ## Pull Requests, In Order
 
