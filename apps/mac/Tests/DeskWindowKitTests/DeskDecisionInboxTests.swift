@@ -850,4 +850,56 @@ struct DeskDecisionInboxTests {
 
         controller.shutDown()
     }
+
+    @Test("F3 regression: approving an ordinary card with native focus on Approve moves focus to Deny on the next unfenced-override card so a second Space records Deny")
+    func approveAdvanceSyncsNativeFocusToDenyOnOverrideCard() async {
+        let provider = FakeDecisionInboxProvider()
+        let ordinaryCard = makeCard(1, fenceKind: .upload)
+        let overrideCard = makeCard(2, fenceKind: .unfencedOverride, target: "job-ov, claude in /INVENTED_ROOT/work")
+        provider.inboxHandler = { _ in
+            .success(DeskDecisionInboxPage(status: .ready, pending: [ordinaryCard, overrideCard]))
+        }
+        provider.decideHandler = { id, action in
+            .success(DeskDecisionActionOutcome(
+                decisionId: id,
+                decision: action == .approve ? "approve" : "deny",
+                state: action == .approve ? "approved" : "denied"
+            ))
+        }
+
+        let controller = DeskDecisionInboxWindowController(provider: provider)
+        await controller.model.refresh()
+        #expect(controller.model.selectedDecisionId == "dec-0001")
+
+        // 1. User Tabs to Approve on ordinary card dec-0001 and presses Space.
+        let win = controller.window!
+        #expect(win.makeFirstResponder(controller.inspector.approveButton))
+        let firstSpace = controller.handleKeyDown(keyCode: 49, isARepeat: false, charactersIgnoringModifiers: " ")
+        controller.handleKeyUp(keyCode: 49)
+        #expect(firstSpace == true)
+        for _ in 0..<40 where controller.model.selectedDecisionId != "dec-0002" {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(provider.recordedDecisions.count == 1)
+        #expect(provider.recordedDecisions[0].decisionId == "dec-0001")
+        #expect(provider.recordedDecisions[0].action == .approve)
+
+        // 2. Card advances to unfenced-override dec-0002: marker AND native focus MUST NOT stay on Approve!
+        #expect(controller.model.selectedDecisionId == "dec-0002")
+        #expect(controller.model.focusedChoice == .deny)
+        #expect(win.firstResponder !== controller.inspector.approveButton)
+
+        // 3. Pressing Space again MUST record .deny on dec-0002 (never .approve!).
+        let secondSpace = controller.handleKeyDown(keyCode: 49, isARepeat: false, charactersIgnoringModifiers: " ")
+        controller.handleKeyUp(keyCode: 49)
+        #expect(secondSpace == true)
+        for _ in 0..<40 where provider.recordedDecisions.count < 2 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(provider.recordedDecisions.count == 2)
+        #expect(provider.recordedDecisions[1].decisionId == "dec-0002")
+        #expect(provider.recordedDecisions[1].action == .deny)
+
+        controller.shutDown()
+    }
 }

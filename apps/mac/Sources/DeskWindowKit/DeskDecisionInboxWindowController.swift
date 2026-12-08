@@ -563,6 +563,7 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
 
     private var shownRows: [String] = []
     private var isRendering = false
+    private var lastRenderedDecisionId: String?
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
 
     public init(provider: DeskDecisionInboxProviding) {
@@ -652,6 +653,8 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
                 return false
             }
         }
+        if case .previousChoice = decoded, window?.firstResponder === tabControl { return false }
+        if case .nextChoice = decoded, window?.firstResponder === tabControl { return false }
 
         // Unfenced overrides must never be approved by a single-key "a" shortcut.
         if case .triggerAction(.approve) = decoded, model.selectedCard?.fenceKind == .unfencedOverride {
@@ -886,6 +889,17 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
         listTable.reloadData()
         selectCurrentRowInTable()
         inspector.render(model: model)
+        if model.selectedTab == .pending {
+            let currentId = model.selectedDecisionId
+            if currentId != lastRenderedDecisionId {
+                lastRenderedDecisionId = currentId
+                if currentId != nil {
+                    syncNativeChoiceFocusIfNeeded()
+                }
+            }
+        } else {
+            lastRenderedDecisionId = nil
+        }
     }
 
     private func selectCurrentRowInTable() {
