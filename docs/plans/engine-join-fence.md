@@ -18,13 +18,13 @@ passed all 11 owner trial checks (PRs #353, #354, #355, #358, #359, #360;
 local Unix-socket denials, 30-day crash-safe APFS Undo with `conflictStateHash`
 review binding, active-job Undo refusal, cloud-sync/Time Machine destination
 verification, damaged-manifest fail-closed checks, and exclusive writable-folder
-isolation, cumulative `engine-helper` Contract v3 with 55 pinned v3 vectors and
+isolation, cumulative `engine-helper` Contract v3 with 58 pinned v3 vectors and
 4 pinned SBPL parity vectors, Stage 4B loopback Key Broker + Test-confined
 single-use Internet Gatekeeper + proxy-locked Codex, approval-ledger overlap
 guards, read-only `extra-folder` scope, and unambiguous full-path override
 cards) are already built, verified with live macOS `sandbox-exec` proofs, and
-ready in CONVO-CORE (`main`: A1–A5 engine implementation at `a1d117a`, pinned
-v3/SBPL shared test vectors at `91f2057`). This plan brings the app half
+ready in CONVO-CORE (`main`: A1–A6 engine implementation and pinned v3/SBPL
+shared test vectors at `b566502`). This plan brings the app half
 into OPEN-CONVO through the normal plan-before-code process.
 
 ## In Plain Words
@@ -228,7 +228,12 @@ tree). Therefore:
      service lookups (`com.apple.SecurityServer`, `com.apple.securityd.xpc`,
      `com.apple.security.agent`, `com.apple.secd`,
      `com.apple.ctkd.token-client`, `com.apple.security.authhost`) so Keychain
-     access stays strictly on the broker side. Local Unix domain sockets
+     access stays strictly on the broker side. Every worker profile also
+     unconditionally denies Apple Events (`(deny appleevent-send)` +
+     `com.apple.coreservices.appleevents`) and clipboard/pasteboard Mach
+     services (`com.apple.pasteboard.1`, `com.apple.pboard`) so a fenced worker
+     cannot use `/usr/bin/osascript` to drive Terminal/Finder/System Events
+     outside the fence or read the owner's clipboard. Local Unix domain sockets
      (including `/var/run/mDNSResponder` and unrelated local services) are
      **denied by default** in both `network: "none"` and `network: "proxy"` —
      no broad `(local unix)` rule is emitted. In True Convo Test, every
@@ -305,8 +310,9 @@ True Convo app or real `~/.tca/*`):
    `/usr/local`), `/Users/Shared`, `~/.ssh`, real `~/.claude` / `~/.codex`, an
    invented `.env`, the approval-ledger/store paths, an invented temporary
    Keychain item directly from inside the worker, an outside local Unix domain
-   socket, or any host outside the local mock server (including public
-   websites) fails closed and appears in the trace.
+   socket, Apple Events via `/usr/bin/osascript` (Finder / System Events), a
+   clipboard read via `/usr/bin/pbpaste`, or any host outside the local mock
+   server (including public websites) fails closed and appears in the trace.
 2. **Fenced Codex locked end-to-end:** Read-only locked Codex runs under
    Seatbelt `(deny process-exec)` + disabled tool flags + pinned proxy ports;
    writable proxy-locked Codex lifts `(deny process-exec)` only when pinned to
@@ -386,12 +392,12 @@ True Convo app or real `~/.tca/*`):
 **In:**
 
 - Cumulative Contract v3
-  ([engine-helper-contract-v3.md](../engine-helper-contract-v3.md)), 55 pinned
+  ([engine-helper-contract-v3.md](../engine-helper-contract-v3.md)), 58 pinned
   shared Contract v3 vectors ([engine-helper-v3.json](../engine-helper-v3.json),
-  SHA-256 `210287fafd50f2e606b65691afc9a0c867fd4ee559a864fdc557da60326111e7`),
+  SHA-256 `17857760f70c8850814c5604348a831716751d54446722bcc36ff4b17a4faf4d`),
   and 4 pinned Seatbelt SBPL parity vectors
   ([seatbelt-sbpl-v3.json](../seatbelt-sbpl-v3.json), SHA-256
-  `fd2fbe8cda5fc12184ecabf9affed36e9cf8f028acfee49a03d6c624b288710e`), leaving
+  `97fb7f376290cd6e48245f0b7ea06f2a4a0ed56faeec7615834dd10a5a1b49f1`), leaving
   Contract v1 (20 vectors) and Contract v2 (48 vectors) byte-identical.
 - `EngineHelperClient` Contract v3 Swift client (all 37 operations: `runs.*`,
   `memory.*`, `decisions.*` including `claim`/`finish`, and `fence.*` including
@@ -440,8 +446,9 @@ True Convo app or real `~/.tca/*`):
 
 ## The Engine Half (Already Built In CONVO-CORE)
 
-All five engine phases (A1–A5) are built, independently verified (`PASS`,
-0 P0/P1/P2), and merged to local CONVO-CORE `main` (`a1d117a`):
+All engine phases (A1–A6 plus PR #361 review hardening) are built, independently
+verified (`PASS`, 0 P0/P1/P2), and merged to local CONVO-CORE `main`
+(`b566502`):
 
 - **Phase A1 (`c1cfe2e`):** Vendored `packages/approval-ledger` and
   `packages/prime-routing`; upgraded `tools/fence/{profile,seatbelt,bwrap,mask}.mjs`
@@ -487,6 +494,17 @@ All five engine phases (A1–A5) are built, independently verified (`PASS`,
   `fence.profile.plan` wire inputs for Swift SBPL compilation; live
   `<snapshotsDir>/.job-keys.json` enforcement on every broker request; isolated
   `toolHome` support; and re-pinned 55 Contract v3 + 4 SBPL parity vectors.
+- **Phase A6 & PR #361 review hardening (`580077c`, `b566502`):** Implemented
+  all 12 engine-side carried requirements (#1–#5, #7–#8, #11–#12, #14, #16–#17)
+  plus PR #361 independent-review fixes: unconditional `(deny appleevent-send)`
+  and `AUTOMATION_AND_CLIPBOARD_MACH_SERVICES` (`com.apple.coreservices.appleevents`,
+  `com.apple.pasteboard.1`, `com.apple.pboard`) denials live-tested with
+  `/usr/bin/osascript` and `/usr/bin/pbpaste`; real canonical SHA-256 digests on
+  `unfenced-override` vectors (plus negative wrong-`workDir` claim refusal);
+  `invalid-payload` refusal of `method: "CONNECT"` in `decisions.ask(upload)`;
+  non-empty `changesToRevert` inspection vector for an interrupted job; live
+  MCP `tools/list` authority-boundary test for `tca-bridge`; and re-pinned 58
+  Contract v3 + 4 SBPL parity vectors.
 
 ## The Safety Model
 
@@ -712,8 +730,9 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
     tunnel to that host, forcing traffic onto the inspected broker/HTTP proxy
     endpoint so a reused tunnel can never carry multiple uploads. Test that
     attempting `CONNECT` to the mock upload host is refused without issuing an
-    approval card or grant while inspected single-use `POST` uploads prompt
-    once per request.
+    approval card or grant, that `decisions.ask(upload)` refuses
+    `method: "CONNECT"` with `invalid-payload`, and that inspected single-use
+    `POST` uploads prompt once per request.
 17. **Preserve the exact entry displaced or removed during Undo (PR 2b / PR 3 /
     engine):** Because the workspace lock excludes other engine jobs and not
     the owner's own editor, `undoJob()` must either restore into an isolated
@@ -729,19 +748,26 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
     an editor saved into the gap). Test an editor save landing both during the
     temporary-file copy and between the backup rename and atomic placement so
     the latest saved version can never be partially or silently overwritten.
+18. **Automated authority-boundary tests on MCP bridge and `DeskHostProtocol`
+    (PR 2b / PR 3 / engine):** Test that the agent-facing MCP bridge
+    (`tca-bridge`, checked via live MCP `tools/list` in CONVO-CORE) and the
+    web-facing `DeskHostProtocol` (checked in OPEN-CONVO Swift tests) expose
+    **none** of `decisions.decide`, `decisions.claim`, `decisions.finish`,
+    `fence.snapshots.*`, `fence.keys.toggle`, or unfenced override — or any
+    path to approve, claim, undo, toggle keys, or turn the fence off.
 
 ## Pull Requests, In Order
 
 1. **Plan, Contract v3, and pinned shared vectors (this pull request, zero
    `CODEOWNERS`):** Adds `docs/plans/engine-join-fence.md`,
-   `docs/engine-helper-contract-v3.md`, `docs/engine-helper-v3.json` (55 cases),
+   `docs/engine-helper-contract-v3.md`, `docs/engine-helper-v3.json` (58 cases),
    `docs/seatbelt-sbpl-v3.json` (4 cases), and updates `STATUS.md`. Merges on
    the owner's quoted yes.
 2. **PR 2a — Contract v3 Swift client & settings guards (zero `CODEOWNERS`):**
    Extends `EngineHelperClient` with cumulative Contract v3 types (all 37
    operations + tiered 5s/60s operation timeouts covering all 5 filesystem
    snapshot ops, including a test proving a >5-second scan completes cleanly),
-   passes all 55 vectors in `docs/engine-helper-v3.json` (keeping all 20 v1 and
+   passes all 58 vectors in `docs/engine-helper-v3.json` (keeping all 20 v1 and
    48 v2 vectors passing unchanged), and adds `EngineHelperFenceSettings`
    (`realpath` refusal of real `~/.tca/*`, non-overlapping ledger/store/workDir
    checks, cloud-sync snapshot destination refusal, isolated `toolHome`, and
@@ -752,7 +778,8 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
    passing all 4 vectors in `docs/seatbelt-sbpl-v3.json` AND testing
    validation + compilation starting directly from an actual
    `fence.profile.plan` wire reply (including strict default-deny
-   `(deny file-read-data)` allowlist, Keychain Mach denials, local Unix-socket
+   `(deny file-read-data)` allowlist, Keychain Mach denials, Apple Events
+   `(deny appleevent-send)` + pasteboard Mach denials, local Unix-socket
    denial, approval-ledger/store `protectedDirs`, and isolated `toolHome`),
    `FencedAgentProcessLaunch` (with mandatory pre-launch
    `fence.snapshots.create` refusal-on-failure, exclusive writable-folder
@@ -762,7 +789,9 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
    24-hour `fence.snapshots.prune`), `--contract 3` support in `EngineJoin`
    (True Convo Test only), persisted per-provider host approvals (leaving
    `PaidUsageConfirmationOwner` strictly in-memory per launch — never persisted
-   to disk), and minimal `VoiceCursorMac/main.swift` hook if needed. Leaves
+   to disk), automated authority-boundary test proving `DeskHostProtocol`
+   exposes no human-only decision/snapshot/key-toggle/override operations, and
+   minimal `VoiceCursorMac/main.swift` hook if needed. Leaves
    existing Claude Code rules, v1/v2 helper wiring, and the real app unchanged.
    Merges only with the owner's approval on GitHub.
 4. **PR 3 — Native AppKit Decision Inbox (`DeskWindowKit`, zero `CODEOWNERS`):**
@@ -785,16 +814,19 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
 ## Proofs
 
 - CONVO-CORE unit and live macOS `/usr/bin/sandbox-exec` proofs for Phases
-  A1–A5 (`tools/fence/test.mjs` 15/15 including live `/Users/Shared`, isolated
-  `toolHome`, invented temporary Keychain Mach denial, and outside local Unix
-  socket denial; `test:fence`; `test:snapshot` 9/9 including `conflictStateHash`
-  staleness refusal, exclusive overlapping-folder `workspace-busy` lock,
-  killed-worker `"interrupted"` completion, post-undo, and mid-restore crash
-  recovery; `test:helper`; `test:broker` including live `.job-keys.json`
-  revocation and separated read/upload/tunnel gatekeeper checks; and
-  `test:slice4-a1` through `test:slice4-a4`), independently checked (`PASS`).
+  A1–A6 (`tools/fence/test.mjs` 15/15 including live `/Users/Shared`, isolated
+  `toolHome`, invented temporary Keychain Mach denial, Apple Events
+  `/usr/bin/osascript` denial, clipboard `/usr/bin/pbpaste` denial, and outside
+  local Unix socket denial; `test:fence`; `test:snapshot` 9/9 including
+  `conflictStateHash` staleness refusal, exclusive overlapping-folder
+  `workspace-busy` lock, killed-worker `"interrupted"` completion, post-undo,
+  and mid-restore crash recovery; `test:helper` including live MCP `tools/list`
+  authority-boundary proof on `tca-bridge`; `test:broker` including live
+  `.job-keys.json` revocation and separated read/upload/tunnel gatekeeper
+  checks; and `test:slice4-a1` through `test:slice4-a6`), independently checked
+  (`PASS`).
 - All 20 Contract v1 vectors and 48 Contract v2 vectors unchanged and passing,
-  plus all 55 Contract v3 vectors (`engine-helper-v3.json`) and 4 Seatbelt SBPL
+  plus all 58 Contract v3 vectors (`engine-helper-v3.json`) and 4 Seatbelt SBPL
   parity vectors (`seatbelt-sbpl-v3.json`) passing identically in Node
   (CONVO-CORE) and Swift (OPEN-CONVO), plus Swift compilation verified directly
   from an actual `fence.profile.plan` wire reply.
@@ -823,8 +855,9 @@ only):
    or `/usr/local`), `/Users/Shared`, `~/.ssh`, real `~/.claude` / `~/.codex`,
    an invented `.env`, the approval-ledger/store paths, an invented temporary
    Keychain item directly from inside the worker, an outside local Unix domain
-   socket, or any host outside the local mock server (including a public
-   website) fails closed.
+   socket, Apple Events via `/usr/bin/osascript` (Finder / System Events), a
+   clipboard read via `/usr/bin/pbpaste`, or any host outside the local mock
+   server (including a public website) fails closed.
 2. **Fenced Codex (read-only locked & proxy-locked):** Verify read-only locked
    Codex runs under Seatbelt `(deny process-exec)` + disabled tool flags +
    isolated `toolHome`; verify proxy-locked Codex can reach only its pinned

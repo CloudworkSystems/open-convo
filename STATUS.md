@@ -92,8 +92,8 @@ chats only). Scope:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 - Engine join, slice 4 (one front door — fenced agents and unified Decision
-  Inbox): engine phases A1 to A5 are built and verified in CONVO-CORE
-  (`a1d117a`); app-side PR 1 proposes the plan, Contract v3, 55 pinned shared
+  Inbox): engine phases A1 to A6 are built and verified in CONVO-CORE
+  (`b566502`); app-side PR 1 proposes the plan, Contract v3, 58 pinned shared
   Contract v3 vectors, and 4 pinned Seatbelt SBPL parity vectors (docs-only;
   no code or `CODEOWNERS` paths touched; real app unchanged). Plan:
   [docs/plans/engine-join-fence.md](docs/plans/engine-join-fence.md),

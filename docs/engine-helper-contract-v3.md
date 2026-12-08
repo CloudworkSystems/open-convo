@@ -9,7 +9,7 @@ bounded, human-only operations for the `packages/approval-ledger` Decision Inbox
 Plan: [docs/plans/engine-join-fence.md](plans/engine-join-fence.md).
 
 The shared invented test cases are [engine-helper-v3.json](engine-helper-v3.json)
-(55 cases) and the shared Seatbelt SBPL parity cases are
+(58 cases) and the shared Seatbelt SBPL parity cases are
 [seatbelt-sbpl-v3.json](seatbelt-sbpl-v3.json) (4 cases); both Node (CONVO-CORE)
 and Swift (OPEN-CONVO) must pass every one byte-for-byte.
 
@@ -174,12 +174,12 @@ Notes on Decision Inbox shapes and rules:
   <actionTarget>` + optional scrubbed note) strictly from those validated
   fields hashed into `digest` — never letting caller prose spoof a different
   destination or scope:
-  - `upload`: `{host, port? (1..65535), method ("POST"|"PUT"|"PATCH"|"DELETE"|"CONNECT"), path?, jobId?}` -> `actionTarget = "<METHOD> <host>[:<port>]<path>"` (plus ` [job:<jobId>]` if given). Approving and claiming an upload grants **one single-use proxy request** matching that exact `(method, host, port, path)` — never the whole host for the job.
-  - `install`: `{host, packageName?, jobId?}` -> `actionTarget = "<host>"` (plus package / job; rejects secret-shaped `packageName`).
+  - `upload`: `{host, port? (1..65535), method ("POST"|"PUT"|"PATCH"|"DELETE"), path?, jobId?}` -> `actionTarget = "<METHOD> <host>[:<port>]<path>"` (plus ` [job:<jobId>]` if given). `method: "CONNECT"` is **refused** with `invalid-payload` (opaque `CONNECT` tunnels to upload-gated destinations — every destination in Slice 4 — are refused outright, so no approval card or grant may open a tunnel). Approving and claiming an upload grants **one single-use proxy request** matching that exact `(method, host, port, path)` — never the whole host for the job.
+  - `install`: `{host, port? (1..65535), packageName, jobId?}` -> `actionTarget = "<host>[:<port>] (<packageName>)"` (plus ` [job:<jobId>]` if given; rejects secret-shaped `packageName`).
   - `extra-folder`: `{folder (canonical absolute path, non-real-~/.tca in Test), access ("read-only" ONLY in Slice 4; "read-write" is refused), jobId?}` -> `actionTarget = "read-only <folder>"`.
   - `delegation`: `{parentJobId, childJobId, tool, workDir}` -> `actionTarget = "<tool> in <workDir> (<parentJobId> -> <childJobId>)"`.
   - `key-broker-first-use`: `{service, keyName, jobId?}` -> `actionTarget = "<keyName> for <service>"`.
-  - `unfenced-override`: `{jobId, tool, workDir, reason?}` with `actionId = "fence.unfenced-override:<jobId>"`, routed through the exact same `buildCanonicalUnfencedOverrideAction` builder used by `claimUnfencedOverride()`, displaying the full scrubbed canonical `workDir` path (never just the folder basename).
+  - `unfenced-override`: `{jobId, tool, workDir, reason?}` with `actionId = "fence.unfenced-override:<jobId>"`, routed through the exact same `buildCanonicalUnfencedOverrideAction` builder used by `claimUnfencedOverride()`, displaying the full scrubbed canonical `workDir` path (never just the folder basename). Claiming with a digest computed for any different `workDir` or action details is refused with `rule-refused`; the shared vectors below pin real canonical SHA-256 digests directly over the vector's canonical `workDir` (zero placeholder digests).
 - **Decision card** (in `decisions.inbox` and `decisions.status`):
   `{decisionId, actionId, kind, fenceKind, actionTarget, digest, description,
   askedAt, expiresAt, state, answer, answeredAt, source, withdrawnAt, claimId,
@@ -255,9 +255,10 @@ Notes on Fence Governance rules:
     `.undo-in-progress.json`.
 - **Full structured `fence.profile.plan` & independent Swift validation:**
   `fence.profile.plan` never returns an executable Seatbelt SBPL string; it
-  returns all 18 structured parameters (`home`, `workDir`, `readOnly`,
-  `fenceCode`, `tool`, `toolHome`, `toolDirs`, `runtimeDirs`, `protectedNames`,
-  `protectedDirs`, `network`, `proxyPorts`, `denySubprocessExec`,
+  returns all 18 structured parameters (`fenceVersion`, `jobId`, `home`,
+  `workDir`, `readOnly`, `fenceCode`, `tool`, `toolHome`, `toolDirs`,
+  `runtimeDirs`, `protectedNames`, `protectedDirs`, `protectedNamesCount`,
+  `protectedDirsCount`, `network`, `proxyPorts`, `denySubprocessExec`,
   `allowedExecBinary`). Before compiling SBPL in Swift,
   `ParticipantSupervisor` independently validates every field: all paths must
   be canonical absolute paths without traversal; `workDir`/`readOnly`/`toolHome`
@@ -317,7 +318,7 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
 
 ## The Shared Cases
 
-1. **[engine-helper-v3.json](engine-helper-v3.json)** holds **55 invented
+1. **[engine-helper-v3.json](engine-helper-v3.json)** holds **58 invented
    cases** run deterministically at fixed clock `2026-01-10T12:00:00.000Z`
    covering:
    - Missing stores (cases 1–5): `hello`, empty `decisions.inbox`, empty
@@ -331,32 +332,36 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
      `runs.list`, `runs.get` (prompt hidden), `memory.overview`, and
      `memory.list`.
    - Decision Inbox lifecycle, anti-spoofing targets, & single-use claim parity
-     (cases 16–33): `decisions.ask` (`extra-folder` `read-only` with
+     (cases 16–35): `decisions.ask` (`extra-folder` `read-only` with
      authoritative target + secret scrubbing, `extra-folder` `read-write`
      refusal, canonical `unfenced-override` displaying full scrubbed folder
-     path, and `upload` with `port: 18443` and a mismatched caller note proving
-     `actionTarget` comes strictly from validated `details`), `decisions.inbox`
-     (3 pending cards with `fenceKind`, `actionTarget`, and `digest`),
-     `decisions.status` (existing + `decision-not-found` on unknown ID),
-     `decisions.decide` (`defer` keeping pending, `approve` stamping
-     `source: "person"`, `deny` stamping `source: "person"`, `defer` with
-     `withdraw`), empty `decisions.inbox`, full canonical override claim
-     lifecycle (`decisions.ask` -> `decisions.decide(approve)` ->
-     `decisions.claim` succeeding once -> second `decisions.claim` refused with
-     `decision-conflict` -> `decisions.finish` returning `completionOutcome:
-     "done"` alongside envelope `outcome: "ok"`), and full `decisions.history`
-     audit trail.
+     path and real canonical SHA-256 digest, `upload` with `port: 18443` and a
+     mismatched caller note proving `actionTarget` comes strictly from
+     validated `details`, and `upload` refusing `method: "CONNECT"` with
+     `invalid-payload`), `decisions.inbox` (3 pending cards with `fenceKind`,
+     `actionTarget`, and real `digest`), `decisions.status` (existing +
+     `decision-not-found` on unknown ID), `decisions.decide` (`defer` keeping
+     pending, `approve` stamping `source: "person"`, `deny` stamping `source:
+     "person"`, `defer` with `withdraw`), empty `decisions.inbox`, full
+     canonical override claim lifecycle (`decisions.ask` ->
+     `decisions.decide(approve)` -> `decisions.claim` refusing a real digest
+     computed for a different `workDir` with `rule-refused` ->
+     `decisions.claim` succeeding once with the real canonical digest -> second
+     `decisions.claim` refused with `decision-conflict` -> `decisions.finish`
+     returning `completionOutcome: "done"` alongside envelope `outcome: "ok"`),
+     and full `decisions.history` audit trail.
    - Fence governance, concurrent-writer isolation, & state-bound Undo
-     (cases 34–55): `fence.profile.plan` (full 18-field structured proxy params
+     (cases 36–58): `fence.profile.plan` (full 18-field structured proxy params
      including approval-ledger/store `protectedDirs`, isolated `toolHome`, and
      no raw SBPL, plus `rule-refused` when `network: "proxy"` omits
      `proxyPorts`), `fence.snapshots.create`, overlapping active-writer refusal
      (`workspace-busy`), active-job Undo refusal (`workspace-busy`),
      `fence.snapshots.finish` (`status: "completed"` AND killed-worker `status:
      "interrupted"` + `fence.snapshots.inspect` reporting `jobInterrupted:
-     true` and `changesToRevert`), `fence.snapshots.list`,
-     `fence.snapshots.inspect` (`snapshot-not-found` on unknown job + post-job
-     conflict with `conflictStateHash` and `changesToRevert`),
+     true`), `fence.snapshots.list`, `fence.snapshots.inspect`
+     (`snapshot-not-found` on unknown job, post-job conflict with
+     `conflictStateHash` and `changesToRevert`, AND interrupted job with an
+     edited file showing non-empty `changesToRevert` before Undo),
      `fence.snapshots.undo` (`undo-conflict` refusal, stale
      `expectedConflictStateHash` refusal with `conflictStateChanged: true`,
      confirmed byte-for-byte restore with matching `conflictStateHash` on a
@@ -365,41 +370,46 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
      `fence.keys.toggle` (refusing a secret-shaped key name, then enabling
      `STRIPE_KEY`), `fence.keys.list`, and clean `bye`, with `MUST-NOT-APPEAR`
      secret hygiene asserted across every reply.
-   - Additional refusal and crash-recovery paths (`decision-conflict` on defer,
-     `decisions-unreadable` on tampered/symlinked ledgers,
-     `snapshots-unreadable` on damaged manifests or cloud-synced destinations,
-     approval-ledger overlap refusals, dead-PID lock reaping, mid-restore
-     `undoInterrupted: true` recovery, post-undo edit conflict, symlinked
-     `allowedExecBinary`, wire-reply SBPL compilation, and Test-mode `~/.tca/*`
-     refusals) are covered by CONVO-CORE's `helper-v3-unit.mts` and
+   - Additional refusal, authority-boundary, and crash-recovery paths
+     (`decision-conflict` on defer, `decisions-unreadable` on tampered/symlinked
+     ledgers, `snapshots-unreadable` on damaged manifests or cloud-synced
+     destinations, approval-ledger overlap refusals, live MCP `tools/list`
+     authority-boundary proof that `tca-bridge` exposes zero human-only
+     decision/snapshot/key-toggle/override operations, dead-PID lock reaping,
+     mid-restore `undoInterrupted: true` recovery, post-undo edit conflict,
+     symlinked `allowedExecBinary`, wire-reply SBPL compilation, and Test-mode
+     `~/.tca/*` refusals) are covered by CONVO-CORE's `helper-v3-unit.mts` and
      `snapshot-test.mjs` suites.
    - Pinned SHA-256:
-     `210287fafd50f2e606b65691afc9a0c867fd4ee559a864fdc557da60326111e7`
+     `17857760f70c8850814c5604348a831716751d54446722bcc36ff4b17a4faf4d`
      (identical to CONVO-CORE `tca/bridge/scripts/fixtures/engine-helper-v3.json`,
      verified by `tca/bridge/scripts/helper-vectors-v3.mts`).
 2. **[seatbelt-sbpl-v3.json](seatbelt-sbpl-v3.json)** holds **4 synthetic
    Seatbelt SBPL parity cases** (plus `defaultDenyFileReadData: true`,
    `systemReadRoots`, `systemTraverseLiterals`, `xpcDeniedMachServices`,
-   `keychainDeniedMachServices`, `localUnixSocketsAllowedByDefault: false`, and
-   `deniedUnlistedPathSamples: ["/Users/Shared/unapproved-notes.txt",
-   "/opt/invented-private/notes.txt",
+   `keychainDeniedMachServices`, `appleEventSendDenied: true`,
+   `automationAndClipboardDeniedMachServices`,
+   `localUnixSocketsAllowedByDefault: false`, and `deniedUnlistedPathSamples:
+   ["/Users/Shared/unapproved-notes.txt", "/opt/invented-private/notes.txt",
    "/usr/local/invented-private/notes.txt"]`), all enforcing strict global
    `(deny file-read-data)` with minimal system runtime allowlist, denying all 6
-   Keychain Mach services, denying local Unix domain sockets by default, and
-   keeping real `~/.claude`, `~/.codex`, and `~/.gemini` strictly denied via
-   isolated `toolHome`:
+   Keychain Mach services, denying Apple Events (`(deny appleevent-send)` +
+   `com.apple.coreservices.appleevents`) and clipboard/pasteboard Mach services
+   (`com.apple.pasteboard.1`, `com.apple.pboard`), denying local Unix domain
+   sockets by default, and keeping real `~/.claude`, `~/.codex`, and
+   `~/.gemini` strictly denied via isolated `toolHome`:
    - `offline-none-tool` (`network: "none"`, no tool dirs)
    - `proxy-pinned-ports-claude-isolated-toolhome` (`network: "proxy"`,
-     `(remote tcp "localhost:<port>")` + XPC & Keychain Mach denials + no broad
-     local Unix sockets + isolated `toolHome`)
+     `(remote tcp "localhost:<port>")` + XPC, Keychain, Apple Events, and
+     clipboard denials + no broad local Unix sockets + isolated `toolHome`)
    - `codex-process-exec-locked-proxy-isolated-toolhome` (`network: "proxy"`,
-     `(deny process-exec)` + `(allow process-exec (literal ...))` + isolated
-     `toolHome`)
+     `(deny process-exec)` + `(allow process-exec (literal ...))` + Apple
+     Events and clipboard denials + isolated `toolHome`)
    - `proxy-pinned-ports-gemini-isolated-toolhome` (`network: "proxy"`,
-     `(remote tcp "localhost:<port>")` + XPC & Keychain Mach denials + no broad
-     local Unix sockets + isolated `toolHome`)
+     `(remote tcp "localhost:<port>")` + XPC, Keychain, Apple Events, and
+     clipboard denials + no broad local Unix sockets + isolated `toolHome`)
    - Pinned SHA-256:
-     `fd2fbe8cda5fc12184ecabf9affed36e9cf8f028acfee49a03d6c624b288710e`
+     `97fb7f376290cd6e48245f0b7ea06f2a4a0ed56faeec7615834dd10a5a1b49f1`
      (identical to CONVO-CORE `tca/bridge/scripts/fixtures/seatbelt-sbpl-v3.json`,
      verified by `tca/bridge/scripts/sbpl-vectors-v3.mts`).
 
