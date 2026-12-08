@@ -339,16 +339,18 @@ True Convo app or real `~/.tca/*`):
    `expectedConflictStateHash` — if any file changes while the review sheet is
    open, Undo refuses overwrite (`conflictStateChanged: true`) and shows a
    fresh warning.
-5. **Per-job off switch (simulated worker only — real workers refused at
-   launch):** Turning the job fence off for one job shows a plain-English risk
+5. **Per-job off switch (simulated worker only — real workers refused before
+   spawn):** Turning the job fence off for one job shows a plain-English risk
    warning, requires an approved single-use `decisions.claim`, records an
    unfenced event in the logbook, and automatically re-arms the fence on the
    next job (zero global off switch). In True Convo Test on the owner's Mac,
    the Test launcher **refuses the unfenced override for any real provider
    worker before spawning it** and permits the override exclusively for the
-   isolated simulated/fake worker (tested for both refusal of a real worker and
-   completion of the simulated worker), so exercising the override can never
-   contact a live service, read real keys, or alter real files.
+   isolated simulated/fake worker; real-worker refusal is proven in automated
+   PR 2b unit tests using a non-spawning recording test-double spawner (passed
+   an otherwise valid, approved override, asserting zero spawn calls and
+   refusal specifically for selecting a real provider) so even a broken check
+   can never launch a real CLI unfenced on the owner's Mac.
 6. **Provider consent & zero silent spending:** Each cloud provider requires
    its own one-time host approval (persisted across relaunches in the protected
    store); metered/chargeable routes require a **separate** per-provider
@@ -718,10 +720,13 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
     copy when external writers cannot be excluded, OR atomically move
     (`rename()`) each exact live workspace entry being replaced or removed
     (both modified files and post-job files being deleted — never copy-then-
-    overwrite, which leaves a TOCTOU gap) into a recoverable pre-undo directory
-    inside `--snapshots-dir` before placing the snapshot copy. Test an editor
-    save landing after any pre-checks and immediately before the destructive
-    replace/delete step so the latest saved version always remains recoverable.
+    overwrite) into a recoverable pre-undo directory inside `--snapshots-dir`
+    AND install the restored file only if the destination path is still absent
+    (exclusive create / `RENAME_EXCL` / `O_CREAT | O_EXCL`, stopping with a
+    conflict if `EEXIST` occurs because an editor saved into the gap between
+    the backup move and snapshot placement). Test an editor save landing
+    specifically between the backup rename and snapshot placement so the latest
+    saved version can never be silently overwritten.
 
 ## Pull Requests, In Order
 
@@ -861,15 +866,19 @@ only):
      True Convo Test, and verify automatic startup cleanup
      (`fence.snapshots.prune`) removes the expired snapshot without manual
      helper invocation while keeping active or recent snapshots intact.
-5. **Per-job off switch (simulated worker only — real worker refused at
-   launch):** First attempt to launch a real provider worker with the
-   single-job unfenced override in True Convo Test and verify the Test launcher
-   refuses it before spawning; then turn off the job fence for one isolated
-   simulated/fake worker (keeping real `~/.tca/*`, real home files, live
-   network hosts, and real Keychain strictly inaccessible on the owner's Mac),
-   verifying the plain-English risk warning appears, single-use
-   `decisions.claim` is consumed, an unfenced event is logged, and the next job
-   automatically runs fenced again.
+5. **Per-job off switch (simulated worker in owner trial; real-worker refusal
+   verified via non-spawning test double):** First verify via PR 2b's automated
+   test suite (using a recording test-double spawner that cannot launch any
+   real process, given an otherwise valid approved override) that selecting a
+   real provider worker results in zero spawn calls and is refused specifically
+   because the worker is real rather than missing approval (never attempting a
+   live real-provider unfenced spawn during the manual trial). Then, in True
+   Convo Test, turn off the job fence for one isolated simulated/fake worker
+   (keeping real `~/.tca/*`, real home files, live network hosts, and real
+   Keychain strictly inaccessible on the owner's Mac), verifying the
+   plain-English risk warning appears, single-use `decisions.claim` is
+   consumed, an unfenced event is logged, and the next job automatically runs
+   fenced again.
 6. **Provider host persistence vs. separate per-launch metered-spend
    confirmation:** Verify each cloud provider requires its own one-time host
    approval, that an active Claude "paid usage is off"
