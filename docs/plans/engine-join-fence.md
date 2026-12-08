@@ -23,7 +23,8 @@ isolation, cumulative `engine-helper` Contract v3 with 55 pinned v3 vectors and
 single-use Internet Gatekeeper + proxy-locked Codex, approval-ledger overlap
 guards, read-only `extra-folder` scope, and unambiguous full-path override
 cards) are already built, verified with live macOS `sandbox-exec` proofs, and
-ready in CONVO-CORE (`main`, `a1d117a`). This plan brings the app half
+ready in CONVO-CORE (`main`: A1–A5 engine implementation at `a1d117a`, pinned
+v3/SBPL shared test vectors at `91f2057`). This plan brings the app half
 into OPEN-CONVO through the normal plan-before-code process.
 
 ## In Plain Words
@@ -103,31 +104,37 @@ These five architecture choices govern the engine and Mac app implementation:
      server `host:port` list ONLY) and rejects every other destination —
      including public websites and unlisted loopback ports — with `403
      test_target_not_allowed` **before** DNS lookup or forwarding.
-   - **Single-use upload and tunnel grants (never host-wide):** Because an
-     opaque HTTPS `CONNECT` tunnel hides request methods and bodies once
-     opened, **any traffic needing separate per-action upload approval MUST
-     route through an inspected broker or HTTP proxy endpoint**. Host read
-     approval (`approvedHosts`) unlocks inspected reads only; every upload
-     (`POST`/`PUT`/`PATCH`/`DELETE`) and every `CONNECT` tunnel requires a
-     **single-use** grant consumed on one matching request (`method`, `host`,
-     `port`, `path`) backed by a single-use `decisions.claim` so a second
-     request pauses again for a new Decision Card.
+   - **Single-use upload grants and no opaque tunnels on upload-gated
+     destinations:** Because an opaque HTTPS `CONNECT` tunnel hides request
+     methods and bodies once opened (allowing multiple uploads over one reused
+     connection), **the gatekeeper refuses opaque `CONNECT` tunnels to any
+     destination requiring per-upload approval and forces traffic onto the
+     inspected broker or HTTP proxy route**. Host read approval
+     (`approvedHosts`) unlocks inspected reads only; every upload
+     (`POST`/`PUT`/`PATCH`/`DELETE`) requires a **single-use** grant consumed
+     on one matching request (`method`, `host`, `port`, `path`) backed by a
+     single-use `decisions.claim` so a second upload pauses again for a new
+     Decision Card.
 4. **D4 — Native AppKit trust wall:** All safety-fence, credential,
    host-approval, undo, and permission decisions stay strictly in native AppKit
    (`DeskWindowKit/DeskDecisionInboxWindowController`), matching Slice 3's
    native Memory trust wall. WebView `apps/desk` receives only read-only status
    badges and an entry button; inline WebView decision cards stay strictly for
    non-security choices.
-5. **D5 — Generalized provider host & in-memory paid-key consent:** Generalize
-   `DeskHostApprovalControlling` / `HostApprovalDeskControls`
+5. **D5 — Generalized provider host & separate in-memory metered-spend consent:**
+   Generalize `DeskHostApprovalControlling` / `HostApprovalDeskControls`
    (`DeskHostApprovalControls.swift`, *"Approve Anthropic once"*) into
    per-provider one-time host approvals (Anthropic, OpenAI, Google, xAI, Meta)
-   saved in the protected store using generic protocol-driven Swift types, and
-   gate metered API-key routes (Gemini CLI, pay-as-you-go Muse) behind
-   `PaidUsageConfirmationOwner` — strictly **in-memory per launch only** (never
-   persisted across app restarts, and revoked on lock/sleep/logout via
-   `PaidUsageEndSignals`, per
-   [desk-native-participant-contract.md](../desk-native-participant-contract.md)).
+   saved in the protected store using generic protocol-driven Swift types. Keep
+   Claude's existing `PaidUsageConfirmationOwner` strictly to its contract
+   meaning (confirming that paid usage is **off** for a Claude subscription, per
+   [desk-native-participant-contract.md](../desk-native-participant-contract.md)
+   section 17), and gate metered/chargeable API-key routes (Gemini CLI,
+   pay-as-you-go Muse) behind a **separate** per-provider in-memory
+   `MeteredRouteSpendConfirmation` naming the specific provider and chargeable
+   route — strictly **in-memory per launch only** (never persisted across app
+   restarts, never satisfied by an active Claude `PaidUsageConfirmationOwner`,
+   and revoked on lock/sleep/logout via `PaidUsageEndSignals`).
 
 ## Core macOS Process & Trust Boundaries
 
@@ -329,20 +336,23 @@ True Convo app or real `~/.tca/*`):
    `expectedConflictStateHash` — if any file changes while the review sheet is
    open, Undo refuses overwrite (`conflictStateChanged: true`) and shows a
    fresh warning.
-5. **Per-job off switch with non-removable Test boundary:** Turning the job
-   fence off for one job shows a plain-English risk warning, requires an
+5. **Per-job off switch (isolated simulated worker only in Test):** Turning the
+   job fence off for one job shows a plain-English risk warning, requires an
    approved single-use `decisions.claim`, records an unfenced event in the
    logbook, and automatically re-arms the fence on the next job (zero global
-   off switch). In True Convo Test on the owner's Mac, this trial uses a
-   **simulated/fake worker** (or retains a non-removable outer Test wall
-   denying real `~/.tca/*` and real home folders outside the invented
-   workspace) so exercising the override can never read or alter real files.
+   off switch). In True Convo Test on the owner's Mac, this trial uses **only
+   the isolated simulated/fake worker** (never a real live cloud worker without
+   mock-only network and `*.test`-only Keychain isolation) so exercising the
+   override can never contact a live service, read real keys, or alter real
+   files.
 6. **Provider consent & zero silent spending:** Each cloud provider requires
    its own one-time host approval (persisted across relaunches in the protected
-   store); metered routes require `PaidUsageConfirmationOwner` confirmation
-   kept strictly **in memory per launch** (cleared on relaunch and revoked on
-   lock/sleep/logout via `PaidUsageEndSignals`) and never fire on automatic
-   fallback.
+   store); metered/chargeable routes require a **separate** per-provider
+   `MeteredRouteSpendConfirmation` naming the provider and chargeable route
+   (never satisfied by Claude's "paid usage is off"
+   `PaidUsageConfirmationOwner`), kept strictly **in memory per launch**
+   (cleared on relaunch and revoked on lock/sleep/logout via
+   `PaidUsageEndSignals`) and never firing on automatic fallback.
 7. **Key Broker, live key toggles, & Test-confined single-use Gatekeeper
    (simulated vendor):** Against a local mock vendor server routed through the
    broker/HTTP-inspected proxy endpoint, a fenced worker receives only
@@ -668,16 +678,40 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
       the confirmation key across the transition between two pending cards so
       key repeat can never accidentally record a second `source: "person"`
       approval.
-    - **Reach every pending card when `truncated` is true (keyset cursor, never
-      numeric offset):** Extend `decisions.inbox` (helper + PR 2a client + PR 3
-      inbox UI) with stable keyset cursor pagination (`afterCursor` /
-      `nextCursor` anchored on the last shown card's sort key `(askedAt,
-      requestId)`, never a numeric `offset` into the live list) so when more
-      than 200 requests are pending, the owner can page through to card 201+
-      without resolving or withdrawing cards 1–200 AND without skipping card 201
-      if an earlier card expires or settles between page loads; include tests
-      reaching card 201 both while cards 1–200 remain pending and after an
-      earlier card expires.
+    - **Reach every pending card AND every retained snapshot when `truncated`
+      is true (keyset cursor, never numeric offset):** Extend BOTH
+      `decisions.inbox` (`(askedAt, requestId)`) AND `fence.snapshots.list`
+      (`(createdAt, jobId)`) across helper + PR 2a client + PR 3 inbox UI with
+      stable keyset cursor pagination (`afterCursor` / `nextCursor`, never a
+      numeric `offset`) so when more than 200 pending decisions or 200 retained
+      30-day snapshots exist, the owner can page through to card/snapshot 201+
+      without resolving/removing earlier entries AND without skipping entries
+      when an earlier card expires or settles between page loads; include tests
+      reaching card 201 (both unchanged and after an earlier card expires) and
+      reaching the oldest snapshot out of 201 retained jobs.
+15. **Separate metered-provider spend consent from Claude's "paid usage is off"
+    confirmation (PR 2b / PR 3):** Keep `PaidUsageConfirmationOwner` strictly
+    scoped to verifying that Claude's paid usage is switched off (section 17 of
+    [desk-native-participant-contract.md](../desk-native-participant-contract.md)),
+    introduce a separate in-memory per-launch `MeteredRouteSpendConfirmation`
+    naming the specific provider and chargeable route for metered Gemini / Muse
+    keys (revoked on relaunch and `PaidUsageEndSignals`), and test that an
+    active Claude `PaidUsageConfirmationOwner` leaves metered Gemini/Muse
+    routes blocked.
+16. **Refuse opaque `CONNECT` tunnels on upload-gated destinations (PR 2b /
+    engine):** In the Internet Gatekeeper, refuse opaque `CONNECT` tunnels to
+    any destination that requires per-upload approval (forcing traffic onto the
+    inspected broker/HTTP proxy endpoint so a reused tunnel cannot carry a
+    second unapproved upload), and test that attempting a `CONNECT` tunnel to
+    the mock upload host is refused while inspected single-use `POST` uploads
+    prompt once per request.
+17. **Preserve external edits saved during Undo's restore loop (PR 2b / PR 3 /
+    engine):** Because the workspace lock excludes other engine jobs and not
+    the owner's own editor, before overwriting any modified file during
+    `undoJob()`, copy the current displaced workspace version into a recoverable
+    pre-undo backup inside `--snapshots-dir` (or restore into an isolated copy
+    when external writers cannot be excluded), and test an editor save landing
+    mid-restore so that version remains recoverable without silent loss.
 
 ## Pull Requests, In Order
 
@@ -817,18 +851,23 @@ only):
      True Convo Test, and verify automatic startup cleanup
      (`fence.snapshots.prune`) removes the expired snapshot without manual
      helper invocation while keeping active or recent snapshots intact.
-5. **Per-job off switch (isolated simulated worker):** Turn off the job fence
-   for one simulated/fake worker (keeping real `~/.tca/*` and real home files
-   strictly inaccessible on the owner's Mac); verify the plain-English risk
-   warning appears, single-use `decisions.claim` is consumed, an unfenced event
-   is logged, and the next job automatically runs fenced again.
-6. **Provider host persistence vs. per-launch paid-usage confirmation:**
-   Verify each cloud provider requires its own one-time host approval and
-   metered routes require `PaidUsageConfirmationOwner` confirmation. Quit and
-   relaunch True Convo Test: confirm provider host approval persists while
-   paid-usage confirmation is **reset** and must be confirmed again (and also
-   resets on lock/sleep/logout), and automatic fallback never silently switches
-   to a paid route.
+5. **Per-job off switch (isolated simulated worker only):** Turn off the job
+   fence for one isolated simulated/fake worker (keeping real `~/.tca/*`, real
+   home files, live network hosts, and real Keychain strictly inaccessible on
+   the owner's Mac — never running an unconstrained live worker during this
+   trial); verify the plain-English risk warning appears, single-use
+   `decisions.claim` is consumed, an unfenced event is logged, and the next job
+   automatically runs fenced again.
+6. **Provider host persistence vs. separate per-launch metered-spend
+   confirmation:** Verify each cloud provider requires its own one-time host
+   approval, that an active Claude "paid usage is off"
+   `PaidUsageConfirmationOwner` still leaves metered Gemini/Muse routes
+   blocked, and that metered routes require their own per-provider
+   `MeteredRouteSpendConfirmation`. Quit and relaunch True Convo Test: confirm
+   provider host approval persists while metered-spend confirmation is
+   **reset** and must be confirmed again (and also resets on
+   lock/sleep/logout), and automatic fallback never silently switches to a paid
+   route.
 7. **Key Broker, live key toggle revocation, & Test-confined single-use
    Gatekeeper (simulated vendor):** Against the local mock vendor server over
    the broker/HTTP-inspected proxy endpoint, verify a fenced worker sees only
@@ -838,11 +877,12 @@ only):
    secrets scrubbed, and switching a key off in the Decision Inbox immediately
    blocks the very next broker request (`403 key_disabled`) while direct
    Keychain access from inside the worker stays denied. Approve the mock vendor
-   host for reads (`approvedHosts`) and verify an inspected `GET` succeeds
-   while an unapproved `POST` upload AND an opaque `CONNECT` tunnel attempt to
-   that **same already-approved host** still pause for a Decision Inbox card
-   showing the exact authoritative destination and port; approve ONE `POST`
-   upload and verify the first `POST` succeeds while a **second `POST`**
+   host for reads (`approvedHosts`) and verify an inspected `GET` succeeds, an
+   opaque `CONNECT` tunnel to that upload-gated mock host is **refused**
+   (preventing multi-upload tunnel reuse), and an unapproved inspected `POST`
+   upload to that **same already-approved host** still pauses for a Decision
+   Inbox card showing the exact authoritative destination and port; approve ONE
+   `POST` upload and verify the first `POST` succeeds while a **second `POST`**
    (same or different path) pauses again for a new card (single-use grant
    consumed), and a package install pauses for an `install` card.
 8. **No connection, empty state, and real-path refusal:**
