@@ -573,6 +573,95 @@
       "expectExit": false
     },
     {
+      "name": "decisions.inbox pages with limit and emits nextCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-18b\",\"operation\":\"decisions.inbox\",\"payload\":{\"limit\":2}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-18b",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "pending": [
+          {
+            "decisionId": "dec-0001",
+            "actionId": "act-folder-1",
+            "kind": "share-private",
+            "fenceKind": "extra-folder",
+            "actionTarget": "read-only /invented/docs",
+            "digest": "ee7729636f9cfd30fc7689910286583517aa39f42c89b7d2bc99fdfdae107b64",
+            "description": "[extra-folder] read-only /invented/docs — Allow read access to /invented/docs (note ••••)",
+            "askedAt": "2026-01-10T12:00:05.000Z",
+            "expiresAt": "2026-01-10T12:30:05.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          },
+          {
+            "decisionId": "dec-0002",
+            "actionId": "fence.unfenced-override:invented-override-1",
+            "kind": "setting",
+            "fenceKind": "unfenced-override",
+            "actionTarget": "invented-override-1, claude in /INVENTED_ROOT/invented-work",
+            "digest": "e02201f92ede6ee81023138a698aef4ac3a2f4d008ea3a5e379d956d816c9d0a",
+            "description": "Turn off safety fence for one job (invented-override-1, claude in /INVENTED_ROOT/invented-work): Run one invented unfenced test build",
+            "askedAt": "2026-01-10T12:00:06.000Z",
+            "expiresAt": "2026-01-10T12:30:06.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          }
+        ],
+        "truncated": true,
+        "nextCursor": "eyJhc2tlZEF0IjoiMjAyNi0wMS0xMFQxMjowMDowNi4wMDBaIiwiZGVjaXNpb25JZCI6ImRlYy0wMDAyIn0"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.inbox continues with afterCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-18c\",\"operation\":\"decisions.inbox\",\"payload\":{\"limit\":2,\"afterCursor\":\"eyJhc2tlZEF0IjoiMjAyNi0wMS0xMFQxMjowMDowNi4wMDBaIiwiZGVjaXNpb25JZCI6ImRlYy0wMDAyIn0\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-18c",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "pending": [
+          {
+            "decisionId": "dec-0003",
+            "actionId": "act-upload-1",
+            "kind": "send",
+            "fenceKind": "upload",
+            "actionTarget": "POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1]",
+            "digest": "262fd5783a55ce948311c232addb5a7420bd8fa1b752b969322c9b5b1dcc9975",
+            "description": "[upload] POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1] — Send report to safe-alias.invalid",
+            "askedAt": "2026-01-10T12:00:07.000Z",
+            "expiresAt": "2026-01-10T12:30:07.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
       "name": "decisions.status reads dec-0001",
       "target": "sample",
       "send": "{\"v\":3,\"requestId\":\"v3-19\",\"operation\":\"decisions.status\",\"payload\":{\"decisionId\":\"dec-0001\"}}",
@@ -849,7 +938,7 @@
             "answer": "yes",
             "source": "person",
             "outcome": null,
-            "at": "2026-01-10T12:00:10.000Z"
+            "at": "2026-01-10T12:00:12.000Z"
           },
           {
             "seq": 5,
@@ -861,7 +950,7 @@
             "answer": "no",
             "source": "person",
             "outcome": null,
-            "at": "2026-01-10T12:00:11.000Z"
+            "at": "2026-01-10T12:00:13.000Z"
           },
           {
             "seq": 6,
@@ -873,7 +962,7 @@
             "answer": null,
             "source": null,
             "outcome": null,
-            "at": "2026-01-10T12:00:12.000Z"
+            "at": "2026-01-10T12:00:14.000Z"
           },
           {
             "seq": 7,
@@ -885,7 +974,7 @@
             "answer": null,
             "source": null,
             "outcome": null,
-            "at": "2026-01-10T12:00:14.000Z"
+            "at": "2026-01-10T12:00:16.000Z"
           },
           {
             "seq": 8,
@@ -897,7 +986,7 @@
             "answer": "yes",
             "source": "person",
             "outcome": null,
-            "at": "2026-01-10T12:00:15.000Z"
+            "at": "2026-01-10T12:00:17.000Z"
           },
           {
             "seq": 9,
@@ -909,7 +998,7 @@
             "answer": null,
             "source": null,
             "outcome": null,
-            "at": "2026-01-10T12:00:17.000Z"
+            "at": "2026-01-10T12:00:19.000Z"
           },
           {
             "seq": 10,
@@ -921,7 +1010,7 @@
             "answer": null,
             "source": null,
             "outcome": "done",
-            "at": "2026-01-10T12:00:19.000Z"
+            "at": "2026-01-10T12:00:21.000Z"
           }
         ],
         "truncated": false
@@ -1048,8 +1137,8 @@
         "snapshot": {
           "jobId": "invented-job-live",
           "workDir": "/INVENTED_ROOT/invented-live-work",
-          "createdAt": "2026-01-10T12:00:20.000Z",
-          "expiresAt": "2026-02-09T12:00:20.000Z",
+          "createdAt": "2026-01-10T12:00:22.000Z",
+          "expiresAt": "2026-02-09T12:00:22.000Z",
           "status": "active",
           "cloneMethod": "apfs-clone",
           "backupExcluded": true,
@@ -1098,7 +1187,7 @@
         "outcome": "ok",
         "jobId": "invented-job-live",
         "status": "completed",
-        "completedAt": "2026-01-10T12:00:23.000Z",
+        "completedAt": "2026-01-10T12:00:25.000Z",
         "changedDuringJob": 0
       },
       "expectExit": false
@@ -1115,8 +1204,8 @@
         "snapshot": {
           "jobId": "invented-job-killed",
           "workDir": "/INVENTED_ROOT/invented-killed-work",
-          "createdAt": "2026-01-10T12:00:24.000Z",
-          "expiresAt": "2026-02-09T12:00:24.000Z",
+          "createdAt": "2026-01-10T12:00:26.000Z",
+          "expiresAt": "2026-02-09T12:00:26.000Z",
           "status": "active",
           "cloneMethod": "apfs-clone",
           "backupExcluded": true,
@@ -1139,7 +1228,7 @@
         "outcome": "ok",
         "jobId": "invented-job-killed",
         "status": "interrupted",
-        "completedAt": "2026-01-10T12:00:25.000Z",
+        "completedAt": "2026-01-10T12:00:27.000Z",
         "changedDuringJob": null
       },
       "expectExit": false
@@ -1183,27 +1272,27 @@
           {
             "jobId": "invented-job-killed",
             "workDir": "/INVENTED_ROOT/invented-killed-work",
-            "createdAt": "2026-01-10T12:00:24.000Z",
-            "expiresAt": "2026-02-09T12:00:24.000Z",
+            "createdAt": "2026-01-10T12:00:26.000Z",
+            "expiresAt": "2026-02-09T12:00:26.000Z",
             "status": "interrupted",
             "cloneMethod": "apfs-clone",
             "backupExcluded": true,
             "fileCount": 1,
             "gitMarker": null,
-            "completedAt": "2026-01-10T12:00:25.000Z",
+            "completedAt": "2026-01-10T12:00:27.000Z",
             "undoneAt": null
           },
           {
             "jobId": "invented-job-live",
             "workDir": "/INVENTED_ROOT/invented-live-work",
-            "createdAt": "2026-01-10T12:00:20.000Z",
-            "expiresAt": "2026-02-09T12:00:20.000Z",
+            "createdAt": "2026-01-10T12:00:22.000Z",
+            "expiresAt": "2026-02-09T12:00:22.000Z",
             "status": "completed",
             "cloneMethod": "apfs-clone",
             "backupExcluded": true,
             "fileCount": 1,
             "gitMarker": null,
-            "completedAt": "2026-01-10T12:00:23.000Z",
+            "completedAt": "2026-01-10T12:00:25.000Z",
             "undoneAt": null
           },
           {
@@ -1227,7 +1316,7 @@
             "status": "completed",
             "cloneMethod": "apfs-clone",
             "backupExcluded": true,
-            "fileCount": 1,
+            "fileCount": 2,
             "gitMarker": null,
             "completedAt": "2026-01-09T10:05:00.000Z",
             "undoneAt": null
@@ -1240,13 +1329,101 @@
             "status": "completed",
             "cloneMethod": "apfs-clone",
             "backupExcluded": true,
-            "fileCount": 1,
+            "fileCount": 2,
             "gitMarker": null,
             "completedAt": "2025-12-01T10:05:00.000Z",
             "undoneAt": null
           }
         ],
         "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.list pages with limit and emits nextCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-28a1\",\"operation\":\"fence.snapshots.list\",\"payload\":{\"limit\":2}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-28a1",
+        "operation": "fence.snapshots.list",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "snapshots": [
+          {
+            "jobId": "invented-job-killed",
+            "workDir": "/INVENTED_ROOT/invented-killed-work",
+            "createdAt": "2026-01-10T12:00:26.000Z",
+            "expiresAt": "2026-02-09T12:00:26.000Z",
+            "status": "interrupted",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-10T12:00:27.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-live",
+            "workDir": "/INVENTED_ROOT/invented-live-work",
+            "createdAt": "2026-01-10T12:00:22.000Z",
+            "expiresAt": "2026-02-09T12:00:22.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-10T12:00:25.000Z",
+            "undoneAt": null
+          }
+        ],
+        "truncated": true,
+        "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTAxLTEwVDEyOjAwOjIyLjAwMFoiLCJqb2JJZCI6ImludmVudGVkLWpvYi1saXZlIn0"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.list continues with afterCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-28a2\",\"operation\":\"fence.snapshots.list\",\"payload\":{\"limit\":2,\"afterCursor\":\"eyJjcmVhdGVkQXQiOiIyMDI2LTAxLTEwVDEyOjAwOjIyLjAwMFoiLCJqb2JJZCI6ImludmVudGVkLWpvYi1saXZlIn0\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-28a2",
+        "operation": "fence.snapshots.list",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "snapshots": [
+          {
+            "jobId": "invented-job-crashed",
+            "workDir": "/INVENTED_ROOT/invented-crashed-work",
+            "createdAt": "2026-01-09T11:00:00.000Z",
+            "expiresAt": "2026-02-08T11:00:00.000Z",
+            "status": "interrupted",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-09T11:02:00.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-1",
+            "workDir": "/INVENTED_ROOT/invented-work",
+            "createdAt": "2026-01-09T10:00:00.000Z",
+            "expiresAt": "2026-02-08T10:00:00.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 2,
+            "gitMarker": null,
+            "completedAt": "2026-01-09T10:05:00.000Z",
+            "undoneAt": null
+          }
+        ],
+        "truncated": true,
+        "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTAxLTA5VDEwOjAwOjAwLjAwMFoiLCJqb2JJZCI6ImludmVudGVkLWpvYi0xIn0"
       },
       "expectExit": false
     },
@@ -1278,7 +1455,75 @@
         "jobInterrupted": false,
         "undoInterrupted": false,
         "hasConflicts": true,
-        "conflictStateHash": "1b49da8e6d3ca9c956abb0df66ab925d83fd41dee189b15a8bc3841d3f5a655f",
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflicts": [
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevert": [
+          {
+            "path": "extra.txt",
+            "change": "modified"
+          },
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevertCount": 2,
+        "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect pages with limit and emits nextAfterPath",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-29a\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-1\",\"limit\":1}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-29a",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "status": "completed",
+        "isActive": false,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflicts": [],
+        "changesToRevert": [
+          {
+            "path": "extra.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevertCount": 2,
+        "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
+        "truncated": true,
+        "nextAfterPath": "extra.txt"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect continues with afterPath and expectedConflictStateHash",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-29b\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-1\",\"limit\":1,\"afterPath\":\"extra.txt\",\"expectedConflictStateHash\":\"b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-29b",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "status": "completed",
+        "isActive": false,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
         "conflicts": [
           {
             "path": "notes.txt",
@@ -1291,7 +1536,7 @@
             "change": "modified"
           }
         ],
-        "changesToRevertCount": 1,
+        "changesToRevertCount": 2,
         "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
         "truncated": false
       },
@@ -1308,7 +1553,7 @@
         "outcome": "refused",
         "reason": "undo-conflict",
         "jobId": "invented-job-1",
-        "conflictStateHash": "1b49da8e6d3ca9c956abb0df66ab925d83fd41dee189b15a8bc3841d3f5a655f",
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
         "conflictStateChanged": false,
         "jobInterrupted": false,
         "undoInterrupted": false,
@@ -1334,7 +1579,7 @@
         "outcome": "refused",
         "reason": "undo-conflict",
         "jobId": "invented-job-1",
-        "conflictStateHash": "1b49da8e6d3ca9c956abb0df66ab925d83fd41dee189b15a8bc3841d3f5a655f",
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
         "conflictStateChanged": true,
         "jobInterrupted": false,
         "undoInterrupted": false,
@@ -1352,18 +1597,18 @@
     {
       "name": "fence.snapshots.undo restores byte-for-byte with matching conflictStateHash",
       "target": "sample",
-      "send": "{\"v\":3,\"requestId\":\"v3-31\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-1\",\"confirmConflictOverwrite\":true,\"expectedConflictStateHash\":\"1b49da8e6d3ca9c956abb0df66ab925d83fd41dee189b15a8bc3841d3f5a655f\"}}",
+      "send": "{\"v\":3,\"requestId\":\"v3-31\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-1\",\"confirmConflictOverwrite\":true,\"expectedConflictStateHash\":\"b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c\"}}",
       "expect": {
         "v": 3,
         "requestId": "v3-31",
         "operation": "fence.snapshots.undo",
         "outcome": "ok",
         "jobId": "invented-job-1",
-        "restoredCount": 1,
+        "restoredCount": 2,
         "removedCount": 0,
         "verifiedByteForByte": true,
         "recoveredFromInterruptedUndo": false,
-        "undoneAt": "2026-01-10T12:00:28.000Z"
+        "undoneAt": "2026-01-10T12:00:30.000Z"
       },
       "expectExit": false
     },
@@ -1431,7 +1676,7 @@
         "removedCount": 0,
         "verifiedByteForByte": true,
         "recoveredFromInterruptedUndo": false,
-        "undoneAt": "2026-01-10T12:00:30.000Z"
+        "undoneAt": "2026-01-10T12:00:32.000Z"
       },
       "expectExit": false
     },

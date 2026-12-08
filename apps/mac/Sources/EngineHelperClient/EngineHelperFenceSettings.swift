@@ -19,8 +19,12 @@ public enum EngineHelperFenceSettingsRefusal: Error, Equatable, Sendable {
     case refusedCloudSyncedSnapshots
     /// `snapshotsDir` points at the whole disk `/` or the user's home folder.
     case refusedBroadSnapshotsRoot
-    /// A job's writable `workDir` overlaps a configured helper store (ledger, store, snapshots, vault, memory.db, trace.db).
+    /// Two configured app store folders (`decisionsDir`, `decisionsStorePath`, `snapshotsDir`, `toolHome`, vault, memory.db, trace.db) overlap.
+    case overlappingStores
+    /// A job's writable `workDir` or `readOnly` folder overlaps a configured helper store.
     case overlappingWorkDirWithStore
+    /// `toolHome` overlaps a real provider settings folder (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.grok`, `~/.config/muse*`) or personal/sensitive home folder.
+    case refusedNonIsolatedToolHome
     /// Real key custody mode (`--keys keychain`) was requested in Test mode.
     case refusedRealKeyMode
     /// A key service name does not end with `.test` in Test mode.
@@ -42,8 +46,12 @@ public enum EngineHelperFenceSettingsRefusal: Error, Equatable, Sendable {
             return "Undo snapshots cannot be stored inside iCloud Drive or another cloud-synced folder."
         case .refusedBroadSnapshotsRoot:
             return "Undo snapshots cannot use the whole disk or your home folder. Choose a dedicated subfolder."
+        case .overlappingStores:
+            return "The app's approval, memory, logbook, snapshot, and tool-settings folders must not overlap each other."
         case .overlappingWorkDirWithStore:
             return "A job's project folder cannot overlap the app's approval, memory, logbook, or snapshot folders."
+        case .refusedNonIsolatedToolHome:
+            return "True Convo Test needs a dedicated test folder for tool settings — it will not use your real provider sign-in or sensitive home folders."
         case .refusedRealKeyMode:
             return "True Convo Test cannot use the real Keychain key mode."
         case .refusedInvalidTestKeyService:
@@ -74,6 +82,58 @@ public struct EngineHelperFenceSettings: Equatable, Sendable {
         "/onedrive",
         "/google drive",
     ]
+
+    /// Real provider sign-in folders and sensitive/personal home subdirs that an isolated `toolHome`
+    /// must NEVER overlap (resolved through symlinks and matched case-insensitively on macOS).
+    public static let protectedHomeSubdirsForToolHome: [String] = [
+        ".claude",
+        ".claude.json",
+        ".codex",
+        ".gemini",
+        ".grok",
+        ".config/muse",
+        ".config/muse-cli",
+        ".config",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".password-store",
+        "Library/Keychains",
+        "Library/Preferences",
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Pictures",
+        "Movies",
+        "Music",
+    ]
+
+    /// True when `candidate` overlaps any real provider sign-in or sensitive home subdir under `home`.
+    public static func overlapsProtectedHomeForToolHome(_ candidate: String, home: String = NSHomeDirectory()) -> Bool {
+        guard let resolvedCand = EngineHelperMemorySettings.resolveCanonical(candidate) else { return true }
+        let resolvedHome = EngineHelperMemorySettings.resolveCanonical(home) ?? URL(fileURLWithPath: home).standardizedFileURL.path
+        let rawHome = URL(fileURLWithPath: home).standardizedFileURL.path
+        let rawCand = URL(fileURLWithPath: candidate).standardizedFileURL.path
+        var roots: Set<String> = []
+        for h in [rawHome, resolvedHome] {
+            for sub in protectedHomeSubdirsForToolHome {
+                let rawTarget = (h as NSString).appendingPathComponent(sub)
+                roots.insert(URL(fileURLWithPath: rawTarget).standardizedFileURL.path)
+                if let resolvedTarget = EngineHelperMemorySettings.resolveCanonical(rawTarget) {
+                    roots.insert(resolvedTarget)
+                }
+            }
+        }
+        for root in roots {
+            if pathsOverlap(rawCand, root) || pathsOverlap(resolvedCand, root) {
+                return true
+            }
+        }
+        return false
+    }
 
     public init(decisionsDir: String,
                 decisionsStorePath: String,
@@ -283,6 +343,10 @@ public struct EngineHelperFenceSettings: Equatable, Sendable {
             switch validateStorePath(raw: rawToolHome, trimmed: trimmedToolHome, forbidSymlinkLeaf: true) {
             case .failure(let r): return r
             case .success(let p):
+                if Self.overlapsProtectedHomeForToolHome(trimmedToolHome, home: home)
+                    || Self.overlapsProtectedHomeForToolHome(p, home: home) {
+                    return .refusedNonIsolatedToolHome
+                }
                 canonicalToolHome = p
             }
         }
@@ -306,12 +370,12 @@ public struct EngineHelperFenceSettings: Equatable, Sendable {
         }
         if let dDir = canonicalDecisionsDir {
             for other in canonicalOthers where Self.pathsOverlap(dDir, other) {
-                return .overlappingWorkDirWithStore
+                return .overlappingStores
             }
         }
         if let dStore = canonicalDecisionsStore {
             for other in canonicalOthers where Self.pathsOverlap(dStore, other) || Self.pathsOverlap(dStore + ".journal.json", other) {
-                return .overlappingWorkDirWithStore
+                return .overlappingStores
             }
         }
         if let sDir = canonicalSnapshotsDir {
@@ -324,7 +388,7 @@ public struct EngineHelperFenceSettings: Equatable, Sendable {
             if let tHome = canonicalToolHome { storesToSeparate.append(tHome) }
             storesToSeparate.append(contentsOf: canonicalOthers)
             for store in storesToSeparate where Self.pathsOverlap(sDir, store) {
-                return .overlappingWorkDirWithStore
+                return .overlappingStores
             }
         }
         if let tHome = canonicalToolHome {
@@ -336,7 +400,7 @@ public struct EngineHelperFenceSettings: Equatable, Sendable {
             }
             storesToSeparate.append(contentsOf: canonicalOthers)
             for store in storesToSeparate where Self.pathsOverlap(tHome, store) {
-                return .overlappingWorkDirWithStore
+                return .overlappingStores
             }
         }
 

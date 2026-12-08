@@ -6,7 +6,7 @@ import ParticipantSupervisorCore
 import Testing
 
 // Contract v3 Swift types, codec, tiered 5s/60s deadlines, EngineHelperFenceSettings
-// guards, and full 58-vector replay (docs/plans/engine-join-fence.md,
+// guards, and full 64-vector replay (docs/plans/engine-join-fence.md,
 // docs/engine-helper-contract-v3.md, docs/engine-helper-v3.json).
 // Invented data only; never touches real ~/.tca or real Keychain.
 
@@ -90,27 +90,31 @@ private func makeTempDirectory(prefix: String = "eh-v3-test-") throws -> URL {
     return dir
 }
 
-@Suite("Engine helper client v3: contract types, codec, 58 pinned vectors, tiered timeouts, and fence settings")
+@Suite("Engine helper client v3: contract types, codec, 64 pinned vectors, tiered timeouts, and fence settings")
 struct EngineHelperFenceContractTests {
-    @Test("docs/engine-helper-v3.json matches pinned SHA-256 and contains all 58 shared cases")
+    @Test("docs/engine-helper-v3.json matches pinned SHA-256 and contains all 64 shared cases")
     func pinnedSHA256AndCount() {
         let digest = SHA256.hash(data: CasesV3.data)
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         #expect(hex == EngineHelperContractV3.pinnedVectorsSHA256)
-        #expect(CasesV3.all.count == 58)
+        #expect(CasesV3.all.count == 64)
         #expect(EngineHelperContractV3.operations.count == 37)
         #expect(EngineHelperContractV3.filesystemSnapshotOperations.count == 5)
         #expect(!EngineHelperContractV3.allowedUploadMethods.contains("CONNECT"))
+        #expect(EngineHelperUploadMethod(rawValue: "CONNECT") == nil)
     }
 
-    @Test("Every one of the 58 shared Contract v3 cases decodes cleanly with zero MUST-NOT-APPEAR leaks")
-    func allFiftyEightCasesDecode() throws {
+    @Test("Every one of the 64 shared Contract v3 cases decodes cleanly with zero MUST-NOT-APPEAR leaks")
+    func allSixtyFourCasesDecode() throws {
         var okCount = 0
         var refusedCount = 0
         var undoConflictCount = 0
         var sawConnectRefusal = false
         var sawWrongWorkDirClaimRefusal = false
         var sawInterruptedChangesToRevert = false
+        var sawInboxNextCursor = false
+        var sawSnapshotsNextCursor = false
+        var sawInspectNextAfterPath = false
 
         for entry in CasesV3.all {
             let name = entry["name"] as! String
@@ -181,6 +185,9 @@ struct EngineHelperFenceContractTests {
                 if inbox.status == .missing {
                     #expect(inbox.pending.isEmpty && inbox.emptyMessage != nil, "\(name)")
                 }
+                if inbox.truncated && inbox.nextCursor != nil {
+                    sawInboxNextCursor = true
+                }
             case "decisions.history":
                 let hist = try EngineHelperCodecV3.decode(EngineHelperDecisionsHistory.self, replyBytes, id: id, operation: op).get()
                 if hist.status == .ready { #expect(!hist.entries.isEmpty, "\(name)") }
@@ -213,11 +220,17 @@ struct EngineHelperFenceContractTests {
             case "fence.snapshots.list":
                 let list = try EngineHelperCodecV3.decode(EngineHelperSnapshotListReply.self, replyBytes, id: id, operation: op).get()
                 if list.status == .missing { #expect(list.snapshots.isEmpty, "\(name)") }
+                if list.truncated && list.nextCursor != nil {
+                    sawSnapshotsNextCursor = true
+                }
             case "fence.snapshots.inspect":
                 let insp = try EngineHelperCodecV3.decode(EngineHelperSnapshotInspectReply.self, replyBytes, id: id, operation: op).get()
                 #expect(!insp.conflictStateHash.isEmpty, "\(name)")
                 if insp.jobInterrupted && insp.changesToRevertCount > 0 && !insp.changesToRevert.isEmpty {
                     sawInterruptedChangesToRevert = true
+                }
+                if insp.truncated && insp.nextAfterPath != nil {
+                    sawInspectNextAfterPath = true
                 }
             case "fence.snapshots.undo":
                 let undo = try EngineHelperCodecV3.decode(EngineHelperSnapshotUndoReply.self, replyBytes, id: id, operation: op).get()
@@ -238,11 +251,14 @@ struct EngineHelperFenceContractTests {
             }
         }
 
-        #expect(okCount + refusedCount == 58)
+        #expect(okCount + refusedCount == 64)
         #expect(undoConflictCount == 3)
         #expect(sawConnectRefusal)
         #expect(sawWrongWorkDirClaimRefusal)
         #expect(sawInterruptedChangesToRevert)
+        #expect(sawInboxNextCursor)
+        #expect(sawSnapshotsNextCursor)
+        #expect(sawInspectNextAfterPath)
     }
 
     @Test("Tiered deadlines: fast ops get 5s and fail if exceeded; all 5 snapshot scan ops get 60s and survive >fastTimeout scans")
@@ -553,16 +569,46 @@ struct EngineHelperFenceContractTests {
         symStore.snapshotsDir = leafSym + "/."
         #expect(symStore.refusal(home: fakeHome.path) == .refusedSymlinkStore)
 
-        // 4b. Whitespace-only toolHome is refused; toolHome/decisionsDir overlapping other stores are refused
+        // 4b. Whitespace-only toolHome is refused; toolHome/decisionsDir overlapping other stores are refused with .overlappingStores
         var wsToolHome = valid
         wsToolHome.toolHome = "   "
         #expect(wsToolHome.refusal(home: fakeHome.path) == .invalidPath)
         var overlapToolHome = valid
         overlapToolHome.toolHome = validSnapshotsDir + "/nested-tool"
-        #expect(overlapToolHome.refusal(home: fakeHome.path) == .overlappingWorkDirWithStore)
+        #expect(overlapToolHome.refusal(home: fakeHome.path) == .overlappingStores)
         var decisionsHitsVault = valid
         decisionsHitsVault.decisionsDir = validVaultDir
-        #expect(decisionsHitsVault.refusal(home: fakeHome.path, otherProtectedStorePaths: [validVaultDir]) == .overlappingWorkDirWithStore)
+        #expect(decisionsHitsVault.refusal(home: fakeHome.path, otherProtectedStorePaths: [validVaultDir]) == .overlappingStores)
+
+        // 4c. F1: toolHome overlapping ANY real provider sign-in or sensitive home folder is refused
+        for badToolSubdir in [
+            ".claude",
+            ".claude/projects",
+            ".CLAUDE",
+            ".claude.json",
+            ".codex",
+            ".gemini",
+            ".grok",
+            ".config",
+            ".config/muse",
+            ".config/muse-cli",
+            ".ssh",
+            "Documents",
+            "Documents/tool-home",
+            "Library/Keychains",
+        ] {
+            var badTool = valid
+            badTool.toolHome = fakeHome.appendingPathComponent(badToolSubdir).path
+            #expect(badTool.refusal(home: fakeHome.path) == .refusedNonIsolatedToolHome, "expected .refusedNonIsolatedToolHome for \(badToolSubdir)")
+        }
+        // Symlinked parent leading into real ~/.claude is also refused
+        let realClaudeDir = fakeHome.appendingPathComponent(".claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: realClaudeDir, withIntermediateDirectories: true)
+        let symToClaude = root.appendingPathComponent("sneaky-claude-link").path
+        try FileManager.default.createSymbolicLink(atPath: symToClaude, withDestinationPath: realClaudeDir.path)
+        var viaSymClaude = valid
+        viaSymClaude.toolHome = symToClaude + "/nested"
+        #expect(viaSymClaude.refusal(home: fakeHome.path) == .refusedNonIsolatedToolHome)
 
         // 5. Overlapping decisionsStorePath inside decisionsDir (and vice versa) refused
         var overlapStore = valid

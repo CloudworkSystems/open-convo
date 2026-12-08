@@ -66,10 +66,10 @@ public enum EngineHelperContractV3 {
     public static let maxRequestBytes = 64 * 1024
     /// Longest reply line read, in UTF-8 bytes: the helper's 1 MiB limit plus 64 KiB.
     public static let maxReplyBytes = 1_048_576 + 65_536
-    /// Pinned SHA-256 of `docs/engine-helper-v3.json` (58 invented shared test cases).
-    public static let pinnedVectorsSHA256 = "17857760f70c8850814c5604348a831716751d54446722bcc36ff4b17a4faf4d"
+    /// Pinned SHA-256 of `docs/engine-helper-v3.json` (64 invented shared test cases).
+    public static let pinnedVectorsSHA256 = "cb8941117ec2c5184f4c929fb5e003cc27567779d8be2a8e74610edac731e636"
     /// Allowed HTTP upload methods in Slice 4 (`CONNECT` tunnels are refused outright).
-    public static let allowedUploadMethods: Set<String> = ["POST", "PUT", "PATCH", "DELETE"]
+    public static let allowedUploadMethods: Set<String> = Set(EngineHelperUploadMethod.allCases.map(\.rawValue))
 
     /// Returns the bounded deadline for `operation`: `filesystem` (60s default) for
     /// all five filesystem-scanning snapshot ops, and `fast` (5s default) for all others.
@@ -634,11 +634,20 @@ public protocol EngineHelperV3Transport: Sendable {
     func exchange(_ requestLine: Data, timeout: Duration) async throws -> Data
 }
 
+/// Allowed HTTP upload methods for `decisions.ask(fenceKind: .upload)`.
+/// Opaque `CONNECT` tunnels are excluded by type and refused by Contract v3.
+public enum EngineHelperUploadMethod: String, Equatable, Sendable, Decodable, CaseIterable {
+    case post = "POST"
+    case put = "PUT"
+    case patch = "PATCH"
+    case delete = "DELETE"
+}
+
 /// Typed structured details for `decisions.ask`.
 public enum EngineHelperDecisionAskDetails: Equatable, Sendable {
     case extraFolder(folder: String, jobId: String? = nil)
     case unfencedOverride(jobId: String, tool: String, workDir: String, reason: String? = nil)
-    case upload(host: String, port: Int? = nil, method: String, path: String? = nil, jobId: String? = nil)
+    case upload(host: String, port: Int? = nil, method: EngineHelperUploadMethod, path: String? = nil, jobId: String? = nil)
     case install(host: String, port: Int? = nil, packageName: String, jobId: String? = nil)
     case delegation(parentJobId: String, childJobId: String, tool: String, workDir: String)
     case keyBrokerFirstUse(service: String, keyName: String, jobId: String? = nil)
@@ -665,7 +674,7 @@ public enum EngineHelperDecisionAskDetails: Equatable, Sendable {
             if let reason { out["reason"] = reason }
             return out
         case .upload(let host, let port, let method, let path, let jobId):
-            var out: [String: Any] = ["host": host, "method": method]
+            var out: [String: Any] = ["host": host, "method": method.rawValue]
             if let port { out["port"] = port }
             if let path { out["path"] = path }
             if let jobId { out["jobId"] = jobId }
