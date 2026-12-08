@@ -220,7 +220,7 @@ public struct FencedSeatbeltProfile: Equatable, Sendable {
 /// across all 4 pinned vectors in `docs/seatbelt-sbpl-v3.json`.
 public enum FencedSeatbeltCompiler {
     /// Pinned SHA-256 of `docs/seatbelt-sbpl-v3.json` (4 shared SBPL parity cases).
-    public static let pinnedVectorsSHA256 = "fd2fbe8cda5fc12184ecabf9affed36e9cf8f028acfee49a03d6c624b288710e"
+    public static let pinnedVectorsSHA256 = "97fb7f376290cd6e48245f0b7ea06f2a4a0ed56faeec7615834dd10a5a1b49f1"
 
     /// Minimal macOS system runtime roots required to execute binaries and dynamic libraries.
     public static let systemReadRoots: [String] = [
@@ -261,6 +261,14 @@ public enum FencedSeatbeltCompiler {
         "com.apple.secd",
         "com.apple.ctkd.token-client",
         "com.apple.security.authhost",
+    ]
+
+    /// macOS Mach services backing Apple Events (app-to-app automation) and the clipboard
+    /// (pasteboard). Always denied alongside `(deny appleevent-send)` in every worker profile.
+    public static let automationAndClipboardMachServices: [String] = [
+        "com.apple.coreservices.appleevents",
+        "com.apple.pasteboard.1",
+        "com.apple.pboard",
     ]
 
     /// Built-in secret filename patterns that MUST appear in every validated `protectedNames`.
@@ -544,6 +552,10 @@ public enum FencedSeatbeltCompiler {
             "",
             "; Keychain Mach services: always denied inside workers so keys stay on the broker side.",
             "(deny mach-lookup \(keychainMachServices.map { "(global-name \(sbString($0)))" }.joined(separator: " ")))",
+            "",
+            "; Apple Events and clipboard: always denied so workers cannot drive other Mac apps or read the pasteboard.",
+            "(deny appleevent-send)",
+            "(deny mach-lookup \(automationAndClipboardMachServices.map { "(global-name \(sbString($0)))" }.joined(separator: " ")))",
         ])
 
         let xpcDeny = "(deny mach-lookup \(xpcNetworkMachServices.map { "(global-name \(sbString($0)))" }.joined(separator: " ")))"
@@ -697,7 +709,11 @@ public enum FencedSeatbeltCompiler {
               nextLine() == "(allow file-read* file-read-data (literal \"/private/etc/ssl/cert.pem\"))",
               nextLine() == "",
               nextLine() == "; Keychain Mach services: always denied inside workers so keys stay on the broker side.",
-              nextLine() == "(deny mach-lookup \(keychainMachServices.map { "(global-name \(sbString($0)))" }.joined(separator: " ")))" else {
+              nextLine() == "(deny mach-lookup \(keychainMachServices.map { "(global-name \(sbString($0)))" }.joined(separator: " ")))",
+              nextLine() == "",
+              nextLine() == "; Apple Events and clipboard: always denied so workers cannot drive other Mac apps or read the pasteboard.",
+              nextLine() == "(deny appleevent-send)",
+              nextLine() == "(deny mach-lookup \(automationAndClipboardMachServices.map { "(global-name \(sbString($0)))" }.joined(separator: " ")))" else {
             return nil
         }
 

@@ -208,6 +208,8 @@ struct FencedAgentWiringTests {
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         #expect(hex == FencedSeatbeltCompiler.pinnedVectorsSHA256)
         #expect(SBPLVectors.cases.count == 4)
+        #expect(SBPLVectors.root["appleEventSendDenied"] as? Bool == true)
+        #expect(SBPLVectors.root["automationAndClipboardDeniedMachServices"] as? [String] == FencedSeatbeltCompiler.automationAndClipboardMachServices)
 
         for entry in SBPLVectors.cases {
             let name = entry["name"] as! String
@@ -217,7 +219,17 @@ struct FencedAgentWiringTests {
 
             let compiled = try FencedSeatbeltCompiler.compile(profile, allowUnfilteredNetwork: allowUnfiltered)
             #expect(compiled == expectedSBPL, "SBPL mismatch for vector \(name)")
+            #expect(compiled.contains("(deny appleevent-send)\n"), "missing appleevent-send denial in \(name)")
+            for svc in FencedSeatbeltCompiler.automationAndClipboardMachServices {
+                #expect(compiled.contains("(global-name \"\(svc)\")"), "missing \(svc) denial in \(name)")
+            }
             #expect(FencedSeatbeltCompiler.verify(expectedSBPL, against: profile, allowUnfilteredNetwork: allowUnfiltered))
+
+            // Dropping Apple Events or pasteboard denials MUST fail both verify() and isPinned()
+            let droppedAE = expectedSBPL.replacingOccurrences(of: "(deny appleevent-send)\n", with: "")
+            #expect(!FencedSeatbeltCompiler.verify(droppedAE, against: profile, allowUnfilteredNetwork: allowUnfiltered))
+            let droppedPasteboard = expectedSBPL.replacingOccurrences(of: "(global-name \"com.apple.pasteboard.1\") ", with: "")
+            #expect(!FencedSeatbeltCompiler.verify(droppedPasteboard, against: profile, allowUnfilteredNetwork: allowUnfiltered))
 
             if profile.network == "on" {
                 do {
