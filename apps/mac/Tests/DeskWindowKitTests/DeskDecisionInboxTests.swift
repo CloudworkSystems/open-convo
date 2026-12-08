@@ -1,10 +1,11 @@
 import AppKit
+import DeskHost
 @testable import DeskWindowKit
 import Foundation
 import Testing
 
 // Native AppKit Decision Inbox & Fence Inspector tests
-// (docs/plans/engine-join-fence.md, PR 3 & Build Requirements #1, #14, #17).
+// (docs/plans/engine-join-fence.md, PR 3 & Build Requirements #1, #14, #17, #18).
 // Invented data only; zero real files, zero real secrets, zero CODEOWNERS impact.
 
 @MainActor
@@ -738,5 +739,46 @@ struct DeskDecisionInboxTests {
         #expect(controller.model.selectedKeysJobId == "job-0002")
         #expect(controller.model.jobKeySwitches.map(\.keyName) == ["new_key"])
         controller.shutDown()
+    }
+
+    @Test("Requirement #18 authority boundary: DeskHostProtocol exposes zero decision, Undo, key-toggle, or override operations")
+    func deskHostProtocolAuthorityBoundary() throws {
+        let forbiddenTokens = [
+            "decisions.", "fence.", "approve", "decide", "claim",
+            "override", "unfenced", "snapshot", "undo", "keys.toggle", "key_toggle",
+        ]
+        let allOps = Set(
+            HostOperation.allCases.map(\.rawValue)
+                + HostOperation.advertised.map(\.rawValue)
+                + HostOperation.participantAdvertised.map(\.rawValue)
+        )
+        #expect(!allOps.isEmpty)
+        for op in allOps {
+            let lower = op.lowercased()
+            for token in forbiddenTokens {
+                #expect(!lower.contains(token), "DeskHostProtocol must never expose \(op)")
+            }
+        }
+        let reqId = UUID().uuidString.lowercased()
+        for op in [
+            "decisions.decide", "decisions.claim", "decisions.finish", "decisions.ask",
+            "fence.snapshots.create", "fence.snapshots.inspect", "fence.snapshots.undo",
+            "fence.snapshots.prune", "fence.keys.toggle", "fence.unfenced-override",
+        ] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "v": DeskHost.protocolVersion,
+                "requestId": reqId,
+                "connectionId": "invented-conn-1",
+                "generation": 1,
+                "operation": op,
+                "payload": [:] as [String: Any],
+            ])
+            do {
+                _ = try HostRequest.decode(data, acceptsParticipant: true)
+                Issue.record("DeskHostProtocol accepted forbidden human-only operation \(op)")
+            } catch let rejection as HostRequestRejection {
+                #expect(rejection.refusal == .unknownOperation)
+            }
+        }
     }
 }
