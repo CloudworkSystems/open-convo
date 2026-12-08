@@ -403,6 +403,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
                 return .memorySettingsRefused(mapped)
             }
             return .notSet
+        case .fenceRefused(let reason):
+            return .fenceSettingsRefused(reason.plainWords)
         case .notFound(let path): return .notFound(path: path)
         case .starting: return .starting
         case .running(let version): return .running(version: version)

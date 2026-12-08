@@ -27,6 +27,14 @@ public final class EngineJoin {
         public static let vault = "EngineHelperVault"
         /// An isolated invented test memory database, absolute; never `~/.tca/memory.db`.
         public static let memoryDb = "EngineHelperMemoryDb"
+        /// An isolated invented test approval ledger folder, absolute; never `~/.tca/*`.
+        public static let decisionsDir = "EngineHelperDecisionsDir"
+        /// An isolated invented test approval store path, absolute; never inside `decisionsDir` or `~/.tca/*`.
+        public static let decisionsStore = "EngineHelperDecisionsStore"
+        /// An isolated invented test 30-day Undo snapshots folder, absolute; never cloud-synced or `~/.tca/*`.
+        public static let snapshotsDir = "EngineHelperSnapshotsDir"
+        /// Optional isolated invented provider settings home for fenced workers in True Convo Test.
+        public static let toolHome = "EngineHelperToolHome"
         /// Owner trial only: start the helper so it never answers.
         public static let stopAnswering = "EngineHelperStopAnswering"
     }
@@ -58,8 +66,21 @@ public final class EngineJoin {
         let memory: EngineHelperMemorySettings? = (vault.isEmpty && memoryDb.isEmpty)
             ? nil
             : EngineHelperMemorySettings(vaultDir: vault, memoryDbPath: memoryDb, keysMode: .testKeychain)
+        let decisionsDir = path(SettingsKey.decisionsDir)
+        let decisionsStore = path(SettingsKey.decisionsStore)
+        let snapshotsDir = path(SettingsKey.snapshotsDir)
+        let rawToolHome = path(SettingsKey.toolHome)
+        let fence: EngineHelperFenceSettings? = (decisionsDir.isEmpty && decisionsStore.isEmpty && snapshotsDir.isEmpty && rawToolHome.isEmpty)
+            ? nil
+            : EngineHelperFenceSettings(
+                decisionsDir: decisionsDir,
+                decisionsStorePath: decisionsStore,
+                snapshotsDir: snapshotsDir,
+                keysMode: .testKeychain,
+                toolHome: rawToolHome.isEmpty ? nil : rawToolHome
+            )
         return EngineHelperSettings(nodePath: path(SettingsKey.node), helperPath: path(SettingsKey.helper),
-                                    logbookPath: path(SettingsKey.logbook), memory: memory,
+                                    logbookPath: path(SettingsKey.logbook), memory: memory, fence: fence,
                                     stopAnswering: defaults.bool(forKey: SettingsKey.stopAnswering))
     }
 
@@ -118,6 +139,7 @@ public final class EngineJoin {
         case .notStarted: return "not-started"
         case .notSet: return "not-set"
         case .memorySettingsRefused: return "memory-settings-refused"
+        case .fenceSettingsRefused: return "fence-settings-refused"
         case .notFound: return "not-found"
         case .starting: return "starting"
         case .running: return "running"

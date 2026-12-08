@@ -1,0 +1,1171 @@
+import Darwin
+import Foundation
+import ParticipantSupervisorCore
+
+// Fenced agent launch orchestration, installed tool runtime resolver,
+// persisted per-provider host approvals, separate in-memory per-launch
+// metered-route spend confirmation, concrete ParticipantSupervisor fenced
+// spawner, and automatic 30-day snapshot pruning
+// (docs/plans/engine-join-fence.md, PR 2b & Build Requirements #5, #6, #10, #12, #15).
+//
+// Leaves Claude Code's existing `PaidUsageConfirmationOwner` (section 17, "paid
+// usage is off") completely separate and untouched, and leaves the real app
+// completely untouched.
+
+/// Isolated Contract v3 fence arguments passed to `engine-helper` in True Convo Test.
+/// Nil keeps `engine-helper` on Contract v1 (Runs) or Contract v2 (Runs + Memory).
+public struct EngineHelperFenceLaunch: Equatable, Sendable {
+    public var decisionsDir: String
+    public var decisionsStorePath: String
+    public var snapshotsDir: String
+    public var keysMode: String
+
+    public init(decisionsDir: String,
+                decisionsStorePath: String,
+                snapshotsDir: String,
+                keysMode: String = "test-keychain") {
+        self.decisionsDir = decisionsDir
+        self.decisionsStorePath = decisionsStorePath
+        self.snapshotsDir = snapshotsDir
+        self.keysMode = keysMode
+    }
+}
+
+// MARK: - Requirement #10: Installed Tool Runtime Resolution
+
+/// Resolves and validates the narrow runtime directories needed by an installed
+/// CLI binary (for example, a Homebrew Node CLI's own Cellar/libexec folder)
+/// without reopening all of `/opt/homebrew` or `/usr/local`, and refusing any
+/// path inside real `~/.tca` or broad system/home roots.
+public enum FencedToolRuntimeResolver {
+    public enum ResolutionError: Error, Equatable, Sendable {
+        case invalidBinaryPath
+        case binaryNotExecutable
+        case refusedRealTcaPath
+        case broadRootRefused
+    }
+
+    public static func resolveRuntimeDirectories(forBinary binaryPath: String,
+                                                 home: String = NSHomeDirectory(),
+                                                 fileManager: FileManager = .default) throws -> [String] {
+        guard EngineHelperCommandLineRule.isValidPath(binaryPath) else {
+            throw ResolutionError.invalidBinaryPath
+        }
+        guard fileManager.isExecutableFile(atPath: binaryPath) else {
+            throw ResolutionError.binaryNotExecutable
+        }
+
+        let canonicalHome = FencedPathCanonicalizer.resolveCanonical(home) ?? home
+        let resolvedBinary = FencedPathCanonicalizer.resolveCanonical(binaryPath) ?? binaryPath
+
+        if FencedPathCanonicalizer.overlapsRealTca(binaryPath, home: canonicalHome) ||
+            FencedPathCanonicalizer.overlapsRealTca(resolvedBinary, home: canonicalHome) {
+            throw ResolutionError.refusedRealTcaPath
+        }
+
+        let binURL = URL(fileURLWithPath: resolvedBinary)
+        let binDir = binURL.deletingLastPathComponent().path
+        var candidates: [String] = []
+
+        // Allow ONLY the narrow package root (e.g. `/opt/homebrew/Cellar/<pkg>/<ver>`),
+        // never the broad `/opt/homebrew`, `/opt/homebrew/Cellar`, or `/usr/local` root.
+        let parentDir = binURL.deletingLastPathComponent().deletingLastPathComponent().path
+        if isNarrowPackageRoot(parentDir, home: canonicalHome) {
+            candidates.append(parentDir)
+        } else if !FencedPathCanonicalizer.isBroadRoot(binDir, home: canonicalHome) {
+            candidates.append(binDir)
+        }
+
+        if resolvedBinary.contains("/Cellar/") {
+            let parts = resolvedBinary.split(separator: "/").map(String.init)
+            if let cellarIdx = parts.firstIndex(of: "Cellar"), parts.count > cellarIdx + 2 {
+                let pkgRoot = "/" + parts[0...(cellarIdx + 2)].joined(separator: "/")
+                if !candidates.contains(pkgRoot) {
+                    candidates.append(pkgRoot)
+                }
+            }
+        }
+
+        var validated: [String] = []
+        for dir in candidates {
+            guard let resolved = FencedPathCanonicalizer.resolveCanonical(dir),
+                  EngineHelperCommandLineRule.isValidPath(resolved) else { continue }
+            if FencedPathCanonicalizer.overlapsRealTca(resolved, home: canonicalHome) {
+                throw ResolutionError.refusedRealTcaPath
+            }
+            if FencedPathCanonicalizer.isBroadRoot(resolved, home: canonicalHome) {
+                throw ResolutionError.broadRootRefused
+            }
+            if !validated.contains(resolved) {
+                validated.append(resolved)
+            }
+        }
+        return validated
+    }
+
+    private static func isNarrowPackageRoot(_ path: String, home: String) -> Bool {
+        let norm = FencedPathCanonicalizer.normalize(path)
+        guard !FencedPathCanonicalizer.isBroadRoot(path, home: home) else { return false }
+        return norm.contains("/cellar/") || norm.contains("/node_modules/") || norm.contains("/libexec/")
+    }
+}
+
+// MARK: - Persisted Per-Provider Host Approvals (Distinct From Spend Consent)
+
+public struct ProviderHostApprovalRecord: Codable, Equatable, Sendable {
+    public var providerId: String
+    public var host: String
+    public var approvedAt: Date
+
+    public init(providerId: String, host: String, approvedAt: Date) {
+        self.providerId = providerId
+        self.host = host
+        self.approvedAt = approvedAt
+    }
+}
+
+/// Persisted one-time per-provider host approvals (survives relaunches in an
+/// isolated 0600 store file). Fail-closed against symlinked stores and corrupt
+/// JSON (never silently overwrites a damaged file, zero 0644 temp-file window,
+/// and never mutates in-memory state if persistence fails).
+public final class ProviderHostApprovalStore: @unchecked Sendable {
+    public enum StoreError: Error, Equatable, Sendable {
+        case invalidInput
+        case symlinkStoreRefused
+        case corruptStoreRefused
+        case writeFailed(Int32)
+    }
+
+    private let fileURL: URL
+    private let lock = NSLock()
+    private var records: [String: ProviderHostApprovalRecord] = [:]
+    private var unreadableCorruptFile = false
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+        let loaded = Self.load(from: fileURL)
+        self.records = loaded.records
+        self.unreadableCorruptFile = loaded.unreadable
+    }
+
+    public var isUnreadable: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return unreadableCorruptFile
+    }
+
+    public func isApproved(providerId: String, host: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !unreadableCorruptFile else { return false }
+        return records[Self.key(providerId: providerId, host: host)] != nil
+    }
+
+    public func approval(providerId: String, host: String) -> ProviderHostApprovalRecord? {
+        lock.lock(); defer { lock.unlock() }
+        guard !unreadableCorruptFile else { return nil }
+        return records[Self.key(providerId: providerId, host: host)]
+    }
+
+    public func approvedHosts(for providerId: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        guard !unreadableCorruptFile else { return [] }
+        let norm = providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return records.values
+            .filter { $0.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == norm }
+            .map(\.host)
+            .sorted()
+    }
+
+    @discardableResult
+    public func approve(providerId: String, host: String, at date: Date = Date()) throws -> ProviderHostApprovalRecord {
+        let cleanProvider = providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanProvider.isEmpty, !cleanHost.isEmpty else {
+            throw StoreError.invalidInput
+        }
+        let record = ProviderHostApprovalRecord(providerId: cleanProvider, host: cleanHost, approvedAt: date)
+        lock.lock()
+        defer { lock.unlock() }
+        guard !unreadableCorruptFile else { throw StoreError.corruptStoreRefused }
+        var candidate = records
+        candidate[Self.key(providerId: cleanProvider, host: cleanHost)] = record
+        try persistLocked(candidate)
+        records = candidate
+        return record
+    }
+
+    public func withdraw(providerId: String, host: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !unreadableCorruptFile else { throw StoreError.corruptStoreRefused }
+        var candidate = records
+        candidate.removeValue(forKey: Self.key(providerId: providerId, host: host))
+        try persistLocked(candidate)
+        records = candidate
+    }
+
+    private static func key(providerId: String, host: String) -> String {
+        let p = providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(p)::\(h)"
+    }
+
+    private static func isLeafSymlink(_ path: String) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return false }
+        return (info.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func load(from url: URL) -> (records: [String: ProviderHostApprovalRecord], unreadable: Bool) {
+        if isLeafSymlink(url.path) {
+            return ([:], true)
+        }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return ([:], false) }
+            return ([:], true)
+        }
+        defer { _ = close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return ([:], true)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = handle.readDataToEndOfFile()
+        guard let decoded = try? JSONDecoder().decode([ProviderHostApprovalRecord].self, from: data) else {
+            return ([:], true)
+        }
+        var map: [String: ProviderHostApprovalRecord] = [:]
+        for rec in decoded {
+            map[Self.key(providerId: rec.providerId, host: rec.host)] = rec
+        }
+        return (map, false)
+    }
+
+    private func persistLocked(_ nextRecords: [String: ProviderHostApprovalRecord]) throws {
+        if Self.isLeafSymlink(fileURL.path) {
+            throw StoreError.symlinkStoreRefused
+        }
+        let parent = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let sorted = nextRecords.values.sorted {
+            ($0.providerId, $0.host) < ($1.providerId, $1.host)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(sorted)
+
+        let tempURL = parent.appendingPathComponent(".tmp-\(UUID().uuidString).json")
+        let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw StoreError.writeFailed(errno) }
+
+        var writeErr: Int32 = 0
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = write(fd, base + written, rawBuf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeErr = errno
+                    break
+                }
+            }
+        }
+        if writeErr == 0 {
+            _ = fsync(fd)
+        }
+        _ = close(fd)
+
+        if writeErr != 0 {
+            _ = unlink(tempURL.path)
+            throw StoreError.writeFailed(writeErr)
+        }
+        if Self.isLeafSymlink(fileURL.path) {
+            _ = unlink(tempURL.path)
+            throw StoreError.symlinkStoreRefused
+        }
+        if rename(tempURL.path, fileURL.path) != 0 {
+            let err = errno
+            _ = unlink(tempURL.path)
+            throw StoreError.writeFailed(err)
+        }
+    }
+}
+
+// MARK: - Requirement #15: Separate In-Memory Per-Launch Metered-Route Spend Confirmation
+
+public struct MeteredRouteIdentifier: Hashable, Equatable, Sendable {
+    public var providerId: String
+    public var chargeableRoute: String
+
+    public init(providerId: String, chargeableRoute: String) {
+        self.providerId = providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.chargeableRoute = chargeableRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
+
+public struct MeteredRouteSpendConfirmation: Equatable, Sendable {
+    public let route: MeteredRouteIdentifier
+    public let confirmedAt: Date
+    public let automaticFallbackAllowed: Bool
+
+    fileprivate init(route: MeteredRouteIdentifier, confirmedAt: Date) {
+        self.route = route
+        self.confirmedAt = confirmedAt
+        self.automaticFallbackAllowed = false
+    }
+}
+
+/// Strictly **in-memory per-launch** spend consent for metered/chargeable cloud routes
+/// (e.g. metered Gemini or Muse keys).
+///
+/// - Completely separate from Claude's section 17 `PaidUsageConfirmationOwner` ("paid usage
+///   is off" verification): an active Claude confirmation NEVER satisfies a metered route.
+/// - Never persisted to disk, UserDefaults, or Keychain (cleared automatically on relaunch).
+/// - Revoked immediately on macOS lock, sleep, screens-sleep, session-resign, and logout/power-off
+///   via the same `PaidUsageEndSignals` notification names.
+/// - Never fires or succeeds on an automatic fallback (`isAutomaticFallback == true` is always refused).
+public final class MeteredRouteSpendConfirmationOwner: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeConfirmations: [MeteredRouteIdentifier: MeteredRouteSpendConfirmation] = [:]
+    private let distributedCenter: NotificationCenter
+    private let workspaceCenter: NotificationCenter
+    private var tokens: [NSObjectProtocol] = []
+    private var relay: Relay?
+    private var observing = false
+
+    /// `workspaceCenter` is required (pass `NSWorkspace.shared.notificationCenter` in the app)
+    /// so an isolated default center can never silently swallow lock/sleep/logout signals.
+    public init(distributedCenter: NotificationCenter = DistributedNotificationCenter.default(),
+                workspaceCenter: NotificationCenter) {
+        self.distributedCenter = distributedCenter
+        self.workspaceCenter = workspaceCenter
+    }
+
+    deinit {
+        stopEndSignals()
+    }
+
+    public func startEndSignals() {
+        lock.lock(); defer { lock.unlock() }
+        guard !observing else { return }
+        observing = true
+        let relay = Relay { [weak self] in self?.revokeAll(reason: .lock) }
+        if let distributed = distributedCenter as? DistributedNotificationCenter {
+            distributed.addObserver(relay, selector: #selector(Relay.fire(_:)),
+                                    name: PaidUsageEndSignals.screenLocked, object: nil,
+                                    suspensionBehavior: .deliverImmediately)
+        } else {
+            distributedCenter.addObserver(relay, selector: #selector(Relay.fire(_:)),
+                                          name: PaidUsageEndSignals.screenLocked, object: nil)
+        }
+        self.relay = relay
+        for (name, end) in PaidUsageEndSignals.workspaceEnds {
+            tokens.append(workspaceCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.revokeAll(reason: end)
+            })
+        }
+    }
+
+    public func stopEndSignals() {
+        lock.lock()
+        let relay = self.relay
+        let tokens = self.tokens
+        self.relay = nil
+        self.tokens = []
+        observing = false
+        lock.unlock()
+        for token in tokens { workspaceCenter.removeObserver(token) }
+        if let relay { distributedCenter.removeObserver(relay) }
+    }
+
+    @discardableResult
+    public func confirmExplicitly(providerId: String,
+                                  chargeableRoute: String,
+                                  isAutomaticFallback: Bool = false,
+                                  at date: Date = Date()) -> MeteredRouteSpendConfirmation? {
+        guard !isAutomaticFallback else { return nil }
+        let route = MeteredRouteIdentifier(providerId: providerId, chargeableRoute: chargeableRoute)
+        guard !route.providerId.isEmpty, !route.chargeableRoute.isEmpty else { return nil }
+        let record = MeteredRouteSpendConfirmation(route: route, confirmedAt: date)
+        lock.lock(); defer { lock.unlock() }
+        activeConfirmations[route] = record
+        return record
+    }
+
+    public func isConfirmed(providerId: String,
+                            chargeableRoute: String,
+                            isAutomaticFallback: Bool = false) -> Bool {
+        guard !isAutomaticFallback else { return false }
+        let route = MeteredRouteIdentifier(providerId: providerId, chargeableRoute: chargeableRoute)
+        guard !route.providerId.isEmpty, !route.chargeableRoute.isEmpty else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return activeConfirmations[route] != nil
+    }
+
+    public func revoke(providerId: String, chargeableRoute: String) {
+        let route = MeteredRouteIdentifier(providerId: providerId, chargeableRoute: chargeableRoute)
+        lock.lock(); defer { lock.unlock() }
+        activeConfirmations.removeValue(forKey: route)
+    }
+
+    public func revokeAll(reason: ParticipantConfirmationEnd) {
+        _ = reason
+        lock.lock(); defer { lock.unlock() }
+        activeConfirmations.removeAll()
+    }
+
+    private final class Relay: NSObject {
+        let action: @Sendable () -> Void
+        init(_ action: @escaping @Sendable () -> Void) { self.action = action }
+        @objc func fire(_ notification: Notification) { action() }
+    }
+}
+
+// MARK: - Fenced Agent Process Launch & Lifecycle Orchestrator
+
+public enum FencedAgentWorkerKind: Equatable, Sendable {
+    /// Any real provider CLI worker (e.g. "claude", "codex", "gemini", "muse").
+    /// Unfenced override is ALWAYS refused before spawn in True Convo Test.
+    case realProvider(id: String)
+    /// Isolated simulated/fake worker for Test-mode unfenced override proof only.
+    case simulatedTestWorker
+
+    var providerIdForGates: String {
+        switch self {
+        case .realProvider(let id): return id
+        case .simulatedTestWorker: return "simulated-test"
+        }
+    }
+}
+
+public struct FencedAgentUnfencedOverrideApproval: Equatable, Sendable {
+    public var decisionId: String
+    public var actionId: String
+    public var digest: String
+
+    public init(decisionId: String, actionId: String, digest: String) {
+        self.decisionId = decisionId
+        self.actionId = actionId
+        self.digest = digest
+    }
+}
+
+public struct FencedAgentJobRequest: Equatable, Sendable {
+    public var jobId: String
+    public var workerKind: FencedAgentWorkerKind
+    public var workerBinary: String
+    public var workerArguments: [String]
+    public var workDir: String
+    public var readOnly: [String]
+    public var toolHome: String?
+    public var providerHost: String?
+    public var meteredChargeableRoute: String?
+    public var isAutomaticFallback: Bool
+    public var network: String
+    public var proxyPorts: [Int]
+    public var denySubprocessExec: Bool
+    public var allowedExecBinary: String?
+    public var unfencedOverride: FencedAgentUnfencedOverrideApproval?
+    public var writable: Bool
+    /// Bytes written to the worker's stdin before closing it cleanly (EOF).
+    public var stdinData: Data
+
+    public init(jobId: String,
+                workerKind: FencedAgentWorkerKind,
+                workerBinary: String,
+                workerArguments: [String] = [],
+                workDir: String,
+                readOnly: [String] = [],
+                toolHome: String? = nil,
+                providerHost: String? = nil,
+                meteredChargeableRoute: String? = nil,
+                isAutomaticFallback: Bool = false,
+                network: String = "proxy",
+                proxyPorts: [Int] = [],
+                denySubprocessExec: Bool = false,
+                allowedExecBinary: String? = nil,
+                unfencedOverride: FencedAgentUnfencedOverrideApproval? = nil,
+                writable: Bool = true,
+                stdinData: Data = Data()) {
+        self.jobId = jobId
+        self.workerKind = workerKind
+        self.workerBinary = workerBinary
+        self.workerArguments = workerArguments
+        self.workDir = workDir
+        self.readOnly = readOnly
+        self.toolHome = toolHome
+        self.providerHost = providerHost
+        self.meteredChargeableRoute = meteredChargeableRoute
+        self.isAutomaticFallback = isAutomaticFallback
+        self.network = network
+        self.proxyPorts = proxyPorts
+        self.denySubprocessExec = denySubprocessExec
+        self.allowedExecBinary = allowedExecBinary
+        self.unfencedOverride = unfencedOverride
+        self.writable = writable
+        self.stdinData = stdinData
+    }
+}
+
+public enum FencedAgentLaunchError: Error, Equatable, Sendable {
+    /// Requirement #5: Real provider workers are refused unfenced override before spawn.
+    case realProviderUnfencedOverrideRefused(providerId: String)
+    case invalidRequestPath(String)
+    case toolRuntimeResolutionFailed(String)
+    case providerHostNotApproved(providerId: String, host: String)
+    case meteredSpendNotConfirmed(providerId: String, route: String)
+    case automaticFallbackSpendRefused(providerId: String, route: String)
+    case unfencedClaimFailed(String)
+    case workspaceBusy(String)
+    case snapshotCreateFailed(String)
+    case profilePlanFailed(String)
+    case profileMismatch(String)
+    case sbplValidationFailed(FencedSeatbeltError)
+    case commandLinePinFailed
+    case environmentBuildFailed
+    case spawnFailed(String)
+    /// Requirement #6: Worker process group did not clear before lock release.
+    case processGroupUncleared(jobId: String)
+}
+
+public struct FencedAgentSpawnSpec: Equatable, Sendable {
+    public var jobId: String
+    public var fenced: Bool
+    public var binary: String
+    public var arguments: [String]
+    public var workDir: String
+    public var environment: [String]
+    public var compiledSBPL: String?
+    /// Written to worker stdin and then closed (EOF) so stdin-reading CLIs never hang.
+    public var stdinData: Data
+
+    public init(jobId: String,
+                fenced: Bool,
+                binary: String,
+                arguments: [String],
+                workDir: String,
+                environment: [String],
+                compiledSBPL: String?,
+                stdinData: Data = Data()) {
+        self.jobId = jobId
+        self.fenced = fenced
+        self.binary = binary
+        self.arguments = arguments
+        self.workDir = workDir
+        self.environment = environment
+        self.compiledSBPL = compiledSBPL
+        self.stdinData = stdinData
+    }
+}
+
+public struct FencedAgentRunExit: Equatable, Sendable {
+    public var cleanExit: Bool
+    /// True ONLY when `ParticipantSupervisor` confirmed the entire worker process group
+    /// (not merely the leader PID) is empty and reaped.
+    public var groupCleared: Bool
+
+    public init(cleanExit: Bool, groupCleared: Bool) {
+        self.cleanExit = cleanExit
+        self.groupCleared = groupCleared
+    }
+}
+
+public protocol FencedAgentRunningHandle: AnyObject, Sendable {
+    func waitForExit() async -> FencedAgentRunExit
+    func terminateGroup() async -> Bool
+}
+
+public protocol FencedAgentSpawning: Sendable {
+    func spawn(_ spec: FencedAgentSpawnSpec) async throws -> any FencedAgentRunningHandle
+}
+
+/// Concrete production `FencedAgentSpawning` backed by `ParticipantProcessSpawner`
+/// and `ParticipantSupervisor`, bridging `.control(.exit)` + `.control(.cleared)`
+/// directly to `FencedAgentRunExit(cleanExit:groupCleared:)`.
+public final class SupervisedFencedAgentSpawner: FencedAgentSpawning, @unchecked Sendable {
+    private let spawner: ParticipantProcessSpawner
+    private let supervisorPath: String
+    private let home: String
+
+    public init(supervisorPath: String,
+                limits: ParticipantProcessLimits = ParticipantProcessLimits(),
+                home: String = NSHomeDirectory()) {
+        self.spawner = ParticipantProcessSpawner(limits: limits)
+        self.supervisorPath = supervisorPath
+        self.home = home
+    }
+
+    public func spawn(_ spec: FencedAgentSpawnSpec) async throws -> any FencedAgentRunningHandle {
+        let spawned = try spawner.spawn(spec, supervisorPath: supervisorPath, home: home)
+        return SupervisedFencedAgentHandle(spawned: spawned)
+    }
+}
+
+private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unchecked Sendable {
+    private let spawned: SpawnedParticipant
+    private let exitTask: Task<FencedAgentRunExit, Never>
+
+    init(spawned: SpawnedParticipant) {
+        self.spawned = spawned
+        self.exitTask = Task {
+            var exitStatus: Int32?
+            var sawCleared = false
+            for await event in spawned.events {
+                switch event {
+                case .control(.exit(let status)):
+                    exitStatus = status
+                case .control(.cleared):
+                    sawCleared = true
+                default:
+                    break
+                }
+            }
+            let clean = (exitStatus == 0)
+            return FencedAgentRunExit(cleanExit: clean, groupCleared: sawCleared)
+        }
+    }
+
+    func waitForExit() async -> FencedAgentRunExit {
+        await exitTask.value
+    }
+
+    func terminateGroup() async -> Bool {
+        spawned.sendStop()
+        let result = await exitTask.value
+        return result.groupCleared
+    }
+}
+
+public protocol FencedAgentHelperBridging: Sendable {
+    func claimDecision(decisionId: String, actionId: String, digest: String) async throws -> String
+    func finishDecision(decisionId: String, claimId: String, outcome: String) async throws
+    func createSnapshot(jobId: String, workDir: String) async throws
+    func finishSnapshot(jobId: String, status: String) async throws
+    func listActiveSnapshotJobIds() async throws -> [String]
+    func pruneSnapshots(retentionDays: Int) async throws -> Int
+    func planProfile(jobId: String,
+                     workDir: String,
+                     readOnly: [String],
+                     tool: String,
+                     toolHome: String?,
+                     network: String,
+                     proxyPorts: [Int],
+                     denySubprocessExec: Bool,
+                     allowedExecBinary: String?) async throws -> FencedSeatbeltProfile
+}
+
+public struct FencedAgentRunOutcome: Equatable, Sendable {
+    public var jobId: String
+    public var fenced: Bool
+    public var snapshotStatus: String
+    public var interruptedBySleep: Bool
+    public var groupCleared: Bool
+
+    public init(jobId: String, fenced: Bool, snapshotStatus: String, interruptedBySleep: Bool, groupCleared: Bool) {
+        self.jobId = jobId
+        self.fenced = fenced
+        self.snapshotStatus = snapshotStatus
+        self.interruptedBySleep = interruptedBySleep
+        self.groupCleared = groupCleared
+    }
+}
+
+/// Orchestrates fenced worker runs with mandatory pre-launch APFS snapshot creation,
+/// exclusive writable-workspace locking, real-worker unfenced-override refusal,
+/// strict `fence.profile.plan` cross-checking + Swift-side SBPL compilation/verification,
+/// `NSWorkspace.willSleepNotification` race-free worker teardown (`sleepEpoch`),
+/// `groupCleared`-gated finish, and crash recovery of interrupted active jobs.
+public actor FencedAgentLauncher {
+    private let helper: any FencedAgentHelperBridging
+    private let spawner: any FencedAgentSpawning
+    private let hostApprovals: ProviderHostApprovalStore
+    private let meteredSpend: MeteredRouteSpendConfirmationOwner
+    private let workspaceCenter: NotificationCenter
+    private let allowUnfilteredNetwork: Bool
+    private let home: String
+    private let runtimeDirResolver: @Sendable (String, String) throws -> [String]
+
+    /// Canonical writable folders currently locked by an active or uncleared worker.
+    private var lockedWorkDirs: [String: String] = [:] // jobId -> canonicalWorkDir
+    private var activeHandles: [String: any FencedAgentRunningHandle] = [:]
+    private var sleepInterruptedJobs: Set<String> = []
+    private var sleepEpoch: UInt64 = 0
+    private var sleepObserver: NSObjectProtocol?
+
+    /// `workspaceCenter` is required (pass `NSWorkspace.shared.notificationCenter` in the app).
+    public init(helper: any FencedAgentHelperBridging,
+                spawner: any FencedAgentSpawning,
+                hostApprovals: ProviderHostApprovalStore,
+                meteredSpend: MeteredRouteSpendConfirmationOwner,
+                workspaceCenter: NotificationCenter,
+                allowUnfilteredNetwork: Bool = false,
+                home: String = NSHomeDirectory(),
+                runtimeDirResolver: @escaping @Sendable (String, String) throws -> [String] = { bin, h in
+                    try FencedToolRuntimeResolver.resolveRuntimeDirectories(forBinary: bin, home: h)
+                }) {
+        self.helper = helper
+        self.spawner = spawner
+        self.hostApprovals = hostApprovals
+        self.meteredSpend = meteredSpend
+        self.workspaceCenter = workspaceCenter
+        self.allowUnfilteredNetwork = allowUnfilteredNetwork
+        self.home = home
+        self.runtimeDirResolver = runtimeDirResolver
+    }
+
+    public func startSleepObserver() {
+        guard sleepObserver == nil else { return }
+        sleepObserver = workspaceCenter.addObserver(
+            forName: PaidUsageEndSignals.willSleep,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { await self?.handleSystemSleep() }
+        }
+    }
+
+    public func stopSleepObserver() {
+        if let token = sleepObserver {
+            workspaceCenter.removeObserver(token)
+            sleepObserver = nil
+        }
+    }
+
+    /// Terminates all active workers on macOS sleep and bumps `sleepEpoch` so any
+    /// worker mid-spawn is also terminated immediately upon returning from `spawn`.
+    public func handleSystemSleep() async {
+        sleepEpoch &+= 1
+        let running = activeHandles
+        for (jobId, handle) in running {
+            sleepInterruptedJobs.insert(jobId)
+            _ = await handle.terminateGroup()
+        }
+    }
+
+    /// Startup crash recovery: marks dead `"active"` snapshots as `"interrupted"` so
+    /// post-crash edits are protected until the owner confirms Undo.
+    @discardableResult
+    public func recoverInterruptedActiveSnapshots(isJobStillAlive: @Sendable (String) -> Bool = { _ in false }) async throws -> [String] {
+        let activeIds = try await helper.listActiveSnapshotJobIds()
+        var recovered: [String] = []
+        for jobId in activeIds where !isJobStillAlive(jobId) {
+            try await helper.finishSnapshot(jobId: jobId, status: "interrupted")
+            recovered.append(jobId)
+        }
+        return recovered
+    }
+
+    public func isWorkspaceLocked(forJobId jobId: String) -> Bool {
+        lockedWorkDirs[jobId] != nil
+    }
+
+    /// Launches and supervises one fenced (or simulated-only unfenced) job end-to-end.
+    public func run(_ request: FencedAgentJobRequest,
+                    inheritedEnvironment: [String] = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }) async throws -> FencedAgentRunOutcome {
+        let startSleepEpoch = sleepEpoch
+
+        // 1. Requirement #5: Real provider workers are ALWAYS refused unfenced override BEFORE spawn.
+        if request.unfencedOverride != nil {
+            if case .realProvider(let providerId) = request.workerKind {
+                throw FencedAgentLaunchError.realProviderUnfencedOverrideRefused(providerId: providerId)
+            }
+        }
+
+        // 2. Validate request paths BEFORE snapshot creation, host/spend checks, or simulated spawn.
+        try validateRequestPaths(request)
+
+        // 3. Provider host approval & separate in-memory metered-route spend consent (Requirement #15).
+        if case .realProvider(let providerId) = request.workerKind, request.network != "none" {
+            let trimmedHost = (request.providerHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedHost.isEmpty, hostApprovals.isApproved(providerId: providerId, host: trimmedHost) else {
+                throw FencedAgentLaunchError.providerHostNotApproved(providerId: providerId, host: trimmedHost)
+            }
+        }
+        if let rawRoute = request.meteredChargeableRoute {
+            let providerId = request.workerKind.providerIdForGates
+            let route = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines)
+            if request.isAutomaticFallback {
+                throw FencedAgentLaunchError.automaticFallbackSpendRefused(providerId: providerId, route: route)
+            }
+            guard !route.isEmpty,
+                  meteredSpend.isConfirmed(providerId: providerId, chargeableRoute: route, isAutomaticFallback: false) else {
+                throw FencedAgentLaunchError.meteredSpendNotConfirmed(providerId: providerId, route: route)
+            }
+        }
+
+        // 4. Requirement #10: Resolve and validate installed tool runtime directories for fenced runs.
+        var resolvedToolRuntimeDirs: [String] = []
+        if request.unfencedOverride == nil {
+            do {
+                resolvedToolRuntimeDirs = try runtimeDirResolver(request.workerBinary, home)
+            } catch {
+                throw FencedAgentLaunchError.toolRuntimeResolutionFailed(String(describing: error))
+            }
+        }
+
+        // 5. Exclusive writable-folder isolation (blocks concurrent writers AND uncleared-group locks).
+        guard let canonicalWork = FencedPathCanonicalizer.resolveCanonical(request.workDir) else {
+            throw FencedAgentLaunchError.invalidRequestPath(request.workDir)
+        }
+        if request.writable {
+            for (_, existingWork) in lockedWorkDirs where FencedPathCanonicalizer.pathsOverlap(canonicalWork, existingWork) {
+                throw FencedAgentLaunchError.workspaceBusy(request.workDir)
+            }
+            lockedWorkDirs[request.jobId] = canonicalWork
+        }
+
+        var releaseLockOnExit = request.writable
+        defer {
+            if releaseLockOnExit {
+                lockedWorkDirs.removeValue(forKey: request.jobId)
+            }
+            activeHandles.removeValue(forKey: request.jobId)
+            sleepInterruptedJobs.remove(request.jobId)
+        }
+
+        // 6. Consume single-use unfenced override claim (simulated test worker ONLY).
+        var claimedOverride: (decisionId: String, claimId: String)?
+        if let overrideApproval = request.unfencedOverride {
+            do {
+                let claimId = try await helper.claimDecision(
+                    decisionId: overrideApproval.decisionId,
+                    actionId: overrideApproval.actionId,
+                    digest: overrideApproval.digest
+                )
+                claimedOverride = (overrideApproval.decisionId, claimId)
+            } catch {
+                throw FencedAgentLaunchError.unfencedClaimFailed(String(describing: error))
+            }
+        }
+
+        // 7. Mandatory pre-launch APFS snapshot creation before any writable launch.
+        if request.writable {
+            do {
+                try await helper.createSnapshot(jobId: request.jobId, workDir: request.workDir)
+            } catch {
+                if let claimed = claimedOverride {
+                    try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
+                }
+                throw FencedAgentLaunchError.snapshotCreateFailed(String(describing: error))
+            }
+        }
+
+        // 8. Plan, cross-check against request, and compile/verify canonical Seatbelt SBPL.
+        let spec: FencedAgentSpawnSpec
+        if request.unfencedOverride == nil {
+            let toolName: String
+            switch request.workerKind {
+            case .realProvider(let id): toolName = id
+            case .simulatedTestWorker: toolName = "none"
+            }
+            let plannedProfile: FencedSeatbeltProfile
+            do {
+                plannedProfile = try await helper.planProfile(
+                    jobId: request.jobId,
+                    workDir: request.workDir,
+                    readOnly: request.readOnly,
+                    tool: toolName,
+                    toolHome: request.toolHome,
+                    network: request.network,
+                    proxyPorts: request.proxyPorts,
+                    denySubprocessExec: request.denySubprocessExec,
+                    allowedExecBinary: request.allowedExecBinary
+                )
+            } catch {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                throw FencedAgentLaunchError.profilePlanFailed(String(describing: error))
+            }
+
+            // Cross-check every security-critical field of the helper's reply against `request`
+            // so a tampered or buggy helper reply can NEVER downgrade the fence.
+            do {
+                try verifyPlannedProfile(plannedProfile, matches: request, resolvedRuntimeDirs: resolvedToolRuntimeDirs)
+            } catch let mismatch as FencedAgentLaunchError {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                throw mismatch
+            }
+
+            let sbpl: String
+            do {
+                sbpl = try FencedSeatbeltCompiler.compile(plannedProfile, allowUnfilteredNetwork: allowUnfilteredNetwork)
+            } catch let sbplErr as FencedSeatbeltError {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                throw FencedAgentLaunchError.sbplValidationFailed(sbplErr)
+            } catch {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                throw FencedAgentLaunchError.profilePlanFailed(String(describing: error))
+            }
+
+            guard let env = FencedAgentEnvironmentRule.build(
+                inherited: inheritedEnvironment,
+                workDir: request.workDir,
+                toolHome: request.toolHome,
+                proxyPort: request.proxyPorts.first,
+                realHome: home
+            ) else {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                throw FencedAgentLaunchError.environmentBuildFailed
+            }
+
+            let args = FencedAgentCommandLineRule.arguments(
+                sbpl: sbpl,
+                workerBinary: request.workerBinary,
+                workerArguments: request.workerArguments
+            )
+            guard FencedAgentCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: args, realHome: home) else {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                throw FencedAgentLaunchError.commandLinePinFailed
+            }
+
+            spec = FencedAgentSpawnSpec(
+                jobId: request.jobId,
+                fenced: true,
+                binary: NetworkBlockRule.toolPath,
+                arguments: args,
+                workDir: request.workDir,
+                environment: env,
+                compiledSBPL: sbpl,
+                stdinData: request.stdinData
+            )
+        } else {
+            // Simulated unfenced override (exclusively `.simulatedTestWorker`).
+            guard let env = FencedAgentEnvironmentRule.build(
+                inherited: inheritedEnvironment,
+                workDir: request.workDir,
+                toolHome: request.toolHome,
+                proxyPort: request.proxyPorts.first,
+                realHome: home
+            ) else {
+                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                if let claimed = claimedOverride {
+                    try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
+                }
+                throw FencedAgentLaunchError.environmentBuildFailed
+            }
+            spec = FencedAgentSpawnSpec(
+                jobId: request.jobId,
+                fenced: false,
+                binary: request.workerBinary,
+                arguments: request.workerArguments,
+                workDir: request.workDir,
+                environment: env,
+                compiledSBPL: nil,
+                stdinData: request.stdinData
+            )
+        }
+
+        // 9. Spawn supervised worker (with sleepEpoch race check).
+        if sleepEpoch != startSleepEpoch {
+            if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+            if let claimed = claimedOverride {
+                try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
+            }
+            return FencedAgentRunOutcome(
+                jobId: request.jobId,
+                fenced: spec.fenced,
+                snapshotStatus: "interrupted",
+                interruptedBySleep: true,
+                groupCleared: true
+            )
+        }
+
+        let handle: any FencedAgentRunningHandle
+        do {
+            handle = try await spawner.spawn(spec)
+        } catch {
+            if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+            if let claimed = claimedOverride {
+                try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
+            }
+            throw FencedAgentLaunchError.spawnFailed(String(describing: error))
+        }
+        activeHandles[request.jobId] = handle
+
+        // Close actor-reentrancy gap: if macOS sleep arrived while `spawner.spawn` was suspended,
+        // terminate the freshly spawned group immediately and mark it sleep-interrupted.
+        if sleepEpoch != startSleepEpoch {
+            sleepInterruptedJobs.insert(request.jobId)
+            _ = await handle.terminateGroup()
+        }
+
+        // 10. Wait for exit & REQUIRE `groupCleared == true` before calling finish or releasing workspace lock (Req #6).
+        let exit = await handle.waitForExit()
+        let interruptedBySleep = sleepInterruptedJobs.contains(request.jobId)
+
+        guard exit.groupCleared else {
+            releaseLockOnExit = false
+            if let claimed = claimedOverride {
+                try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "unknown")
+            }
+            throw FencedAgentLaunchError.processGroupUncleared(jobId: request.jobId)
+        }
+
+        let finalSnapshotStatus = (exit.cleanExit && !interruptedBySleep) ? "completed" : "interrupted"
+        let decisionOutcome = (exit.cleanExit && !interruptedBySleep) ? "done" : "failed"
+
+        var snapshotFinishError: Error?
+        if request.writable {
+            do {
+                try await helper.finishSnapshot(jobId: request.jobId, status: finalSnapshotStatus)
+            } catch {
+                snapshotFinishError = error
+            }
+        }
+        if let claimed = claimedOverride {
+            try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: decisionOutcome)
+        }
+        if let snapshotFinishError {
+            throw snapshotFinishError
+        }
+
+        return FencedAgentRunOutcome(
+            jobId: request.jobId,
+            fenced: spec.fenced,
+            snapshotStatus: finalSnapshotStatus,
+            interruptedBySleep: interruptedBySleep,
+            groupCleared: true
+        )
+    }
+
+    private func validateRequestPaths(_ request: FencedAgentJobRequest) throws {
+        func requireSafeNarrowPath(_ path: String) throws {
+            guard EngineHelperCommandLineRule.isValidPath(path),
+                  !FencedPathCanonicalizer.isBroadRoot(path, home: home),
+                  !FencedPathCanonicalizer.overlapsRealTca(path, home: home) else {
+                throw FencedAgentLaunchError.invalidRequestPath(path)
+            }
+        }
+        try requireSafeNarrowPath(request.workDir)
+        for ro in request.readOnly { try requireSafeNarrowPath(ro) }
+        if let th = request.toolHome { try requireSafeNarrowPath(th) }
+        guard EngineHelperCommandLineRule.isValidPath(request.workerBinary),
+              !FencedPathCanonicalizer.overlapsRealTca(request.workerBinary, home: home) else {
+            throw FencedAgentLaunchError.invalidRequestPath(request.workerBinary)
+        }
+        if let execBin = request.allowedExecBinary {
+            guard EngineHelperCommandLineRule.isValidPath(execBin),
+                  !FencedPathCanonicalizer.overlapsRealTca(execBin, home: home) else {
+                throw FencedAgentLaunchError.invalidRequestPath(execBin)
+            }
+        }
+    }
+
+    private func verifyPlannedProfile(_ planned: FencedSeatbeltProfile,
+                                      matches request: FencedAgentJobRequest,
+                                      resolvedRuntimeDirs: [String]) throws {
+        func norm(_ path: String) -> String {
+            FencedPathCanonicalizer.normalize(FencedPathCanonicalizer.resolveCanonical(path) ?? path)
+        }
+        guard planned.jobId == request.jobId else {
+            throw FencedAgentLaunchError.profileMismatch("jobId")
+        }
+        guard norm(planned.workDir) == norm(request.workDir) else {
+            throw FencedAgentLaunchError.profileMismatch("workDir")
+        }
+        guard Set(planned.readOnly.map(norm)) == Set(request.readOnly.map(norm)) else {
+            throw FencedAgentLaunchError.profileMismatch("readOnly")
+        }
+        guard planned.toolHome.map(norm) == request.toolHome.map(norm) else {
+            throw FencedAgentLaunchError.profileMismatch("toolHome")
+        }
+        guard planned.network == request.network else {
+            throw FencedAgentLaunchError.profileMismatch("network")
+        }
+        guard planned.proxyPorts == request.proxyPorts else {
+            throw FencedAgentLaunchError.profileMismatch("proxyPorts")
+        }
+        guard planned.denySubprocessExec == request.denySubprocessExec else {
+            throw FencedAgentLaunchError.profileMismatch("denySubprocessExec")
+        }
+        guard planned.allowedExecBinary.map(norm) == request.allowedExecBinary.map(norm) else {
+            throw FencedAgentLaunchError.profileMismatch("allowedExecBinary")
+        }
+        // Every writable toolDir MUST sit strictly inside request.toolHome (or be empty when toolHome is nil).
+        if let reqToolHome = request.toolHome {
+            guard let canonicalToolHome = FencedPathCanonicalizer.resolveCanonical(reqToolHome) else {
+                throw FencedAgentLaunchError.profileMismatch("toolHome")
+            }
+            for dir in planned.toolDirs {
+                guard let canonicalDir = FencedPathCanonicalizer.resolveCanonical(dir),
+                      FencedPathCanonicalizer.isSameOrInside(canonicalDir, directory: canonicalToolHome),
+                      !FencedPathCanonicalizer.overlapsRealTca(canonicalDir, home: home) else {
+                    throw FencedAgentLaunchError.profileMismatch("toolDirs")
+                }
+            }
+        } else {
+            guard planned.toolDirs.isEmpty else {
+                throw FencedAgentLaunchError.profileMismatch("toolDirs")
+            }
+        }
+        // Refuse any helper-supplied fenceCode or runtimeDirs overlapping real ~/.tca.
+        if FencedPathCanonicalizer.overlapsRealTca(planned.fenceCode, home: home) {
+            throw FencedAgentLaunchError.profileMismatch("fenceCode")
+        }
+        for dir in planned.runtimeDirs where FencedPathCanonicalizer.overlapsRealTca(dir, home: home) {
+            throw FencedAgentLaunchError.profileMismatch("runtimeDirs")
+        }
+        for dir in resolvedRuntimeDirs {
+            guard !FencedPathCanonicalizer.isBroadRoot(dir, home: home),
+                  !FencedPathCanonicalizer.overlapsRealTca(dir, home: home) else {
+                throw FencedAgentLaunchError.toolRuntimeResolutionFailed(dir)
+            }
+        }
+    }
+}
+
+// MARK: - Automatic Startup + 24-Hour 30-Day Snapshot Prune Scheduler
+
+public actor FencedSnapshotPruneScheduler {
+    public static let defaultRetentionDays = 30
+    public static let defaultInterval: Duration = .seconds(24 * 60 * 60)
+
+    private let helper: any FencedAgentHelperBridging
+    private let retentionDays: Int
+    private let interval: Duration
+    private var loopTask: Task<Void, Never>?
+    public private(set) var pruneRuns = 0
+    public private(set) var totalRemoved = 0
+
+    public init(helper: any FencedAgentHelperBridging,
+                retentionDays: Int = defaultRetentionDays,
+                interval: Duration = defaultInterval) {
+        self.helper = helper
+        self.retentionDays = retentionDays
+        self.interval = interval
+    }
+
+    /// Runs one immediate startup prune and schedules periodic 24-hour prunes while active.
+    public func start() async {
+        guard loopTask == nil else { return }
+        await runPruneOnce()
+        let sleepInterval = interval
+        loopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: sleepInterval)
+                guard !Task.isCancelled, let self else { return }
+                await self.runPruneOnce()
+            }
+        }
+    }
+
+    public func stop() {
+        loopTask?.cancel()
+        loopTask = nil
+    }
+
+    @discardableResult
+    public func runPruneOnce() async -> Int {
+        do {
+            let removed = try await helper.pruneSnapshots(retentionDays: retentionDays)
+            pruneRuns += 1
+            totalRemoved += removed
+            return removed
+        } catch {
+            return 0
+        }
+    }
+}

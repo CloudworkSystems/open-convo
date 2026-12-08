@@ -129,6 +129,18 @@ public enum EngineHelperCommandLineRule {
             + (stopAnswering ? [testStopAnswering] : [])
     }
 
+    public static func argumentsV3(nodePath: String, helperPath: String, logbookPath: String,
+                                   vaultDir: String, memoryDbPath: String,
+                                   decisionsDir: String, decisionsStorePath: String, snapshotsDir: String,
+                                   keysMode: String, stopAnswering: Bool = false) -> [String] {
+        ["-p", NetworkBlockRule.profile, nodePath, helperPath,
+         "--contract", "3", "--db", logbookPath,
+         "--vault", vaultDir, "--memory-db", memoryDbPath,
+         "--decisions-dir", decisionsDir, "--decisions-store", decisionsStorePath,
+         "--snapshots-dir", snapshotsDir, "--keys", keysMode]
+            + (stopAnswering ? [testStopAnswering] : [])
+    }
+
     /// An absolute path the helper's command line can only read as a path:
     /// starts with `/`, at most 1,024 UTF-8 bytes, no `..` component, and no
     /// control characters.
@@ -157,6 +169,17 @@ public enum EngineHelperCommandLineRule {
                   arguments[10] == "--memory-db", isValidPath(arguments[11]),
                   arguments[12] == "--keys", allowedV2KeysModes.contains(arguments[13]) else { return false }
             return arguments.count == 14 || arguments[14] == testStopAnswering
+        }
+        if arguments.count == 20 || arguments.count == 21 {
+            guard arguments[4] == "--contract", arguments[5] == "3",
+                  arguments[6] == "--db", isValidPath(arguments[7]),
+                  arguments[8] == "--vault", isValidPath(arguments[9]),
+                  arguments[10] == "--memory-db", isValidPath(arguments[11]),
+                  arguments[12] == "--decisions-dir", isValidPath(arguments[13]),
+                  arguments[14] == "--decisions-store", isValidPath(arguments[15]),
+                  arguments[16] == "--snapshots-dir", isValidPath(arguments[17]),
+                  arguments[18] == "--keys", allowedV2KeysModes.contains(arguments[19]) else { return false }
+            return arguments.count == 20 || arguments[20] == testStopAnswering
         }
         return false
     }
