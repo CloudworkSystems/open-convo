@@ -835,6 +835,19 @@ struct DeskDecisionInboxTests {
         try? await Task.sleep(for: .milliseconds(25))
         #expect(provider.recordedDecisions.count == 1, "single-key 'a' must never approve an unfenced-override card")
 
+        // 4. When listTable (an NSControl) has keyboard focus (normal after clicking a card row),
+        //    Return MUST still confirm the marked choice (.deny on unfenced-override card dec-0002).
+        #expect(win.makeFirstResponder(controller.listTable))
+        let consumedOnList = controller.handleKeyDown(keyCode: 36, isARepeat: false, charactersIgnoringModifiers: "\r")
+        controller.handleKeyUp(keyCode: 36)
+        #expect(consumedOnList == true)
+        for _ in 0..<20 where provider.recordedDecisions.count < 2 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(provider.recordedDecisions.count == 2)
+        #expect(provider.recordedDecisions[1].decisionId == "dec-0002")
+        #expect(provider.recordedDecisions[1].action == .deny)
+
         controller.shutDown()
     }
 }

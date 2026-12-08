@@ -648,7 +648,7 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
             let responder = window?.firstResponder
             if let nativeChoice = inspector.choiceAction(for: responder) {
                 model.setFocusedChoice(nativeChoice)
-            } else if responder is NSControl {
+            } else if responder is NSControl, responder !== listTable {
                 return false
             }
         }
