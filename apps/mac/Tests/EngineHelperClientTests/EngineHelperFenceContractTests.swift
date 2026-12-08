@@ -6,7 +6,7 @@ import ParticipantSupervisorCore
 import Testing
 
 // Contract v3 Swift types, codec, tiered 5s/60s deadlines, EngineHelperFenceSettings
-// guards, and full 55-vector replay (docs/plans/engine-join-fence.md,
+// guards, and full 58-vector replay (docs/plans/engine-join-fence.md,
 // docs/engine-helper-contract-v3.md, docs/engine-helper-v3.json).
 // Invented data only; never touches real ~/.tca or real Keychain.
 
@@ -90,23 +90,27 @@ private func makeTempDirectory(prefix: String = "eh-v3-test-") throws -> URL {
     return dir
 }
 
-@Suite("Engine helper client v3: contract types, codec, 55 pinned vectors, tiered timeouts, and fence settings")
+@Suite("Engine helper client v3: contract types, codec, 58 pinned vectors, tiered timeouts, and fence settings")
 struct EngineHelperFenceContractTests {
-    @Test("docs/engine-helper-v3.json matches pinned SHA-256 and contains all 55 shared cases")
+    @Test("docs/engine-helper-v3.json matches pinned SHA-256 and contains all 58 shared cases")
     func pinnedSHA256AndCount() {
         let digest = SHA256.hash(data: CasesV3.data)
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         #expect(hex == EngineHelperContractV3.pinnedVectorsSHA256)
-        #expect(CasesV3.all.count == 55)
+        #expect(CasesV3.all.count == 58)
         #expect(EngineHelperContractV3.operations.count == 37)
         #expect(EngineHelperContractV3.filesystemSnapshotOperations.count == 5)
+        #expect(!EngineHelperContractV3.allowedUploadMethods.contains("CONNECT"))
     }
 
-    @Test("Every one of the 55 shared Contract v3 cases decodes cleanly with zero MUST-NOT-APPEAR leaks")
-    func allFiftyFiveCasesDecode() throws {
+    @Test("Every one of the 58 shared Contract v3 cases decodes cleanly with zero MUST-NOT-APPEAR leaks")
+    func allFiftyEightCasesDecode() throws {
         var okCount = 0
         var refusedCount = 0
         var undoConflictCount = 0
+        var sawConnectRefusal = false
+        var sawWrongWorkDirClaimRefusal = false
+        var sawInterruptedChangesToRevert = false
 
         for entry in CasesV3.all {
             let name = entry["name"] as! String
@@ -148,6 +152,8 @@ struct EngineHelperFenceContractTests {
                         continue
                     }
                     #expect(got == expectedReason, "\(name)")
+                    if name.contains("CONNECT"), got == "invalid-payload" { sawConnectRefusal = true }
+                    if name.contains("different workDir"), got == "rule-refused" { sawWrongWorkDirClaimRefusal = true }
                 }
                 refusedCount += 1
                 continue
@@ -184,6 +190,7 @@ struct EngineHelperFenceContractTests {
             case "decisions.ask":
                 let ask = try EngineHelperCodecV3.decode(EngineHelperDecisionAskReply.self, replyBytes, id: id, operation: op).get()
                 #expect(ask.status == "pending" && !ask.actionTarget.isEmpty && !ask.digest.isEmpty, "\(name)")
+                #expect(ask.digest != String(repeating: "1", count: 64) && ask.digest != String(repeating: "2", count: 64), "override vector must use real canonical digest, not placeholder")
             case "decisions.decide":
                 let dec = try EngineHelperCodecV3.decode(EngineHelperDecisionDecideReply.self, replyBytes, id: id, operation: op).get()
                 #expect(!dec.decisionId.isEmpty && !dec.state.isEmpty, "\(name)")
@@ -209,6 +216,9 @@ struct EngineHelperFenceContractTests {
             case "fence.snapshots.inspect":
                 let insp = try EngineHelperCodecV3.decode(EngineHelperSnapshotInspectReply.self, replyBytes, id: id, operation: op).get()
                 #expect(!insp.conflictStateHash.isEmpty, "\(name)")
+                if insp.jobInterrupted && insp.changesToRevertCount > 0 && !insp.changesToRevert.isEmpty {
+                    sawInterruptedChangesToRevert = true
+                }
             case "fence.snapshots.undo":
                 let undo = try EngineHelperCodecV3.decode(EngineHelperSnapshotUndoReply.self, replyBytes, id: id, operation: op).get()
                 #expect(undo.verifiedByteForByte, "\(name)")
@@ -228,8 +238,11 @@ struct EngineHelperFenceContractTests {
             }
         }
 
-        #expect(okCount + refusedCount == 55)
+        #expect(okCount + refusedCount == 58)
         #expect(undoConflictCount == 3)
+        #expect(sawConnectRefusal)
+        #expect(sawWrongWorkDirClaimRefusal)
+        #expect(sawInterruptedChangesToRevert)
     }
 
     @Test("Tiered deadlines: fast ops get 5s and fail if exceeded; all 5 snapshot scan ops get 60s and survive >fastTimeout scans")

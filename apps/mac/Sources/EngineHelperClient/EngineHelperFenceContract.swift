@@ -66,8 +66,10 @@ public enum EngineHelperContractV3 {
     public static let maxRequestBytes = 64 * 1024
     /// Longest reply line read, in UTF-8 bytes: the helper's 1 MiB limit plus 64 KiB.
     public static let maxReplyBytes = 1_048_576 + 65_536
-    /// Pinned SHA-256 of `docs/engine-helper-v3.json` (55 invented shared test cases).
-    public static let pinnedVectorsSHA256 = "210287fafd50f2e606b65691afc9a0c867fd4ee559a864fdc557da60326111e7"
+    /// Pinned SHA-256 of `docs/engine-helper-v3.json` (58 invented shared test cases).
+    public static let pinnedVectorsSHA256 = "17857760f70c8850814c5604348a831716751d54446722bcc36ff4b17a4faf4d"
+    /// Allowed HTTP upload methods in Slice 4 (`CONNECT` tunnels are refused outright).
+    public static let allowedUploadMethods: Set<String> = ["POST", "PUT", "PATCH", "DELETE"]
 
     /// Returns the bounded deadline for `operation`: `filesystem` (60s default) for
     /// all five filesystem-scanning snapshot ops, and `fast` (5s default) for all others.
