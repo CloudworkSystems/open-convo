@@ -781,4 +781,60 @@ struct DeskDecisionInboxTests {
             }
         }
     }
+
+    @Test("Native keyboard focus takes precedence on Space/Return: Deny focused records Deny, Refresh focused is never hijacked, and single-key 'a' cannot approve unfenced overrides")
+    func nativeKeyboardFocusRespectsTabTargetAndOverrideGuard() async {
+        let provider = FakeDecisionInboxProvider()
+        let ordinaryCard = makeCard(1, fenceKind: .upload)
+        let overrideCard = makeCard(2, fenceKind: .unfencedOverride, target: "job-ov, claude in /INVENTED_ROOT/work")
+        provider.inboxHandler = { _ in
+            .success(DeskDecisionInboxPage(status: .ready, pending: [ordinaryCard, overrideCard]))
+        }
+        provider.decideHandler = { id, action in
+            .success(DeskDecisionActionOutcome(
+                decisionId: id,
+                decision: action == .approve ? "approve" : "deny",
+                state: action == .approve ? "approved" : "denied"
+            ))
+        }
+
+        let controller = DeskDecisionInboxWindowController(provider: provider)
+        await controller.model.refresh()
+        #expect(controller.model.selectedDecisionId == "dec-0001")
+        #expect(controller.model.focusedChoice == .approve)
+
+        // 1. User Tabs to Refresh button while "▸" marker is on Approve and presses Space:
+        //    handleKeyDown MUST return false (do NOT hijack Space into approving the card!).
+        let win = controller.window!
+        #expect(win.makeFirstResponder(controller.refreshButton))
+        let consumedOnRefresh = controller.handleKeyDown(keyCode: 49, isARepeat: false, charactersIgnoringModifiers: " ")
+        controller.handleKeyUp(keyCode: 49)
+        #expect(consumedOnRefresh == false)
+        await Task.yield()
+        #expect(provider.recordedDecisions.isEmpty)
+
+        // 2. User Tabs to Deny button while "▸" marker is still on Approve and presses Space:
+        //    MUST synchronize and record .deny (NEVER .approve!).
+        #expect(win.makeFirstResponder(controller.inspector.denyButton))
+        let consumedOnDeny = controller.handleKeyDown(keyCode: 49, isARepeat: false, charactersIgnoringModifiers: " ")
+        controller.handleKeyUp(keyCode: 49)
+        #expect(consumedOnDeny == true)
+        for _ in 0..<20 where provider.recordedDecisions.isEmpty {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(provider.recordedDecisions.count == 1)
+        #expect(provider.recordedDecisions[0].decisionId == "dec-0001")
+        #expect(provider.recordedDecisions[0].action == .deny)
+
+        // 3. Now on unfenced-override card (dec-0002): single-key "a" MUST NOT approve it.
+        #expect(controller.model.selectedDecisionId == "dec-0002")
+        #expect(controller.model.focusedChoice == .deny)
+        let consumedA = controller.handleKeyDown(keyCode: 0, isARepeat: false, charactersIgnoringModifiers: "a")
+        controller.handleKeyUp(keyCode: 0)
+        #expect(consumedA == true)
+        try? await Task.sleep(for: .milliseconds(25))
+        #expect(provider.recordedDecisions.count == 1, "single-key 'a' must never approve an unfenced-override card")
+
+        controller.shutDown()
+    }
 }

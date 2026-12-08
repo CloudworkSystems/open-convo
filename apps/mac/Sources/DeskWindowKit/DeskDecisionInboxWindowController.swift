@@ -66,6 +66,23 @@ public final class DeskFenceInspectorView: NSView {
         ]
     }
 
+    func choiceAction(for responder: NSResponder?) -> DeskDecisionAction? {
+        guard let responder else { return nil }
+        for (action, button) in actionButtons where responder === button {
+            return action
+        }
+        return nil
+    }
+
+    func button(for action: DeskDecisionAction) -> NSButton {
+        switch action {
+        case .approve: return approveButton
+        case .deny: return denyButton
+        case .deferKeepPending: return keepPendingButton
+        case .deferWithdraw: return withdrawButton
+        }
+    }
+
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         buildLayout()
@@ -622,6 +639,25 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
             return false
         }
 
+        // Respect macOS native keyboard focus (Full Keyboard Access / Tab navigation):
+        // - If a choice button (Approve/Deny/Keep Pending/Withdraw) is firstResponder,
+        //   synchronize `model.focusedChoice` to that button before confirming.
+        // - If another native NSControl (e.g. Refresh, Retry, Load More, tab control)
+        //   has keyboard focus, do NOT hijack Space/Return into approving a decision card.
+        if case .confirmFocusedChoice = decoded {
+            let responder = window?.firstResponder
+            if let nativeChoice = inspector.choiceAction(for: responder) {
+                model.setFocusedChoice(nativeChoice)
+            } else if responder is NSControl {
+                return false
+            }
+        }
+
+        // Unfenced overrides must never be approved by a single-key "a" shortcut.
+        if case .triggerAction(.approve) = decoded, model.selectedCard?.fenceKind == .unfencedOverride {
+            return true
+        }
+
         // Let the guard decide whether this physical keypress is allowed.
         guard let accepted = keyGuard.acceptKeyDown(
             keyCode: keyCode,
@@ -643,26 +679,39 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
         switch accepted {
         case .previousCard:
             model.moveCardSelection(delta: -1)
+            syncNativeChoiceFocusIfNeeded()
             return true
         case .nextCard:
             model.moveCardSelection(delta: 1)
+            syncNativeChoiceFocusIfNeeded()
             return true
         case .previousChoice:
             model.moveChoiceFocus(delta: -1)
+            syncNativeChoiceFocusIfNeeded()
             return true
         case .nextChoice:
             model.moveChoiceFocus(delta: 1)
+            syncNativeChoiceFocusIfNeeded()
             return true
         case .confirmFocusedChoice:
             guard model.canDecideSelectedCard, let cardId = model.selectedDecisionId else { return true }
-            let action = model.focusedChoice
+            let action = inspector.choiceAction(for: window?.firstResponder) ?? model.focusedChoice
+            model.setFocusedChoice(action)
             runTask { [weak self] in await self?.model.decide(decisionId: cardId, action: action) }
             return true
         case .triggerAction(let action):
             guard model.canDecideSelectedCard, let cardId = model.selectedDecisionId else { return true }
             model.setFocusedChoice(action)
+            syncNativeChoiceFocusIfNeeded()
             runTask { [weak self] in await self?.model.decide(decisionId: cardId, action: action) }
             return true
+        }
+    }
+
+    private func syncNativeChoiceFocusIfNeeded() {
+        guard let win = window else { return }
+        if inspector.choiceAction(for: win.firstResponder) != nil {
+            win.makeFirstResponder(inspector.button(for: model.focusedChoice))
         }
     }
 
