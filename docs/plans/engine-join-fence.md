@@ -250,9 +250,12 @@ tree). Therefore:
    `fence.keys.toggle` takes effect immediately before the next request reaches
    any upstream. In the Internet Gatekeeper, Test mode restricts all traffic
    strictly to `strictAllowedTargets` (the mock vendor `host:port` only) before
-   DNS or forwarding; read-only host approval covers inspected reads only; and
-   each upload (`POST`/`PUT`/`PATCH`/`DELETE`) or `CONNECT` tunnel consumes a
-   strictly single-use grant tied to exact `(method, host, port, path)`.
+   DNS or forwarding; read-only host approval covers inspected reads only;
+   opaque `CONNECT` tunnels to any upload-gated destination (including the mock
+   vendor host) are refused outright so no approval card or grant can open a
+   reusable tunnel there; and each inspected upload
+   (`POST`/`PUT`/`PATCH`/`DELETE`) consumes a strictly single-use grant tied to
+   exact `(method, host, port, path)`.
 4. **Simulated outside actions until backup-proof approval counter exists:**
    Per [approval-ledger.md](approval-ledger.md), an ordinary file-backed
    approval store must **not** authorize real live outside actions until a
@@ -336,15 +339,16 @@ True Convo app or real `~/.tca/*`):
    `expectedConflictStateHash` — if any file changes while the review sheet is
    open, Undo refuses overwrite (`conflictStateChanged: true`) and shows a
    fresh warning.
-5. **Per-job off switch (isolated simulated worker only in Test):** Turning the
-   job fence off for one job shows a plain-English risk warning, requires an
-   approved single-use `decisions.claim`, records an unfenced event in the
-   logbook, and automatically re-arms the fence on the next job (zero global
-   off switch). In True Convo Test on the owner's Mac, this trial uses **only
-   the isolated simulated/fake worker** (never a real live cloud worker without
-   mock-only network and `*.test`-only Keychain isolation) so exercising the
-   override can never contact a live service, read real keys, or alter real
-   files.
+5. **Per-job off switch (simulated worker only — real workers refused at
+   launch):** Turning the job fence off for one job shows a plain-English risk
+   warning, requires an approved single-use `decisions.claim`, records an
+   unfenced event in the logbook, and automatically re-arms the fence on the
+   next job (zero global off switch). In True Convo Test on the owner's Mac,
+   the Test launcher **refuses the unfenced override for any real provider
+   worker before spawning it** and permits the override exclusively for the
+   isolated simulated/fake worker (tested for both refusal of a real worker and
+   completion of the simulated worker), so exercising the override can never
+   contact a live service, read real keys, or alter real files.
 6. **Provider consent & zero silent spending:** Each cloud provider requires
    its own one-time host approval (persisted across relaunches in the protected
    store); metered/chargeable routes require a **separate** per-provider
@@ -362,11 +366,12 @@ True Convo app or real `~/.tca/*`):
    approved reads succeed via the proxy and approved broker calls inject the
    test secret outside the fence with echoed secrets scrubbed; toggling a key
    off in the Decision Inbox immediately blocks the very next broker request
-   (`403 key_disabled`); and an unapproved `POST` upload (even to an already
-   read-approved mock host), a second `POST` after one upload approval was
-   consumed, an opaque `CONNECT` tunnel attempt, or a package install pauses
-   for a Decision Inbox card displaying the exact authoritative destination and
-   port.
+   (`403 key_disabled`); an opaque `CONNECT` tunnel attempt to the
+   upload-gated mock host is **refused outright** with no approval card or
+   grant able to open a tunnel there; and an unapproved inspected `POST` upload
+   (even to an already read-approved mock host), a second `POST` after one
+   upload approval was consumed, or a package install pauses for a Decision
+   Inbox card displaying the exact authoritative destination and port.
 8. **Real app, real files, and real Keychain untouched:** True Convo Test
    refuses real `~/.tca/*` paths (`realpath` prefix check, including symlinked
    `~/.tca` targets), keeps real provider folders denied via isolated
@@ -508,8 +513,8 @@ All five engine phases (A1–A5) are built, independently verified (`PASS`,
    `--decisions-dir`; hardcodes `--keys test-keychain`; allows only `*.test`
    Keychain service names; disables 1Password `op read` fallback completely;
    and runs Trial vendor/upload/install checks against a local mock vendor
-   server while testing the single-job override with a simulated worker (or
-   non-removable outer Test wall).
+   server while refusing the single-job unfenced override for real workers at
+   launch and permitting it exclusively for the isolated simulated worker.
 5. **Owner-protected Mac paths:** Existing `CLICommandLineRule`,
    `WorkingFolderRule`, `CLIEnvironmentRule`, Contract v1, and Contract v2 stay
    byte-for-byte unchanged. All protected supervisor/spawner/wiring additions
@@ -699,19 +704,24 @@ companion CONVO-CORE helper updates before PR 4's owner trial:
     active Claude `PaidUsageConfirmationOwner` leaves metered Gemini/Muse
     routes blocked.
 16. **Refuse opaque `CONNECT` tunnels on upload-gated destinations (PR 2b /
-    engine):** In the Internet Gatekeeper, refuse opaque `CONNECT` tunnels to
-    any destination that requires per-upload approval (forcing traffic onto the
-    inspected broker/HTTP proxy endpoint so a reused tunnel cannot carry a
-    second unapproved upload), and test that attempting a `CONNECT` tunnel to
-    the mock upload host is refused while inspected single-use `POST` uploads
-    prompt once per request.
-17. **Preserve external edits saved during Undo's restore loop (PR 2b / PR 3 /
+    engine):** In the Internet Gatekeeper, refuse opaque `CONNECT` tunnels
+    outright to any destination that requires per-upload approval (including
+    the mock upload host) — no approval card or grant may open a `CONNECT`
+    tunnel to that host, forcing traffic onto the inspected broker/HTTP proxy
+    endpoint so a reused tunnel can never carry multiple uploads. Test that
+    attempting `CONNECT` to the mock upload host is refused without issuing an
+    approval card or grant while inspected single-use `POST` uploads prompt
+    once per request.
+17. **Preserve the exact entry displaced or removed during Undo (PR 2b / PR 3 /
     engine):** Because the workspace lock excludes other engine jobs and not
-    the owner's own editor, before overwriting any modified file during
-    `undoJob()`, copy the current displaced workspace version into a recoverable
-    pre-undo backup inside `--snapshots-dir` (or restore into an isolated copy
-    when external writers cannot be excluded), and test an editor save landing
-    mid-restore so that version remains recoverable without silent loss.
+    the owner's own editor, `undoJob()` must either restore into an isolated
+    copy when external writers cannot be excluded, OR atomically move
+    (`rename()`) each exact live workspace entry being replaced or removed
+    (both modified files and post-job files being deleted — never copy-then-
+    overwrite, which leaves a TOCTOU gap) into a recoverable pre-undo directory
+    inside `--snapshots-dir` before placing the snapshot copy. Test an editor
+    save landing after any pre-checks and immediately before the destructive
+    replace/delete step so the latest saved version always remains recoverable.
 
 ## Pull Requests, In Order
 
@@ -851,11 +861,13 @@ only):
      True Convo Test, and verify automatic startup cleanup
      (`fence.snapshots.prune`) removes the expired snapshot without manual
      helper invocation while keeping active or recent snapshots intact.
-5. **Per-job off switch (isolated simulated worker only):** Turn off the job
-   fence for one isolated simulated/fake worker (keeping real `~/.tca/*`, real
-   home files, live network hosts, and real Keychain strictly inaccessible on
-   the owner's Mac — never running an unconstrained live worker during this
-   trial); verify the plain-English risk warning appears, single-use
+5. **Per-job off switch (simulated worker only — real worker refused at
+   launch):** First attempt to launch a real provider worker with the
+   single-job unfenced override in True Convo Test and verify the Test launcher
+   refuses it before spawning; then turn off the job fence for one isolated
+   simulated/fake worker (keeping real `~/.tca/*`, real home files, live
+   network hosts, and real Keychain strictly inaccessible on the owner's Mac),
+   verifying the plain-English risk warning appears, single-use
    `decisions.claim` is consumed, an unfenced event is logged, and the next job
    automatically runs fenced again.
 6. **Provider host persistence vs. separate per-launch metered-spend
@@ -878,8 +890,9 @@ only):
    blocks the very next broker request (`403 key_disabled`) while direct
    Keychain access from inside the worker stays denied. Approve the mock vendor
    host for reads (`approvedHosts`) and verify an inspected `GET` succeeds, an
-   opaque `CONNECT` tunnel to that upload-gated mock host is **refused**
-   (preventing multi-upload tunnel reuse), and an unapproved inspected `POST`
+   opaque `CONNECT` tunnel to that upload-gated mock host is **refused outright**
+   with no approval card or grant able to open a tunnel there (preventing
+   multi-upload tunnel reuse), and an unapproved inspected `POST`
    upload to that **same already-approved host** still pauses for a Decision
    Inbox card showing the exact authoritative destination and port; approve ONE
    `POST` upload and verify the first `POST` succeeds while a **second `POST`**
