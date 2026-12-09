@@ -647,7 +647,8 @@ function maskCodeAndUrls(text) {
   const lineBlockIds = new Array(lines.length).fill(0);
   let containers = []; // elements: { type: 'blockquote' } | { type: 'list', indent: number }
   let activeFence = null; // null | { char: string, len: number, depth: number }
-  let activeHtmlEnd = null; // null | RegExp (for multi-line <!-- ... -->, <? ... ?>, <![CDATA[ ... ]]>)
+  let activeHtmlEnd = null; // null | RegExp (for multi-line <pre>/<!--/<?/<![CDATA[)
+  let inHtmlType6 = false; // CommonMark §4.6 Type 6 HTML block continues until blank line
   let inParagraph = false;
   let currentBlockId = 0;
 
@@ -802,17 +803,22 @@ function maskCodeAndUrls(text) {
         activeFence = null;
       }
       activeHtmlEnd = null;
+      inHtmlType6 = false;
       inParagraph = false;
       currentBlockId += 1;
     }
 
     if (activeHtmlEnd !== null) {
       const rest = line.slice(cur.idx);
-      lines[i] = ' '.repeat(line.length);
-      lineBlockIds[i] = ++currentBlockId;
-      if (activeHtmlEnd.test(rest)) {
+      const endMatch = activeHtmlEnd.exec(rest);
+      if (endMatch) {
+        const endPos = cur.idx + endMatch.index + endMatch[0].length;
+        lines[i] = ' '.repeat(endPos) + line.slice(endPos);
         activeHtmlEnd = null;
+      } else {
+        lines[i] = ' '.repeat(line.length);
       }
+      lineBlockIds[i] = ++currentBlockId;
       continue;
     }
 
@@ -832,7 +838,13 @@ function maskCodeAndUrls(text) {
 
     if (isBlankFrom(line, cur)) {
       inParagraph = false;
+      inHtmlType6 = false;
       lineBlockIds[i] = ++currentBlockId;
+      continue;
+    }
+
+    if (inHtmlType6) {
+      lineBlockIds[i] = currentBlockId;
       continue;
     }
 
@@ -918,12 +930,23 @@ function maskCodeAndUrls(text) {
       if (htmlStart !== null) {
         inParagraph = false;
         if (htmlStart.mask) {
-          lines[i] = ' '.repeat(line.length);
-          if (htmlStart.endRe && !htmlStart.endRe.test(rest)) {
-            activeHtmlEnd = htmlStart.endRe;
+          const endMatch = htmlStart.endRe ? htmlStart.endRe.exec(rest) : null;
+          if (endMatch) {
+            // Mask only through the closing tag/delimiter so prose after `</pre>` on the same line stays visible.
+            const endPos = ind.nextIdx + endMatch.index + endMatch[0].length;
+            lines[i] = ' '.repeat(endPos) + line.slice(endPos);
+          } else {
+            lines[i] = ' '.repeat(line.length);
+            if (htmlStart.endRe) {
+              activeHtmlEnd = htmlStart.endRe;
+            }
           }
+          lineBlockIds[i] = ++currentBlockId;
+        } else {
+          // CommonMark §4.6 Type 6 HTML block: continues across indented lines until a blank line.
+          inHtmlType6 = true;
+          lineBlockIds[i] = ++currentBlockId;
         }
-        lineBlockIds[i] = ++currentBlockId;
         continue;
       }
     }
@@ -952,7 +975,13 @@ function maskCodeAndUrls(text) {
   }
   let out = maskedLines.join('\n');
 
-  // 3. Mask URLs and URI schemes (http, https, file, mailto, etc.) while preserving exact offsets.
+  // 3. Mask inline HTML code/raw spans and comments while preserving exact offsets and newlines.
+  out = out.replace(/<(code|pre|script|style|textarea)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi, (m) =>
+    m.replace(/[^\n]/g, ' '),
+  );
+  out = out.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+
+  // 4. Mask URLs and URI schemes (http, https, file, mailto, etc.) while preserving exact offsets.
   out = out.replace(/\b(?:[a-z][a-z0-9+.-]{1,15}:\/\/|mailto:)\S+/gi, (m) => ' '.repeat(m.length));
   return out;
 }
