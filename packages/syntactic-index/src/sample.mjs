@@ -42,13 +42,18 @@ export const RECLAIM_LOCK_FILE = '.si.lock.reclaim';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
-function isPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+const MAX_POSIX_PID = 2147483647;
+const BOOLEAN_FLAGS = new Set(['json', 'active-only', 'include-tentative']);
+
+function probePid(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_POSIX_PID) return 'invalid';
   try {
     process.kill(pid, 0);
-    return true;
+    return 'alive';
   } catch (err) {
-    return err?.code === 'EPERM';
+    if (err?.code === 'EPERM') return 'alive';
+    if (err?.code === 'ESRCH') return 'dead';
+    return 'invalid';
   }
 }
 
@@ -104,7 +109,7 @@ function assertSampleMarker(absDir) {
   }
 }
 
-function atomicWriteFile(filePath, content, fileLabel) {
+function atomicWriteFile(filePath, content, fileLabel, options = {}) {
   assertNotSymlink(filePath, fileLabel);
   let mode = 0o600;
   try {
@@ -122,6 +127,20 @@ function atomicWriteFile(filePath, content, fileLabel) {
   }
   try {
     if (mode !== 0o600) chmodSync(tmpPath, mode);
+    if (options.expectedBefore !== undefined) {
+      let current;
+      try {
+        current = readFileSync(filePath, 'utf8');
+      } catch {
+        current = null;
+      }
+      if (current !== options.expectedBefore) {
+        throw new SyntacticIndexError(
+          `${fileLabel} changed while saving. Your manual edit was kept; run check to inspect the log.`,
+          'concurrent-edit',
+        );
+      }
+    }
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -176,7 +195,11 @@ function inspectLockFile(lockPath, label) {
   }
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) {
+    if (!parsed || typeof parsed !== 'object') {
+      return { exists: true, malformed: true, dev: st.dev, ino: st.ino, raw };
+    }
+    const pidState = probePid(parsed.pid);
+    if (pidState === 'invalid') {
       return { exists: true, malformed: true, dev: st.dev, ino: st.ino, raw };
     }
     return {
@@ -185,7 +208,8 @@ function inspectLockFile(lockPath, label) {
       pid: parsed.pid,
       token: typeof parsed.token === 'string' ? parsed.token : null,
       at: typeof parsed.at === 'string' ? parsed.at : null,
-      alive: isPidAlive(parsed.pid),
+      pidState,
+      alive: pidState === 'alive',
       dev: st.dev,
       ino: st.ino,
       raw,
@@ -232,14 +256,14 @@ export function acquireSampleLock(absDir, now = DEFAULT_SAMPLE_NOW, options = {}
       'lock-busy',
     );
   }
-  if (snap.alive) {
+  if (snap.pidState !== 'dead') {
     throw new SyntacticIndexError(
       'Another Syntactic Index save is running. Wait a moment and try again.',
       'lock-busy',
     );
   }
 
-  // Confirmed dead PID: acquire short-lived atomic reclaim guard before touching .si.lock.
+  // Confirmed dead PID (ESRCH): acquire short-lived atomic reclaim guard before touching .si.lock.
   if (typeof options.onAfterInspectStale === 'function') {
     options.onAfterInspectStale({ lockPath, snap });
   }
@@ -257,7 +281,7 @@ export function acquireSampleLock(absDir, now = DEFAULT_SAMPLE_NOW, options = {}
     const sameStale =
       verify.exists &&
       !verify.malformed &&
-      !verify.alive &&
+      verify.pidState === 'dead' &&
       verify.dev === snap.dev &&
       verify.ino === snap.ino &&
       verify.pid === snap.pid;
@@ -286,7 +310,12 @@ export function acquireSampleLock(absDir, now = DEFAULT_SAMPLE_NOW, options = {}
 
 function readLogRecords(logPath) {
   assertNotSymlink(logPath, LOG_FILE);
-  if (!existsSync(logPath)) return [];
+  if (!existsSync(logPath)) {
+    throw new SyntacticIndexError(
+      'The Syntactic Index log (.si-log.jsonl) is missing. Inspect this folder before editing.',
+      'missing-log',
+    );
+  }
   const raw = readFileSync(logPath, 'utf8');
   const lines = raw.split('\n').filter((l) => l.trim() !== '');
   const records = [];
@@ -344,7 +373,11 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
         const idx = state.entries.findIndex((e) => e.normalizedTerm === target.after.normalizedTerm);
         if (idx !== -1) state.entries[idx] = structuredClone(target.before);
       } else if (target.kind === 'remove') {
-        state.entries.push(structuredClone(target.before));
+        const insertAt =
+          Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0
+            ? Math.min(target.beforeIndex, state.entries.length)
+            : state.entries.length;
+        state.entries.splice(insertAt, 0, structuredClone(target.before));
       }
       target.undoneBy = rec.opId;
     } else {
@@ -369,7 +402,18 @@ function loadCheckedState(absDir) {
   }
   const md = readFileSync(indexPath, 'utf8');
   const records = readLogRecords(logPath);
-  const parsedFile = parseSyntacticIndex(md).state;
+  let parsedFile;
+  try {
+    parsedFile = parseSyntacticIndex(md).state;
+  } catch (err) {
+    if (err instanceof SyntacticIndexError && err.code === 'secret-refused') {
+      throw err;
+    }
+    throw new SyntacticIndexError(
+      'The Syntactic Index file does not match its log. Your log keeps the last saved state; inspect or restore from the log before editing.',
+      'log-mismatch',
+    );
+  }
 
   const baseDate = records.length > 0 ? null : parsedFile.lastUpdated;
   const fromLog = reconstructStateFromLog(baseDate, records);
@@ -394,7 +438,7 @@ function loadCheckedState(absDir) {
     );
   }
 
-  return { state: fromLog, indexPath, logPath };
+  return { state: fromLog, indexPath, logPath, initialMd: md };
 }
 
 function parseCliArgs(argv) {
@@ -404,13 +448,16 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg.startsWith('--')) {
       const key = arg.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (next === undefined || next.startsWith('--')) {
-        flags[key] = true;
-      } else {
-        flags[key] = next;
-        i++;
+        throw new SyntacticIndexError(`Flag --${key} requires a value.`, 'invalid-input');
       }
+      flags[key] = next;
+      i++;
     } else {
       positional.push(arg);
     }
@@ -433,20 +480,44 @@ export function runSampleCommand(argv, hooks = {}) {
   const absDir = assertSafeDir(flags.dir);
 
   if (verb === 'init') {
-    const existing = readdirSync(absDir);
-    if (existing.length > 0) {
-      throw new SyntacticIndexError(
-        'Run init in an empty folder so existing files are never overwritten.',
-        'dir-not-empty',
-      );
+    const release = acquireSampleLock(absDir, now);
+    const created = [];
+    try {
+      const existing = readdirSync(absDir).filter((name) => name !== LOCK_FILE);
+      if (existing.length > 0) {
+        throw new SyntacticIndexError(
+          'Run init in an empty folder so existing files are never overwritten.',
+          'dir-not-empty',
+        );
+      }
+      const initState = emptyState({ lastUpdated: now.slice(0, 10) });
+      const md = renderSyntacticIndex(initState);
+      const logPath = join(absDir, LOG_FILE);
+      const indexPath = join(absDir, INDEX_FILE);
+      const markerPath = join(absDir, MARKER_FILE);
+      atomicWriteFile(logPath, '', LOG_FILE);
+      created.push(logPath);
+      atomicWriteFile(indexPath, md, INDEX_FILE);
+      created.push(indexPath);
+      if (typeof hooks.beforeMarkerWrite === 'function') {
+        hooks.beforeMarkerWrite({ absDir });
+      }
+      atomicWriteFile(markerPath, 'Invented sample Syntactic Index folder.\n', MARKER_FILE);
+      created.push(markerPath);
+      const result = { ok: true, verb: 'init', revision: 0, entries: 0 };
+      return jsonOut ? JSON.stringify(result, null, 2) : 'Initialized empty sample Syntactic Index.';
+    } catch (err) {
+      for (const p of created) {
+        try {
+          unlinkSync(p);
+        } catch {
+          /* best effort */
+        }
+      }
+      throw err;
+    } finally {
+      release();
     }
-    const initState = emptyState({ lastUpdated: now.slice(0, 10) });
-    const md = renderSyntacticIndex(initState);
-    atomicWriteFile(join(absDir, MARKER_FILE), 'Invented sample Syntactic Index folder.\n', MARKER_FILE);
-    atomicWriteFile(join(absDir, LOG_FILE), '', LOG_FILE);
-    atomicWriteFile(join(absDir, INDEX_FILE), md, INDEX_FILE);
-    const result = { ok: true, verb: 'init', revision: 0, entries: 0 };
-    return jsonOut ? JSON.stringify(result, null, 2) : 'Initialized empty sample Syntactic Index.';
   }
 
   assertSampleMarker(absDir);
@@ -459,11 +530,23 @@ export function runSampleCommand(argv, hooks = {}) {
         'lock-malformed',
       );
     }
+    if (lockInfo.exists && lockInfo.pidState === 'alive') {
+      throw new SyntacticIndexError(
+        'A Syntactic Index save is currently in progress. Wait a moment and run check again.',
+        'lock-busy',
+      );
+    }
     const reclaimInfo = inspectLockFile(join(absDir, RECLAIM_LOCK_FILE), RECLAIM_LOCK_FILE);
-    if (reclaimInfo.exists && (reclaimInfo.malformed || !reclaimInfo.alive)) {
+    if (reclaimInfo.exists && (reclaimInfo.malformed || reclaimInfo.pidState !== 'alive')) {
       throw new SyntacticIndexError(
         'A stale or malformed .si.lock.reclaim file was left behind. Confirm no writer is running, remove .si.lock.reclaim, and run check again.',
         'reclaim-lock-stale',
+      );
+    }
+    if (reclaimInfo.exists && reclaimInfo.pidState === 'alive') {
+      throw new SyntacticIndexError(
+        'A Syntactic Index lock recovery is currently in progress. Wait a moment and run check again.',
+        'lock-busy',
       );
     }
     const { state } = loadCheckedState(absDir);
@@ -514,7 +597,7 @@ export function runSampleCommand(argv, hooks = {}) {
   if (verb === 'capture' || verb === 'tune' || verb === 'remove' || verb === 'undo') {
     const release = acquireSampleLock(absDir, now);
     try {
-      const { state, indexPath, logPath } = loadCheckedState(absDir);
+      const { state, indexPath, logPath, initialMd } = loadCheckedState(absDir);
       const actor = typeof flags.actor === 'string' ? flags.actor : 'person';
       const actorId =
         typeof flags['actor-id'] === 'string'
@@ -522,7 +605,15 @@ export function runSampleCommand(argv, hooks = {}) {
           : actor === 'person'
             ? 'person'
             : undefined;
-      const opId = typeof flags['op-id'] === 'string' ? flags['op-id'] : `op-${state.revision + 1}`;
+      let opId;
+      if (typeof flags['op-id'] === 'string') {
+        opId = flags['op-id'];
+      } else {
+        const usedOpIds = new Set(state.log.map((r) => r.opId));
+        let n = state.revision + 1;
+        while (usedOpIds.has(`op-${n}`)) n++;
+        opId = `op-${n}`;
+      }
       const expectedRevision =
         flags['expected-revision'] !== undefined ? Number(flags['expected-revision']) : state.revision;
 
@@ -583,7 +674,7 @@ export function runSampleCommand(argv, hooks = {}) {
       if (typeof hooks.afterLogWrite === 'function') {
         hooks.afterLogWrite({ logPath, indexPath });
       }
-      atomicWriteFile(indexPath, applied.markdown, INDEX_FILE);
+      atomicWriteFile(indexPath, applied.markdown, INDEX_FILE, { expectedBefore: initialMd });
       return jsonOut
         ? JSON.stringify(applied.receipt, null, 2)
         : `Saved ${verb} (${applied.receipt.opId}, revision ${applied.receipt.revision}).`;

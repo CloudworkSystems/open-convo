@@ -60,7 +60,7 @@ const SECRET_PATTERNS = Object.freeze([
   /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
-  /\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*\S{4,}/i,
+  /\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*(?:"[^"\n]*\S[^"\n]*"|'[^'\n]*\S[^'\n]*'|\S{4,})/i,
 ]);
 
 const ALL_CAPS_STOP_WORDS = new Set([
@@ -170,6 +170,12 @@ function validateDefinition(rawDef, { allowNewlines = true, label = 'Definition'
   }
   const clean = normalizeWhitespace(rawDef);
   if (clean.length === 0) refuse(`${label} cannot be empty.`, 'invalid-input');
+  if (clean.startsWith(TENTATIVE_PREFIX) || clean === '[tentative]') {
+    refuse(
+      `${label} cannot start with the reserved "${TENTATIVE_PREFIX.trim()}" prefix.`,
+      'invalid-input',
+    );
+  }
   if (clean.length > MAX_DEFINITION_CHARS) {
     refuse(`${label} exceeds the ${MAX_DEFINITION_CHARS}-character limit.`, 'invalid-input');
   }
@@ -316,6 +322,8 @@ export function parseSyntacticIndex(markdown) {
   if (RAW_MARKDOWN_CONTROL_RE.test(markdown)) {
     refuse('Syntactic Index contains a disallowed control character.', 'parse-error');
   }
+  // Refuse secrets anywhere in the Markdown before any line-specific error can echo headings or cells.
+  assertNoSecret(markdown);
 
   const normalized = markdown.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const lines = normalized.split('\n');
@@ -579,8 +587,29 @@ export function lookupTerm(state, query, options = {}) {
 
 function maskCodeAndUrls(text) {
   let out = text;
-  // Mask fenced code blocks (preserving newlines so line indexing remains intact).
-  out = out.replace(/```[\s\S]*?```/g, (m) => m.replace(/[^\n]/g, ' '));
+  // Mask fenced code blocks (both ``` and ~~~ fences, preserving newlines so line indexing stays intact).
+  const lines = out.split('\n');
+  let activeFenceChar = null;
+  let activeFenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (activeFenceChar === null) {
+      const open = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+      if (open) {
+        activeFenceChar = open[1][0];
+        activeFenceLen = open[1].length;
+        lines[i] = ' '.repeat(line.length);
+      }
+    } else {
+      const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
+      lines[i] = ' '.repeat(line.length);
+      if (closeRe.test(line)) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+    }
+  }
+  out = lines.join('\n');
   // Mask inline code spans.
   out = out.replace(/`[^`\n]+`/g, (m) => ' '.repeat(m.length));
   // Mask URLs.
@@ -598,9 +627,10 @@ function isAllCapsAcronym(term) {
 
 function isMixedShorthand(term) {
   if (!/^[A-Za-z][A-Za-z0-9-]{1,15}$/.test(term)) return false;
-  const letterCount = (term.match(/[A-Za-z]/g) || []).length;
-  if (letterCount < 2) return false;
-  return /[a-z][A-Z]/.test(term) || /[0-9]/.test(term);
+  // Reject ordinary lowercase words ("tonight") and simple Title-case words ("Monday").
+  if (/^[a-z-]+$/.test(term) || /^[A-Z][a-z-]+$/.test(term)) return false;
+  // Must contain internal uppercase transition (StageOp, XMLParser) or a digit (v2, v2Run).
+  return /[a-z][A-Z]/.test(term) || /[A-Z]{2,}[a-z]/.test(term) || /[0-9]/.test(term);
 }
 
 function tokenizeExpansion(expansion) {
@@ -670,7 +700,8 @@ function matchesMixedExpansion(term, words) {
 }
 
 function splitExplicitIndexLine(rhs) {
-  const delimiters = [',', ' — ', '—', ' - ', ':'];
+  // Only the three delimiters specified by the plan: comma, spaced hyphen, or em dash.
+  const delimiters = [',', ' — ', '—', ' - '];
   let bestIdx = -1;
   let bestLen = 0;
   for (const d of delimiters) {
@@ -689,8 +720,9 @@ function splitExplicitIndexLine(rhs) {
 
 export function detectFirstUseFlags(text) {
   if (typeof text !== 'string' || text.trim() === '') return [];
-  const masked = maskCodeAndUrls(text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
-  const rawLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const normText = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const masked = maskCodeAndUrls(normText);
+  const rawLines = normText.split('\n');
   const maskedLines = masked.split('\n');
   const results = [];
 
@@ -707,7 +739,10 @@ export function detectFirstUseFlags(text) {
         split.term.length <= MAX_TERM_CHARS &&
         split.definition.length <= MAX_DEFINITION_CHARS &&
         !CONTROL_CHAR_RE.test(split.term) &&
-        !DEFINITION_BAD_CONTROL_RE.test(split.definition)
+        !DEFINITION_BAD_CONTROL_RE.test(split.definition) &&
+        !containsSecret(split.term) &&
+        !containsSecret(split.definition) &&
+        !containsSecret(rLine)
       ) {
         results.push({
           kind: 'explicit_index',
@@ -733,13 +768,13 @@ export function detectFirstUseFlags(text) {
 
       if (expansion.length < 5 || expansion.length > MAX_DEFINITION_CHARS) continue;
       if (/^[0-9\s.,/-]+$/.test(expansion)) continue;
+      // Never match across sentence boundaries inside a parenthetical.
+      if (/[.!?]\s+/.test(expansion)) continue;
       if (NON_DEFINITIONAL_ASIDE_PREFIX_RE.test(expansion)) continue;
-
-      const wordTokens = expansion.split(/\s+/).filter(Boolean);
-      if (wordTokens.length < 2 || wordTokens.length > 12) continue;
+      if (containsSecret(term) || containsSecret(expansion)) continue;
 
       const alphaWords = tokenizeExpansion(expansion);
-      if (alphaWords.length < 2) continue;
+      if (alphaWords.length < 2 || alphaWords.length > 12) continue;
 
       const linked = allCaps
         ? matchesAcronymExpansion(term, alphaWords)
@@ -969,6 +1004,7 @@ export function applyOperation(state, operation) {
       actorId: caller.actorId,
       affectedTerms: [removed.normalizedTerm],
       before: clone(removed),
+      beforeIndex: idx,
       after: null,
       undoneBy: null,
     };
@@ -1064,7 +1100,11 @@ export function applyOperation(state, operation) {
       if (next.entries.length >= MAX_ENTRIES) {
         refuse(`Syntactic Index has reached the ${MAX_ENTRIES}-entry limit.`, 'size-limit');
       }
-      next.entries.push(clone(target.before));
+      const insertAt =
+        Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0
+          ? Math.min(target.beforeIndex, next.entries.length)
+          : next.entries.length;
+      next.entries.splice(insertAt, 0, clone(target.before));
     }
 
     target.undoneBy = opId;
@@ -1122,6 +1162,17 @@ export function buildStartupDigest(state, options = {}) {
     return `${DIGEST_HEADER}(No terms in Syntactic Index yet.)\n`;
   }
 
+  const formattedLines = eligible.map((entry) => {
+    const prefix = entry.status === 'tentative' ? TENTATIVE_PREFIX : '';
+    return `- ${entry.term}: ${prefix}${entry.definition}\n`;
+  });
+
+  // If every eligible entry fits without an omission footer, include them all.
+  const fullOut = DIGEST_HEADER + formattedLines.join('');
+  if (fullOut.length <= maxChars) {
+    return fullOut;
+  }
+
   const footer = (n) =>
     `(${n} more ${n === 1 ? 'term' : 'terms'} in Syntactic Index: look up to inspect)\n`;
   const reserve = footer(eligible.length).length;
@@ -1129,9 +1180,7 @@ export function buildStartupDigest(state, options = {}) {
   let out = DIGEST_HEADER;
   let omitted = 0;
 
-  for (const entry of eligible) {
-    const prefix = entry.status === 'tentative' ? TENTATIVE_PREFIX : '';
-    const line = `- ${entry.term}: ${prefix}${entry.definition}\n`;
+  for (const line of formattedLines) {
     if (out.length + line.length + reserve <= maxChars) {
       out += line;
     } else {

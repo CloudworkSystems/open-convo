@@ -1088,3 +1088,201 @@ test('Owner trial scripted walk on isolated invented folder', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Regression tests covering Codex code-review findings F1 through F14
+// ---------------------------------------------------------------------------
+test('Regressions F1-F14: secrets, detect masking, reserved prefix, digest fit, driver guards, insertion order', () => {
+  // F1: quoted password with short leading word refused on capture & parse
+  const quotedPass = ['password', '"my secret pass"'].join('=');
+  assert.throws(
+    () =>
+      applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+        opId: 'f1-op',
+        kind: 'capture',
+        now: NOW,
+        actor: 'person',
+        actorId: 'person',
+        term: 'LoginNote',
+        definition: `Never store ${quotedPass} here.`,
+        category: 'conventions',
+        status: 'active',
+        source: 'manual',
+      }),
+    (err) => err.message === SECRET_REFUSAL && !err.message.includes('my secret pass'),
+  );
+
+  // F2: detectFirstUseFlags omits secret-bearing candidates; unknown heading with secret refuses without echoing
+  const dummyTok = ['sk', 'detect00001234'].join('-');
+  assert.deepEqual(detectFirstUseFlags(`index: BadKey, Use ${dummyTok} daily`), []);
+  const badHeadingMd = `${FIXTURE_MD}\n## Heading with ${dummyTok}\n\n| Term | Definition |\n|---|---|\n`;
+  assert.throws(
+    () => parseSyntacticIndex(badHeadingMd),
+    (err) => err.message === SECRET_REFUSAL && !err.message.includes(dummyTok),
+  );
+
+  // F7: ~~~ code fences and cross-sentence parentheticals are rejected
+  assert.deepEqual(detectFirstUseFlags('~~~\nSR (Stage Right)\n~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('Note SR (Stage ends here. Right afterwards).'), []);
+
+  // F8: active definition cannot start with reserved "[tentative] " prefix
+  assert.throws(
+    () =>
+      applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+        opId: 'f8-op',
+        kind: 'capture',
+        now: NOW,
+        actor: 'person',
+        actorId: 'person',
+        term: 'HoldCue',
+        definition: '[tentative] Wait on standby.',
+        category: 'conventions',
+        status: 'active',
+        source: 'manual',
+      }),
+    /reserved "\[tentative\]" prefix/i,
+  );
+
+  // F9: explicit index: keeps colons inside terms
+  const colonSplit = detectFirstUseFlags('index: call: standby, Wait backstage');
+  assert.equal(colonSplit.length, 1);
+  assert.equal(colonSplit[0].term, 'call: standby');
+  assert.equal(colonSplit[0].definition, 'Wait backstage');
+
+  // F10: Q2Q (Cue-to-Cue), XMLParser (XML Parser), and v2 (Version Two) all match
+  const shorthandMatches = detectFirstUseFlags(
+    'Use Q2Q (Cue-to-Cue), XMLParser (XML Parser), and v2 (Version Two).',
+  );
+  assert.deepEqual(
+    shorthandMatches.map((c) => c.term),
+    ['Q2Q', 'XMLParser', 'v2'],
+  );
+
+  // F11: digest fits a single 90-char entry inside 200 chars without omitting it
+  const oneEntryState = applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+    opId: 'f11-op',
+    kind: 'capture',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    term: 'SR',
+    definition: 'A'.repeat(90),
+    category: 'acronyms',
+    status: 'active',
+    source: 'manual',
+  }).state;
+  const dFit = buildStartupDigest(oneEntryState, { maxChars: 200 });
+  assert.ok(dFit.length <= 200);
+  assert.ok(dFit.includes(`- SR: ${'A'.repeat(90)}`));
+  assert.ok(!dFit.includes('more term'));
+
+  // F14: undo of remove preserves original insertion order under sort: "preserve"
+  let ord = emptyState({ lastUpdated: '2026-10-15' });
+  ord = applyOperation(ord, {
+    opId: 'ord-1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'First', definition: 'One.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  ord = applyOperation(ord, {
+    opId: 'ord-2', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'Second', definition: 'Two.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  ord = applyOperation(ord, {
+    opId: 'ord-3', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: ord.revision, term: 'First',
+  }).state;
+  ord = applyOperation(ord, {
+    opId: 'ord-4', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: ord.revision, targetOpId: 'ord-3',
+  }).state;
+  assert.deepEqual(ord.entries.map((e) => e.term), ['First', 'Second']);
+  const preservedMd = renderSyntacticIndex(ord, { sort: 'preserve' });
+  assert.ok(preservedMd.indexOf('| First |') < preservedMd.indexOf('| Second |'));
+
+  // F3, F4, F5, F6, F12, F13 driver regressions
+  const base = makeTempDir('si-reg-');
+  try {
+    // F5: interrupted init cleans up partial files so retry succeeds
+    const initDir = join(base, 'init-test');
+    mkdirSync(initDir);
+    assert.throws(
+      () =>
+        runSampleCommand(['--dir', initDir, 'init', '--now', NOW], {
+          beforeMarkerWrite() {
+            throw new Error('crash before marker');
+          },
+        }),
+      /crash before marker/,
+    );
+    assert.equal(existsSync(join(initDir, MARKER_FILE)), false);
+    assert.equal(existsSync(join(initDir, INDEX_FILE)), false);
+    assert.match(runSampleCommand(['--dir', initDir, 'init', '--now', NOW]), /Initialized/);
+
+    // F6: oversized PID (2**32) treated as malformed, NEVER auto-reclaimed
+    writeFileSync(
+      join(initDir, LOCK_FILE),
+      `${JSON.stringify({ pid: 2 ** 32, token: 'bad-pid', at: NOW })}\n`,
+      { mode: 0o600 },
+    );
+    assert.throws(() => acquireSampleLock(initDir, NOW), /lock file is unreadable or busy/i);
+    assert.throws(() => runSampleCommand(['--dir', initDir, 'check']), /\.si\.lock file is malformed/i);
+    assert.ok(existsSync(join(initDir, LOCK_FILE)));
+    rmSync(join(initDir, LOCK_FILE));
+
+    // F12: missing flag value (--actor with no value) fails cleanly
+    assert.throws(
+      () => runSampleCommand(['--dir', initDir, 'remove', '--term', 'SR', '--actor']),
+      /Flag --actor requires a value/i,
+    );
+
+    // F13: custom --op-id op-2 does not block subsequent auto-generated capture
+    runSampleCommand([
+      '--dir', initDir, 'capture', '--term', 'SR', '--definition', 'Stage Right',
+      '--category', 'acronyms', '--op-id', 'op-2', '--now', NOW,
+    ]);
+    assert.match(
+      runSampleCommand([
+        '--dir', initDir, 'capture', '--term', 'SL', '--definition', 'Stage Left',
+        '--category', 'acronyms', '--now', NOW,
+      ]),
+      /Saved capture \(op-3/,
+    );
+
+    // F3 + F4: concurrent manual edit between log write and rename is NOT overwritten,
+    // AND check during live save reports busy rather than interrupted-write
+    const idxPath = join(initDir, INDEX_FILE);
+    let checkCode = null;
+    assert.throws(
+      () =>
+        runSampleCommand(
+          ['--dir', initDir, 'capture', '--term', 'FOH', '--definition', 'Front of House', '--now', NOW],
+          {
+            afterLogWrite() {
+              try {
+                runSampleCommand(['--dir', initDir, 'check']);
+              } catch (e) {
+                checkCode = e.code;
+              }
+              writeFileSync(idxPath, `${readFileSync(idxPath, 'utf8')}Manual edit\n`);
+            },
+          },
+        ),
+      /changed while saving/i,
+    );
+    assert.equal(checkCode, 'lock-busy');
+    assert.ok(readFileSync(idxPath, 'utf8').includes('Manual edit'));
+
+    // F4: truncated glossary reports promised log-mismatch message; missing log reports missing-log
+    writeFileSync(idxPath, '# Syntactic');
+    assert.throws(
+      () => runSampleCommand(['--dir', initDir, 'check']),
+      /file does not match its log\. Your log keeps the last saved state/i,
+    );
+    rmSync(join(initDir, LOG_FILE));
+    assert.throws(
+      () => runSampleCommand(['--dir', initDir, 'check']),
+      /log \(\.si-log\.jsonl\) is missing/i,
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
