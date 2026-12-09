@@ -10,7 +10,7 @@ import Foundation
 /// It starts the helper once, when told to (`start()`), and after that only
 /// when the owner presses Retry. Nothing here restarts by itself.
 @MainActor
-public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEngineRunsProviding, DeskEngineMemoryProviding {
+public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEngineRunsProviding, DeskEngineMemoryProviding, DeskDecisionInboxProviding {
     public private(set) var state: DeskEngineState = .notStarted
     public private(set) var isRetrying = false
     public var onChange: (@MainActor () -> Void)?
@@ -330,6 +330,280 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
 
     public func retryEngine() async {
         await retry()
+    }
+
+    // MARK: Decision Inbox & Safety Fence (Join Slice 4, PR 4)
+
+    public func decisionsInbox(afterCursor: String?) async -> Result<DeskDecisionInboxPage, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.decisionsInbox(afterCursor: afterCursor)
+            }
+            return DeskDecisionInboxPage(
+                status: Self.storeStatus(res.status),
+                emptyMessage: res.emptyMessage,
+                pending: res.pending.map(Self.decisionCard),
+                truncated: res.truncated,
+                nextCursor: res.nextCursor
+            )
+        }
+    }
+
+    public func decisionsHistory() async -> Result<DeskDecisionHistoryPage, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.decisionsHistory()
+            }
+            return DeskDecisionHistoryPage(
+                status: Self.storeStatus(res.status),
+                entries: res.entries.map { entry in
+                    DeskDecisionHistoryEntry(
+                        seq: entry.seq,
+                        type: entry.type,
+                        decisionId: entry.decisionId,
+                        actionId: entry.actionId,
+                        kind: entry.kind,
+                        description: entry.description,
+                        answer: entry.answer,
+                        source: entry.source,
+                        outcome: entry.outcome,
+                        at: entry.at
+                    )
+                },
+                truncated: res.truncated
+            )
+        }
+    }
+
+    public func decide(decisionId: String, action: DeskDecisionAction) async -> Result<DeskDecisionActionOutcome, DeskDecisionInboxError> {
+        let mappedAction: EngineHelperDecisionAction
+        let deferMode: EngineHelperDecisionDeferMode?
+        switch action {
+        case .approve:
+            mappedAction = .approve
+            deferMode = nil
+        case .deny:
+            mappedAction = .deny
+            deferMode = nil
+        case .deferKeepPending:
+            mappedAction = .defer
+            deferMode = .keepPending
+        case .deferWithdraw:
+            mappedAction = .defer
+            deferMode = .withdraw
+        }
+        return await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode)
+            }
+            return DeskDecisionActionOutcome(
+                decisionId: res.decisionId,
+                decision: res.decision,
+                action: res.action,
+                answer: res.answer,
+                source: res.source,
+                state: res.state
+            )
+        }
+    }
+
+    public func listSnapshots(afterCursor: String?) async -> Result<DeskFenceSnapshotListPage, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.listSnapshots(afterCursor: afterCursor)
+            }
+            return DeskFenceSnapshotListPage(
+                status: Self.storeStatus(res.status),
+                emptyMessage: res.emptyMessage,
+                snapshots: res.snapshots.map { snap in
+                    DeskFenceSnapshot(
+                        jobId: snap.jobId,
+                        workDir: snap.workDir,
+                        createdAt: snap.createdAt,
+                        expiresAt: snap.expiresAt,
+                        status: snap.status,
+                        cloneMethod: snap.cloneMethod,
+                        backupExcluded: snap.backupExcluded,
+                        fileCount: snap.fileCount,
+                        completedAt: snap.completedAt,
+                        undoneAt: snap.undoneAt
+                    )
+                },
+                truncated: res.truncated,
+                nextCursor: res.nextCursor
+            )
+        }
+    }
+
+    public func inspectSnapshot(jobId: String,
+                                afterPath: String?,
+                                expectedConflictStateHash: String?) async -> Result<DeskFenceSnapshotInspection, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.inspectSnapshot(
+                    jobId: jobId,
+                    afterPath: afterPath,
+                    expectedConflictStateHash: expectedConflictStateHash
+                )
+            }
+            return DeskFenceSnapshotInspection(
+                jobId: res.jobId,
+                status: res.status,
+                isActive: res.isActive,
+                jobInterrupted: res.jobInterrupted,
+                undoInterrupted: res.undoInterrupted,
+                hasConflicts: res.hasConflicts,
+                conflictStateHash: res.conflictStateHash,
+                conflicts: res.conflicts.map { DeskFenceFileChange(path: $0.path, change: $0.change) },
+                changesToRevert: res.changesToRevert.map { DeskFenceFileChange(path: $0.path, change: $0.change) },
+                changesToRevertCount: res.changesToRevertCount,
+                warning: res.warning,
+                truncated: res.truncated,
+                nextAfterPath: res.nextAfterPath
+            )
+        }
+    }
+
+    public func undoSnapshot(jobId: String,
+                             confirmConflictOverwrite: Bool,
+                             expectedConflictStateHash: String?) async -> Result<DeskFenceUndoOutcome, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.undoSnapshot(
+                    jobId: jobId,
+                    confirmConflictOverwrite: confirmConflictOverwrite,
+                    expectedConflictStateHash: expectedConflictStateHash
+                )
+            }
+            return DeskFenceUndoOutcome(
+                jobId: res.jobId,
+                restoredCount: res.restoredCount,
+                removedCount: res.removedCount,
+                verifiedByteForByte: res.verifiedByteForByte,
+                recoveredFromInterruptedUndo: res.recoveredFromInterruptedUndo,
+                undoneAt: res.undoneAt
+            )
+        }
+    }
+
+    public func listJobKeys(jobId: String) async -> Result<DeskFenceJobKeysList, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.listJobKeys(jobId: jobId)
+            }
+            return DeskFenceJobKeysList(
+                jobId: res.jobId,
+                keys: res.keys.map { DeskFenceJobKeySwitch(keyName: $0.keyName, enabled: $0.enabled) }
+            )
+        }
+    }
+
+    public func toggleJobKey(jobId: String, keyName: String, enabled: Bool) async -> Result<DeskFenceJobKeySwitch, DeskDecisionInboxError> {
+        await runDecisions { conn in
+            let res = try await conn.runFence { client in
+                try await client.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled)
+            }
+            return DeskFenceJobKeySwitch(keyName: res.keyName, enabled: res.enabled)
+        }
+    }
+
+    public func retryConnection() async {
+        await retry()
+    }
+
+    private func runDecisions<T: Sendable>(_ work: @escaping @Sendable (EngineHelperConnection) async throws -> T) async -> Result<T, DeskDecisionInboxError> {
+        let connection = self.connection
+        return await inTurn {
+            do {
+                return .success(try await work(connection))
+            } catch {
+                let status = await connection.status
+                let expected = await connection.expectedContractVersion
+                return .failure(Self.decisionError(error, status: status, expectedVersion: expected))
+            }
+        }
+    }
+
+    nonisolated static func decisionError(_ error: Error, status: EngineHelperStatus, expectedVersion: Int) -> DeskDecisionInboxError {
+        if let v3 = error as? EngineHelperV3Error {
+            switch v3 {
+            case .undoConflict(let details):
+                return .undoConflict(DeskFenceUndoConflict(
+                    jobId: details.jobId,
+                    conflictStateHash: details.conflictStateHash,
+                    conflictStateChanged: details.conflictStateChanged,
+                    jobInterrupted: details.jobInterrupted,
+                    undoInterrupted: details.undoInterrupted,
+                    conflicts: details.conflicts.map { DeskFenceFileChange(path: $0.path, change: $0.change) },
+                    warning: details.warning,
+                    truncated: details.truncated
+                ))
+            case .helper(let helperErr):
+                return decisionHelperError(helperErr, status: status, expectedVersion: expectedVersion)
+            }
+        }
+        return decisionHelperError(error as? EngineHelperError, status: status, expectedVersion: expectedVersion)
+    }
+
+    private nonisolated static func decisionHelperError(_ helperError: EngineHelperError?,
+                                                        status: EngineHelperStatus,
+                                                        expectedVersion: Int) -> DeskDecisionInboxError {
+        switch helperError {
+        case .refused("fence-not-set")?: return .notSetUp
+        case .refused("decisions-busy")?: return .decisionsBusy
+        case .refused("decisions-unreadable")?: return .decisionsUnreadable
+        case .refused("decision-not-found")?: return .decisionNotFound
+        case .refused("decision-conflict")?: return .decisionConflict
+        case .refused("snapshots-unreadable")?: return .snapshotsUnreadable
+        case .refused("snapshot-not-found")?: return .snapshotNotFound
+        case .refused("workspace-busy")?: return .workspaceBusy
+        case .refused("rule-refused")?: return .ruleRefused
+        case .refused?: return .couldNotAnswer
+        case .notRunning?, .stuck?, .stopped?, .badReply?, nil:
+            switch status {
+            case .notSet, .memoryRefused, .fenceRefused:
+                return .notSetUp
+            case .versionMismatch(let seen):
+                return .versionMismatch(expected: expectedVersion, seen: seen)
+            case .stopped:
+                return .engineStopped
+            case .notStarted, .notFound, .starting:
+                return .engineNotConnected
+            case .running:
+                return (helperError == .stopped || helperError == .stuck || helperError == .badReply)
+                    ? .engineStopped
+                    : .engineNotConnected
+            }
+        }
+    }
+
+    nonisolated static func storeStatus(_ status: EngineHelperStoreStatus) -> DeskDecisionStoreStatus {
+        switch status {
+        case .ready: return .ready
+        case .missing: return .missing
+        case .unreadable: return .unreadable
+        }
+    }
+
+    nonisolated static func decisionCard(_ card: EngineHelperDecisionCard) -> DeskDecisionCard {
+        DeskDecisionCard(
+            decisionId: card.decisionId,
+            actionId: card.actionId,
+            kind: card.kind,
+            fenceKind: DeskDecisionFenceKind(rawValue: card.fenceKind?.rawValue ?? card.kind),
+            actionTarget: card.actionTarget,
+            digest: card.digest,
+            description: card.description,
+            askedAt: card.askedAt,
+            expiresAt: card.expiresAt,
+            state: card.state,
+            answer: card.answer,
+            answeredAt: card.answeredAt,
+            source: card.source,
+            withdrawnAt: card.withdrawnAt,
+            claimId: card.claimId,
+            completionOutcome: card.completionOutcome?.rawValue
+        )
     }
 
     private func runMemory<T: Sendable>(_ work: @escaping @Sendable (EngineHelperConnection) async throws -> T) async -> Result<T, DeskEngineMemoryError> {
