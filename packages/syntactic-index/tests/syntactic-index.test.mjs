@@ -1747,3 +1747,106 @@ test('Regressions round 5: zero echo on recognized-flag errors, inline code insi
   }).state;
   assert.deepEqual(st2.entries.map((e) => e.term), ['XX', 'YY']);
 });
+
+test('Regressions round 6: legacy secret opId refused without echo, quoted index: skipped, file:// URL skipped, repeated remove undo order, accurate category list', () => {
+  // F1: pre-existing log record containing a secret opId is refused without echoing it
+  const legacySecret = ['password', 'LEGACY_LOG_99'].join('=');
+  let baseSt = applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+    opId: 'add-sr', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'SR', definition: 'Stage Right', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  baseSt = applyOperation(baseSt, {
+    opId: 'tune-sr', kind: 'tune', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: baseSt.revision, term: 'SR', definition: 'Stage Right entrance',
+  }).state;
+  // Simulate a legacy log written by an older version with a secret opId
+  baseSt.log[1].opId = legacySecret;
+  assert.throws(
+    () =>
+      applyOperation(baseSt, {
+        opId: 'undo-sr', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+        expectedRevision: baseSt.revision, targetOpId: 'add-sr',
+      }),
+    (err) => {
+      assert.equal(err.code, 'secret-refused');
+      assert.ok(!err.message.includes('LEGACY_LOG_99'));
+      return true;
+    },
+  );
+
+  // F2: inline code before `index:` must not be treated as an explicit index: line
+  assert.deepEqual(
+    detectFirstUseFlags('`index: OLD, Old meaning` index: SR, Stage Right'),
+    [],
+  );
+
+  // F3: file:// and mailto: URIs inside parenthetical or index: are skipped
+  assert.deepEqual(
+    detectFirstUseFlags('SR (Stage Right see file:///samples/stage.pdf)'),
+    [],
+  );
+  assert.deepEqual(
+    detectFirstUseFlags('SR (Stage Right contact mailto:stage@example.com)'),
+    [],
+  );
+
+  // F4: parsed [AA, BB] -> remove BB -> remove AA -> undo BB -> remove BB again -> undo AA -> undo 2nd BB => [AA, BB]
+  let seed = emptyState({ lastUpdated: '2026-10-15' });
+  seed = applyOperation(seed, {
+    opId: 's0', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'AA', definition: 'First.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  seed = applyOperation(seed, {
+    opId: 's1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'BB', definition: 'Second.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  let rep = parseSyntacticIndex(renderSyntacticIndex(seed)).state;
+  rep = applyOperation(rep, {
+    opId: 'r-b1', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: rep.revision, term: 'BB',
+  }).state;
+  rep = applyOperation(rep, {
+    opId: 'r-a1', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: rep.revision, term: 'AA',
+  }).state;
+  rep = applyOperation(rep, {
+    opId: 'u-b1', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: rep.revision, targetOpId: 'r-b1',
+  }).state;
+  rep = applyOperation(rep, {
+    opId: 'r-b2', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: rep.revision, term: 'BB',
+  }).state;
+  rep = applyOperation(rep, {
+    opId: 'u-a1', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: rep.revision, targetOpId: 'r-a1',
+  }).state;
+  rep = applyOperation(rep, {
+    opId: 'u-b2', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: rep.revision, targetOpId: 'r-b2',
+  }).state;
+  assert.deepEqual(rep.entries.map((e) => e.term), ['AA', 'BB']);
+
+  // F5: invalid category error lists ONLY real accepted categories (every listed id succeeds)
+  let catErr = '';
+  assert.throws(
+    () =>
+      applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+        opId: 'cat-bad', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+        term: 'SR', definition: 'Stage Right', category: 'unknown', status: 'active', source: 'manual',
+      }),
+    (err) => {
+      catErr = err.message;
+      return /Expected one of:/.test(err.message);
+    },
+  );
+  const listed = catErr.split('Expected one of: ')[1].replace(/\.$/, '').split(', ');
+  assert.deepEqual(listed, CATEGORIES.map((c) => c.id));
+  for (const catId of listed) {
+    const ok = applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+      opId: `cat-ok-${catId}`, kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+      term: 'SR', definition: 'Stage Right', category: catId, status: 'active', source: 'manual',
+    });
+    assert.equal(ok.state.entries[0].category, catId);
+  }
+});

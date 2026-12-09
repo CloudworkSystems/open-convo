@@ -472,6 +472,13 @@ function computeRemoveUndoIndex(log, target, entries) {
       const rec = log[i];
       if (rec.kind !== 'remove' || rec === target || !rec.before) continue;
       const otherProj = projectTrackedKeys(log, opById, i + 1, [], [[rec.opId, rec.before.normalizedTerm]]);
+      if (otherProj.parked.has(target.opId)) {
+        const recBefore = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsBefore ?? []);
+        const recAfter = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsAfter ?? []);
+        for (const k of recBefore.live) beforeSet.add(k);
+        for (const k of recAfter.live) afterSet.add(k);
+        continue;
+      }
       if (otherProj.live.size !== 1) continue;
       const [otherCurr] = otherProj.live;
       if (liveCap.has(otherCurr)) continue;
@@ -524,19 +531,19 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
     } else if (rec.kind === 'tune') {
       const idx = state.entries.findIndex((e) => e.normalizedTerm === rec.before.normalizedTerm);
       if (idx === -1) {
-        throw new SyntacticIndexError(`Log replay failed at "${rec.opId}".`, 'log-corrupt');
+        throw new SyntacticIndexError('Log replay failed on a tune record.', 'log-corrupt');
       }
       state.entries[idx] = structuredClone(rec.after);
     } else if (rec.kind === 'remove') {
       const idx = state.entries.findIndex((e) => e.normalizedTerm === rec.before.normalizedTerm);
       if (idx === -1) {
-        throw new SyntacticIndexError(`Log replay failed at "${rec.opId}".`, 'log-corrupt');
+        throw new SyntacticIndexError('Log replay failed on a remove record.', 'log-corrupt');
       }
       state.entries.splice(idx, 1);
     } else if (rec.kind === 'undo') {
       const target = state.log.find((r) => r.opId === rec.targetOpId);
       if (!target) {
-        throw new SyntacticIndexError(`Log replay failed at undo "${rec.opId}".`, 'log-corrupt');
+        throw new SyntacticIndexError('Log replay failed on an undo record.', 'log-corrupt');
       }
       if (target.kind === 'capture') {
         const idx = state.entries.findIndex((e) => e.normalizedTerm === target.after.normalizedTerm);

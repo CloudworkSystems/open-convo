@@ -33,6 +33,7 @@ export const CATEGORIES = Object.freeze([
 
 const CATEGORY_BY_ID = new Map(CATEGORIES.map((c, idx) => [c.id, { ...c, order: idx }]));
 const CATEGORY_BY_HEADING = new Map(CATEGORIES.map((c) => [c.heading, c.id]));
+const VALID_CATEGORY_LIST = CATEGORIES.map((c) => c.id).join(', ');
 
 const VALID_STATUSES = new Set(['active', 'tentative']);
 const VALID_SOURCES = new Set([
@@ -185,7 +186,7 @@ function validateDefinition(rawDef, { allowNewlines = true, label = 'Definition'
 
 function validateCategory(category) {
   if (typeof category !== 'string' || !CATEGORY_BY_ID.has(category)) {
-    refuse('Unknown Syntactic Index category. Expected acronyms, terms, or conventions.', 'invalid-input');
+    refuse(`Unknown Syntactic Index category. Expected one of: ${VALID_CATEGORY_LIST}.`, 'invalid-input');
   }
   return category;
 }
@@ -498,8 +499,12 @@ function validateState(state) {
     if (!rec || typeof rec !== 'object' || typeof rec.opId !== 'string' || rec.opId.trim() === '') {
       refuse('Every log record must have a non-empty opId.', 'invalid-state');
     }
+    assertNoSecret(rec.opId);
+    if (typeof rec.targetOpId === 'string') assertNoSecret(rec.targetOpId);
+    if (typeof rec.undoneBy === 'string') assertNoSecret(rec.undoneBy);
+    if (typeof rec.actorId === 'string') assertNoSecret(rec.actorId);
     if (seenOps.has(rec.opId)) {
-      refuse(`Duplicate operation id "${rec.opId}" in state log.`, 'invalid-state');
+      refuse('Duplicate operation id in state log.', 'invalid-state');
     }
     seenOps.add(rec.opId);
   }
@@ -657,8 +662,8 @@ function maskCodeAndUrls(text) {
   }
   out = maskedCode;
 
-  // 3. Mask URLs.
-  out = out.replace(/https?:\/\/\S+/gi, (m) => ' '.repeat(m.length));
+  // 3. Mask URLs and URI schemes (http, https, file, mailto, etc.) while preserving exact offsets.
+  out = out.replace(/\b(?:[a-z][a-z0-9+.-]{1,15}:\/\/|mailto:)\S+/gi, (m) => ' '.repeat(m.length));
   return out;
 }
 
@@ -781,8 +786,11 @@ export function detectFirstUseFlags(text) {
     const rLine = rawLines[li];
     const explicitMatch = mLine.match(/^\s*index\s*:\s*(.+)$/i);
     if (explicitMatch) {
+      // Require the raw line itself to start with unmasked `index:` and have no masked code/URLs in rhs.
+      if (!/^\s*index\s*:/i.test(rLine)) continue;
       const colonIdx = rLine.indexOf(':');
       const rhs = colonIdx >= 0 ? rLine.slice(colonIdx + 1) : '';
+      if (mLine.slice(colonIdx + 1) !== rhs) continue;
       const split = splitExplicitIndexLine(rhs);
       if (
         split &&
@@ -1290,11 +1298,19 @@ function computeRemoveUndoIndex(log, target, entries) {
     for (const k of beforeProj.live) beforeSet.add(k);
     for (const k of afterProj.live) afterSet.add(k);
 
-    // Reciprocal constraints from any earlier undone remove whose restored pre-log entry is still alive.
+    // Inherit constraints from earlier removals of this exact entry AND reciprocal
+    // constraints from earlier undone removals of other still-pre-log entries.
     for (let i = 0; i < log.length; i++) {
       const rec = log[i];
       if (rec.kind !== 'remove' || rec === target || !rec.before) continue;
       const otherProj = projectTrackedKeys(log, opById, i + 1, [], [[rec.opId, rec.before.normalizedTerm]]);
+      if (otherProj.parked.has(target.opId)) {
+        const recBefore = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsBefore ?? []);
+        const recAfter = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsAfter ?? []);
+        for (const k of recBefore.live) beforeSet.add(k);
+        for (const k of recAfter.live) afterSet.add(k);
+        continue;
+      }
       if (otherProj.live.size !== 1) continue;
       const [otherCurr] = otherProj.live;
       if (liveCap.has(otherCurr)) continue;
