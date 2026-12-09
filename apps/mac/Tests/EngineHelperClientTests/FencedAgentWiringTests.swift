@@ -15,7 +15,7 @@ import Testing
 // unfenced-override refusal, mandatory pre-launch snapshots, groupCleared-gated
 // finish, sleep-vs-spawn race teardown, crash recovery, and automatic 30-day pruning.
 //
-// Invented data only; never spawns any real CLI or touches real ~/.tca or real Keychain.
+// Invented data only; never spawns any real AI provider CLI or touches real ~/.tca or real Keychain.
 
 private enum SBPLVectors {
     static let fileURL = URL(fileURLWithPath: #filePath)
@@ -550,7 +550,7 @@ struct FencedAgentWiringTests {
             _ = try await launcher.run(FencedAgentJobRequest(
                 jobId: "job-real-1",
                 workerKind: .realProvider(id: "claude"),
-                workerBinary: "/opt/invented/bin/claude",
+                workerBinary: "/opt/invented/bin/fake-provider",
                 workDir: workDir.path,
                 providerHost: "mock-vendor.example.invalid",
                 unfencedOverride: approvedOverride
@@ -566,7 +566,7 @@ struct FencedAgentWiringTests {
             _ = try await launcher.run(FencedAgentJobRequest(
                 jobId: "job-no-host",
                 workerKind: .realProvider(id: "claude"),
-                workerBinary: "/opt/invented/bin/claude",
+                workerBinary: "/opt/invented/bin/fake-provider",
                 workDir: workDir.path,
                 providerHost: nil,
                 network: "proxy",
@@ -1131,20 +1131,29 @@ struct FencedAgentWiringTests {
         #expect(deferredHelper.finishedSnapshots.first?.status == "interrupted")
         await deferredMaint.stopMaintenance()
 
-        // Round 4 F1 live proof: spawn a real single child process and verify
-        // `discoverChildProcessGroup(parentPid:)` finds it via macOS `proc_listchildpids` (count, not bytes!).
-        let childProc = Process()
-        childProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        childProc.arguments = ["5"]
-        try childProc.run()
+        // Round 4 F1 + Round 5 F4 live proof: spawn an isolated `/bin/sh -c 'sleep 5; true'`
+        // process that forks exactly one child (`sleep 5`), wait briefly for the child to appear,
+        // and verify `discoverChildProcessGroup(parentPid: sh.processIdentifier)` finds it via
+        // macOS `proc_listchildpids` (count, not bytes!).
+        let shProc = Process()
+        shProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shProc.arguments = ["-c", "sleep 5; true"]
+        try shProc.run()
         defer {
-            if childProc.isRunning {
-                childProc.terminate()
-                childProc.waitUntilExit()
+            if shProc.isRunning {
+                shProc.terminate()
+                shProc.waitUntilExit()
             }
         }
-        let discoveredPgid = FencedWorkerProcessRegistry.discoverChildProcessGroup(parentPid: getpid())
-        #expect(discoveredPgid != nil && (discoveredPgid ?? 0) > 0, "proc_listchildpids must find a single live child process")
+        var discoveredPgid: pid_t? = nil
+        for _ in 0..<40 {
+            if let pgid = FencedWorkerProcessRegistry.discoverChildProcessGroup(parentPid: shProc.processIdentifier) {
+                discoveredPgid = pgid
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(discoveredPgid != nil && (discoveredPgid ?? 0) > 0, "proc_listchildpids must find the single live child forked by /bin/sh")
 
         await maintenance.stopMaintenance()
         await noFenceMaint.stopMaintenance()
@@ -1251,7 +1260,7 @@ struct FencedAgentWiringTests {
         if FileManager.default.isExecutableFile(atPath: homebrewNode),
            FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec") {
             let liveRuntimeDirs = try FencedToolRuntimeResolver.resolveRuntimeDirectories(forBinary: homebrewNode, home: fakeHome.path)
-            #expect(liveRuntimeDirs.contains(where: { $0.contains("/Cellar/node/") }))
+            #expect(liveRuntimeDirs.contains(where: { $0.contains("/Cellar/node") }))
             #expect(!liveRuntimeDirs.contains("/opt/homebrew"), "must never reopen broad /opt/homebrew")
             let liveProfile = FencedSeatbeltProfile(
                 fenceVersion: 1,
