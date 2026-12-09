@@ -655,14 +655,20 @@ function maskCodeAndUrls(text) {
   const isAtxHeading = (s) => /^#{1,6}(?:[ \t]|$)/.test(s);
   const isSetextUnderline = (s) => /^(?:=+|-+)[ \t]*$/.test(s);
   const matchHtmlBlockStart = (s) => {
-    if (/^<!--/.test(s)) return /-->/;
-    if (/^<\?/.test(s)) return /\?>/;
-    if (/^<!\[CDATA\[/i.test(s)) return /\]\]>/;
-    if (/^<![A-Za-z]/.test(s)) return />/;
-    if (/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i.test(s)) {
-      return null; // single-line or blank-line-terminated HTML block
+    // CommonMark §4.6 Type 1: raw code/script/style/textarea blocks -> mask through closing tag.
+    if (/^<(?:pre|script|style|textarea)(?:[\s>]|$)/i.test(s)) {
+      return { mask: true, endRe: /<\/(?:pre|script|style|textarea)>/i };
     }
-    return undefined;
+    // CommonMark §4.6 Types 2-5: comments, processing instructions, CDATA, declarations -> mask through delimiter.
+    if (/^<!--/.test(s)) return { mask: true, endRe: /-->/ };
+    if (/^<\?/.test(s)) return { mask: true, endRe: /\?>/ };
+    if (/^<!\[CDATA\[/i.test(s)) return { mask: true, endRe: /\]\]>/ };
+    if (/^<![A-Za-z]/.test(s)) return { mask: true, endRe: />/ };
+    // CommonMark §4.6 Type 6: structural HTML tags (e.g. <p>, <div>) -> end paragraph without discarding prose text.
+    if (/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i.test(s)) {
+      return { mask: false, endRe: null };
+    }
+    return null;
   };
 
   const measureIndent = (line, cur) => {
@@ -725,7 +731,7 @@ function maskCodeAndUrls(text) {
     const rest = line.slice(ind.nextIdx);
     if (rest[0] === '>') return true;
     if (isThematicBreak(rest) || isAtxHeading(rest)) return true;
-    if (matchHtmlBlockStart(rest) !== undefined) return true;
+    if (matchHtmlBlockStart(rest) !== null) return true;
     const open = rest.match(/^(`{3,}|~{3,})(.*)$/);
     if (open && !(open[1][0] === '`' && open[2].includes('`'))) return true;
     const lm = rest.match(/^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/);
@@ -908,14 +914,16 @@ function maskCodeAndUrls(text) {
         lineBlockIds[i] = ++currentBlockId;
         continue;
       }
-      const htmlEnd = matchHtmlBlockStart(rest);
-      if (htmlEnd !== undefined) {
+      const htmlStart = matchHtmlBlockStart(rest);
+      if (htmlStart !== null) {
         inParagraph = false;
-        lines[i] = ' '.repeat(line.length);
-        lineBlockIds[i] = ++currentBlockId;
-        if (htmlEnd !== null && !htmlEnd.test(rest)) {
-          activeHtmlEnd = htmlEnd;
+        if (htmlStart.mask) {
+          lines[i] = ' '.repeat(line.length);
+          if (htmlStart.endRe && !htmlStart.endRe.test(rest)) {
+            activeHtmlEnd = htmlStart.endRe;
+          }
         }
+        lineBlockIds[i] = ++currentBlockId;
         continue;
       }
     }
