@@ -1131,6 +1131,21 @@ struct FencedAgentWiringTests {
         #expect(deferredHelper.finishedSnapshots.first?.status == "interrupted")
         await deferredMaint.stopMaintenance()
 
+        // Round 4 F1 live proof: spawn a real single child process and verify
+        // `discoverChildProcessGroup(parentPid:)` finds it via macOS `proc_listchildpids` (count, not bytes!).
+        let childProc = Process()
+        childProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        childProc.arguments = ["5"]
+        try childProc.run()
+        defer {
+            if childProc.isRunning {
+                childProc.terminate()
+                childProc.waitUntilExit()
+            }
+        }
+        let discoveredPgid = FencedWorkerProcessRegistry.discoverChildProcessGroup(parentPid: getpid())
+        #expect(discoveredPgid != nil && (discoveredPgid ?? 0) > 0, "proc_listchildpids must find a single live child process")
+
         await maintenance.stopMaintenance()
         await noFenceMaint.stopMaintenance()
     }

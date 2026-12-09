@@ -1157,6 +1157,7 @@ public actor EngineHelperFenceMaintenance {
     private var activeLauncher: FencedAgentLauncher?
     private var lockObserver: NSObjectProtocol?
     private var deferredRecoveryTask: Task<Void, Never>?
+    private var deferredRecoveryToken: UUID?
 
     public init(connection: EngineHelperConnection,
                 currentSettings: @escaping @Sendable () -> EngineHelperSettings = {
@@ -1307,9 +1308,11 @@ public actor EngineHelperFenceMaintenance {
         guard deferredRecoveryTask == nil, deferredRecoveryMaxAttempts > 0 else { return }
         let pollInterval = deferredRecoveryPollInterval
         let maxAttempts = deferredRecoveryMaxAttempts
+        let token = UUID()
+        deferredRecoveryToken = token
         deferredRecoveryTask = Task { [weak self] in
             defer {
-                Task { [weak self] in await self?.clearDeferredRecoveryTask() }
+                Task { [weak self] in await self?.clearDeferredRecoveryTask(token: token) }
             }
             for _ in 0..<maxAttempts {
                 try? await Task.sleep(for: pollInterval)
@@ -1322,13 +1325,16 @@ public actor EngineHelperFenceMaintenance {
         }
     }
 
-    private func clearDeferredRecoveryTask() {
+    private func clearDeferredRecoveryTask(token: UUID) {
+        guard deferredRecoveryToken == token else { return }
         deferredRecoveryTask = nil
+        deferredRecoveryToken = nil
     }
 
     public func stopMaintenance() async {
         deferredRecoveryTask?.cancel()
         deferredRecoveryTask = nil
+        deferredRecoveryToken = nil
         if let observer = lockObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             lockObserver = nil

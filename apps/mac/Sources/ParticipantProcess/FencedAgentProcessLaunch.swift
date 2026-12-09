@@ -1079,19 +1079,7 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
     /// `ParticipantSupervisor` spawns exactly one child with `POSIX_SPAWN_SETPGROUP`, so the
     /// child's PID is the worker process group ID (`getpgid(child) == child`).
     private static func discoverWorkerProcessGroup(supervisorPid: pid_t) -> pid_t? {
-        guard supervisorPid > 0 else { return nil }
-        var children = [pid_t](repeating: 0, count: 16)
-        let bytes = proc_listchildpids(supervisorPid, &children, Int32(children.count * MemoryLayout<pid_t>.size))
-        guard bytes > 0 else { return nil }
-        let count = Int(bytes) / MemoryLayout<pid_t>.size
-        for idx in 0..<min(count, children.count) {
-            let child = children[idx]
-            guard child > 0 else { continue }
-            let pgid = getpgid(child)
-            if pgid > 0 { return pgid }
-            return child
-        }
-        return nil
+        FencedWorkerProcessRegistry.discoverChildProcessGroup(parentPid: supervisorPid)
     }
 
     func waitForExit() async -> FencedAgentRunExit {
@@ -1181,6 +1169,23 @@ public final class FencedWorkerProcessRegistry: Sendable {
         let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected)
         guard n == expected else { return nil }
         return ProcessStartTime(sec: info.pbi_start_tvsec, usec: info.pbi_start_tvusec)
+    }
+
+    /// Queries the kernel for `parentPid`'s first live child process group using `proc_listchildpids`.
+    /// Note: on macOS `proc_listchildpids` returns the **count of PIDs** (not a byte count!).
+    public static func discoverChildProcessGroup(parentPid: pid_t) -> pid_t? {
+        guard parentPid > 0 else { return nil }
+        var children = [pid_t](repeating: 0, count: 16)
+        let count = Int(proc_listchildpids(parentPid, &children, Int32(children.count * MemoryLayout<pid_t>.size)))
+        guard count > 0 else { return nil }
+        for idx in 0..<min(count, children.count) {
+            let child = children[idx]
+            guard child > 0 else { continue }
+            let pgid = getpgid(child)
+            if pgid > 0 { return pgid }
+            return child
+        }
+        return nil
     }
 
     public static func systemBootTimeSec() -> Int64? {
@@ -1277,11 +1282,11 @@ public final class FencedWorkerProcessRegistry: Sendable {
               rec.jobId == jobId, rec.supervisorPid > 0 else {
             return true
         }
-        // If the Mac rebooted since this job was recorded, neither supervisorPid nor workerPgid
-        // can possibly refer to the old job (prevents stuck "active" snapshots from PID reuse).
+        // A large bootTimeSec delta (> 10s) confirms a real host reboot (small NTP/sleep clock steps
+        // within ±10s do not falsely invalidate a live process).
         if let recordedBoot = rec.bootTimeSec,
            let nowBoot = currentBootTimeSec(),
-           recordedBoot != nowBoot {
+           abs(recordedBoot - nowBoot) > 10 {
             return false
         }
         if let liveStart = processStartTime(rec.supervisorPid) {
