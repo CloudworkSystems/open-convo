@@ -9,7 +9,7 @@ bounded, human-only operations for the `packages/approval-ledger` Decision Inbox
 Plan: [docs/plans/engine-join-fence.md](plans/engine-join-fence.md).
 
 The shared invented test cases are [engine-helper-v3.json](engine-helper-v3.json)
-(58 cases) and the shared Seatbelt SBPL parity cases are
+(64 cases) and the shared Seatbelt SBPL parity cases are
 [seatbelt-sbpl-v3.json](seatbelt-sbpl-v3.json) (4 cases); both Node (CONVO-CORE)
 and Swift (OPEN-CONVO) must pass every one byte-for-byte.
 
@@ -158,7 +158,7 @@ Every fence decision kind maps strictly onto `prime-routing`'s 7-value
 
 | Operation | Payload | Fields added to an `ok` reply |
 | --- | --- | --- |
-| `decisions.inbox` | `{limit?}` (safe int 1..200, default 50) | `status` (`ready` \| `missing`), `emptyMessage` (`"Nothing waiting for your decision."` when empty, else `null`), `pending` (bounded decision cards), `truncated` |
+| `decisions.inbox` | `{limit?, afterCursor?}` (`limit`: safe int 1..200, default 50; `afterCursor`: opaque keyset cursor from previous page's `nextCursor`) | `status` (`ready` \| `missing`), `emptyMessage` (`"Nothing waiting for your decision."` when empty, else `null`), `pending` (bounded decision cards), `truncated`, `nextCursor?` (present when `truncated: true`) |
 | `decisions.history` | `{fromSeq?, toSeq?, limit?}` (`fromSeq`/`toSeq`: safe int >= 1, `fromSeq <= toSeq`; `limit`: 1..200, default 50) | `status` (`ready` \| `missing`), `entries` (bounded history entries), `truncated` |
 | `decisions.status` | `{decisionId}` (`ID_RE`: `/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/`, same rule across `ask`/`decide`/`claim`/`finish`) | `decision` (decision card) |
 | `decisions.ask` | `{decisionId, actionId, fenceKind, description, details}` (`decisionId`/`actionId`: `ID_RE`; `description`: non-blank 1..1000 chars, scrubbed; `details`: required structured object validated strictly per `fenceKind` — see below — scrubbed & capped at 8 KiB) | `decisionId`, `actionId`, `fenceKind`, `kind`, `actionTarget`, `description`, `digest`, `status: "pending"` |
@@ -210,8 +210,8 @@ Notes on Decision Inbox shapes and rules:
 | `fence.profile.plan` | `{jobId, workDir, readOnly?, tool?, toolHome?: string \| null, network?, proxyPorts?, denySubprocessExec?, allowedExecBinary?: string \| null}` | `profile`: `{fenceVersion, jobId, home, workDir, readOnly, fenceCode, tool, toolHome, toolDirs, runtimeDirs, protectedNames, protectedDirs, protectedNamesCount, protectedDirsCount, network, proxyPorts, denySubprocessExec, allowedExecBinary}` — **all structured canonical inputs needed to validate and compile the exact same SBPL in Swift; never raw SBPL** |
 | `fence.snapshots.create` | `{jobId, workDir, retentionDays?}` (`retentionDays`: safe int 1..365, default 30; **60s bounded timeout**) | `snapshot` (snapshot summary; mandatory before any writable launch; refuses overlapping active writers with `workspace-busy`) |
 | `fence.snapshots.finish` | `{jobId, status?: "completed" \| "interrupted"}` (default `"completed"`; **60s bounded timeout**) | `jobId`, `status`, `completedAt`, `changedDuringJob` (integer when `"completed"`, `null` when `"interrupted"`) |
-| `fence.snapshots.list` | `{limit?}` (safe int 1..200, default 50) | `status` (`ready` \| `missing`), `emptyMessage` (`"No recent jobs to undo yet."` when empty, else `null`), `snapshots` (bounded summaries), `truncated` |
-| `fence.snapshots.inspect` | `{jobId}` (**60s bounded timeout**) | `jobId`, `status`, `isActive`, `jobInterrupted`, `undoInterrupted`, `hasConflicts`, `conflictStateHash` (64-char hex SHA-256 of inspected project + conflict state), `conflicts` (up to 100 scrubbed `{path, change}` entries), `changesToRevert` (up to 100 scrubbed `{path, change}` entries showing every file Undo would touch), `changesToRevertCount`, `warning` (scrubbed string or `null`), `truncated` |
+| `fence.snapshots.list` | `{limit?, afterCursor?}` (`limit`: safe int 1..200, default 50; `afterCursor`: opaque keyset cursor from previous page's `nextCursor`) | `status` (`ready` \| `missing`), `emptyMessage` (`"No recent jobs to undo yet."` when empty, else `null`), `snapshots` (bounded summaries), `truncated`, `nextCursor?` (present when `truncated: true`) |
+| `fence.snapshots.inspect` | `{jobId, afterPath?, expectedConflictStateHash?, limit?}` (`limit`: safe int 1..200, default 100; `expectedConflictStateHash`: 64-char hex SHA-256, **required** whenever `afterPath` is supplied so paging stays bound to one inspected state; **60s bounded timeout**) | `jobId`, `status`, `isActive`, `jobInterrupted`, `undoInterrupted`, `hasConflicts`, `conflictStateHash` (64-char hex SHA-256 of inspected project + conflict state), `conflicts` (scrubbed `{path, change}` entries on this page), `changesToRevert` (scrubbed `{path, change}` entries on this page showing every file Undo would touch), `changesToRevertCount`, `warning` (scrubbed string or `null`), `truncated`, `nextAfterPath?` (present when `truncated: true`) |
 | `fence.snapshots.undo` | `{jobId, confirmConflictOverwrite?, expectedConflictStateHash?}` (`confirmConflictOverwrite`: boolean, default `false`; `expectedConflictStateHash`: 64-char hex SHA-256, **required** whenever `confirmConflictOverwrite: true`, and also honored on clean jobs when passed by the review sheet; **60s bounded timeout**) | On success: `{jobId, restoredCount, removedCount, verifiedByteForByte, recoveredFromInterruptedUndo, undoneAt}`. Refused with `workspace-busy` if `jobId` is still `status: "active"` (worker must stop and be marked `"interrupted"` first) or if another active job overlaps `workDir`. On post-job edit conflict, post-undo edit conflict, interrupted job (`jobInterrupted: true`), mid-restore interrupted Undo (`undoInterrupted: true`), or stale `expectedConflictStateHash` (`conflictStateChanged: true`): refused with `reason: "undo-conflict"` plus `{jobId, conflictStateHash, conflictStateChanged, jobInterrupted, undoInterrupted, conflicts, warning, truncated}` (up to 50 scrubbed conflicts) |
 | `fence.snapshots.prune` | `{retentionDays?}` (safe int 1..365, default 30; **60s bounded timeout**) | `removed` (scrubbed job IDs), `removedCount`, `kept`, `truncated` |
 | `fence.keys.list` | `{jobId}` | `jobId`, `keys` (sorted `[{keyName, enabled}]` — **key names only, never values**) |
@@ -318,7 +318,7 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
 
 ## The Shared Cases
 
-1. **[engine-helper-v3.json](engine-helper-v3.json)** holds **58 invented
+1. **[engine-helper-v3.json](engine-helper-v3.json)** holds **64 invented
    cases** run deterministically at fixed clock `2026-01-10T12:00:00.000Z`
    covering:
    - Missing stores (cases 1–5): `hello`, empty `decisions.inbox`, empty
@@ -337,9 +337,11 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
      refusal, canonical `unfenced-override` displaying full scrubbed folder
      path and real canonical SHA-256 digest, `upload` with `port: 18443` and a
      mismatched caller note proving `actionTarget` comes strictly from
-     validated `details`, and `upload` refusing `method: "CONNECT"` with
-     `invalid-payload`), `decisions.inbox` (3 pending cards with `fenceKind`,
-     `actionTarget`, and real `digest`), `decisions.status` (existing +
+     `actionTarget` comes strictly from validated `details`, and `upload`
+     refusing `method: "CONNECT"` with `invalid-payload`), `decisions.inbox`
+     (3 pending cards with `fenceKind`, `actionTarget`, and real `digest`, plus
+     keyset pagination emitting `nextCursor` and continuing with `afterCursor`),
+     `decisions.status` (existing +
      `decision-not-found` on unknown ID), `decisions.decide` (`defer` keeping
      pending, `approve` stamping `source: "person"`, `deny` stamping `source:
      "person"`, `defer` with `withdraw`), empty `decisions.inbox`, full
@@ -358,10 +360,13 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
      (`workspace-busy`), active-job Undo refusal (`workspace-busy`),
      `fence.snapshots.finish` (`status: "completed"` AND killed-worker `status:
      "interrupted"` + `fence.snapshots.inspect` reporting `jobInterrupted:
-     true`), `fence.snapshots.list`, `fence.snapshots.inspect`
+     true`), `fence.snapshots.list` (full list + keyset pagination emitting
+     `nextCursor` and continuing with `afterCursor`), `fence.snapshots.inspect`
      (`snapshot-not-found` on unknown job, post-job conflict with
-     `conflictStateHash` and `changesToRevert`, AND interrupted job with an
-     edited file showing non-empty `changesToRevert` before Undo),
+     `conflictStateHash` and `changesToRevert`, state-bound paging with `limit`,
+     `nextAfterPath`, `afterPath`, and `expectedConflictStateHash`, AND
+     interrupted job with an edited file showing non-empty `changesToRevert`
+     before Undo),
      `fence.snapshots.undo` (`undo-conflict` refusal, stale
      `expectedConflictStateHash` refusal with `conflictStateChanged: true`,
      confirmed byte-for-byte restore with matching `conflictStateHash` on a
@@ -381,7 +386,7 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
      `~/.tca/*` refusals) are covered by CONVO-CORE's `helper-v3-unit.mts` and
      `snapshot-test.mjs` suites.
    - Pinned SHA-256:
-     `17857760f70c8850814c5604348a831716751d54446722bcc36ff4b17a4faf4d`
+     `cb8941117ec2c5184f4c929fb5e003cc27567779d8be2a8e74610edac731e636`
      (identical to CONVO-CORE `tca/bridge/scripts/fixtures/engine-helper-v3.json`,
      verified by `tca/bridge/scripts/helper-vectors-v3.mts`).
 2. **[seatbelt-sbpl-v3.json](seatbelt-sbpl-v3.json)** holds **4 synthetic
