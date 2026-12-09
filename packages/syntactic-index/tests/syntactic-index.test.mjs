@@ -1905,6 +1905,14 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   const afterPre = detectFirstUseFlags('<pre>example</pre><p>We call it SR (Stage Right).</p>');
   assert.equal(afterPre.length, 1);
   assert.equal(afterPre[0].term, 'SR');
+  assert.deepEqual(detectFirstUseFlags('<p>Example: <code>SR (Stage Right)</code >.</p>'), []);
+  assert.deepEqual(
+    detectFirstUseFlags('<p>Use a backtick (`). Example: <code>echo `date` # SR (Stage Right)</code>.</p>'),
+    [],
+  );
+  const preThenIndentedP = detectFirstUseFlags('<pre>example</pre><p>\n    We call it SR (Stage Right).\n</p>');
+  assert.equal(preThenIndentedP.length, 1);
+  assert.equal(preThenIndentedP[0].term, 'SR');
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');
