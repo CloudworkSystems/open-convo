@@ -292,30 +292,36 @@ Verbs: `init`, `lookup`, `detect`, `capture`, `tune`, `remove`, `undo`,
 - Passes `now` via `--now <iso>` (defaulting to a fixed invented timestamp)
   so runs are deterministic and never depend on the host clock.
 - Serializes mutating runs with an exclusive lock file (`.si.lock`, mode
-  `0600`, created atomically with `O_CREAT | O_EXCL` / `wx` containing
-  `{"pid": <pid>, "token": "<uuid>", "at": "<now>"}`; on release in
-  `finally`, the owner verifies its `token` still matches before unlinking).
-  If `.si.lock` already exists, the driver checks its recorded `pid` and
-  `(dev, ino)` via `lstat`: if a live process holds it, the driver refuses
-  immediately with a plain busy message. If the recorded `pid` is no longer
-  running (`process.kill(pid, 0)` fails with `ESRCH`) or the lock file is
-  malformed, the driver reclaims it **without** risking deletion of a winning
-  writer's live lock by first acquiring a short-lived atomic reclaim guard
-  (`.si.lock.reclaim`, `O_CREAT | O_EXCL` / `wx`, mode `0600`, containing
-  `{"pid": <pid>, "token": "<uuid>"}`):
-  - If `.si.lock.reclaim` already exists (another process is reclaiming), the
-    driver refuses immediately as busy without touching `.si.lock` (if
-    `.si.lock.reclaim` itself belongs to a dead PID, `check` reports it and
-    tells the owner to remove `.si.lock.reclaim` after confirming no writer
-    is running).
+  `0600`, containing `{"pid": <pid>, "token": "<uuid>", "at": "<now>"}`).
+  To ensure `.si.lock` never appears empty on disk, the driver writes its
+  JSON payload to a unique `0600` temp file in the same folder first, links
+  it atomically to `.si.lock` via `link(2)` (failing with `EEXIST` if
+  `.si.lock` exists), and unlinks the temp file; on release in `finally`, the
+  owner verifies its `token` still matches before unlinking `.si.lock`. If
+  `.si.lock` already exists, the driver inspects its recorded `pid` and
+  `(dev, ino)` via `lstat`:
+  - Automatic reclaim runs **only** when `.si.lock` parses cleanly with a
+    valid positive integer `pid` that is confirmed dead (`process.kill(pid, 0)`
+    fails with `ESRCH`). If a live process holds the lock, or if `.si.lock`
+    is empty/malformed/unreadable, the driver refuses immediately with a plain
+    busy message (and `check` reports any malformed `.si.lock` for manual
+    removal after confirming no writer is running).
+  - To reclaim a confirmed-dead `.si.lock` without risking deletion of a
+    winning writer's live lock, the driver first acquires a short-lived atomic
+    reclaim guard (`.si.lock.reclaim`, mode `0600`, created the same
+    temp-file + `link(2)` way with `{"pid": <pid>, "token": "<uuid>"}`).
+  - If `.si.lock.reclaim` already exists, the driver refuses immediately as
+    busy without touching `.si.lock` (if `.si.lock.reclaim` belongs to a dead
+    PID or is malformed, `check` reports it and tells the owner to remove
+    `.si.lock.reclaim` after confirming no writer is running).
   - While exclusively holding `.si.lock.reclaim`, the driver re-checks
-    `lstat(".si.lock")` and contents to confirm `(dev, ino)` and the dead PID
-    are still identical to the snapshot it inspected; only then does it
-    unlink the stale `.si.lock`, atomically create its own `.si.lock` (`wx`),
-    and unlink `.si.lock.reclaim` in `finally`. If `.si.lock` changed
-    meanwhile (another writer already replaced it), the driver leaves the
-    winning writer's `.si.lock` untouched, releases `.si.lock.reclaim`, and
-    refuses as busy.
+    `lstat(".si.lock")` and parses `.si.lock` again to confirm `(dev, ino)`
+    and the confirmed-dead `pid` are still identical to the snapshot it
+    inspected; only then does it unlink the stale `.si.lock`, atomically link
+    its own `.si.lock`, and unlink `.si.lock.reclaim` in `finally`. If
+    `.si.lock` changed meanwhile (another writer already replaced it), the
+    driver leaves the winning writer's `.si.lock` untouched, releases
+    `.si.lock.reclaim`, and refuses as busy.
 - Commits mutations in write-ahead order inside the lock: writes the updated
   `.si-log.jsonl` (carrying the full `before` and `after` snapshots) via
   temporary file + atomic rename **first**, then writes `SYNTACTIC_INDEX.md`
