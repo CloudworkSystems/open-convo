@@ -1859,6 +1859,8 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   assert.deepEqual(detectFirstUseFlags('>> ```\n>> Q2Q (Cue-to-Cue rehearsal)\n>> ```'), []);
   assert.deepEqual(detectFirstUseFlags('> - ~~~text\n>   SR (Stage Right)\n>   ~~~'), []);
   assert.deepEqual(detectFirstUseFlags('10. > ~~~text\n    > SR (Stage Right)\n    > ~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('10. > ~~~text\n    >     ~~~\n    > SR (Stage Right)\n    > ~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('~~~\n    ~~~\nSR (Stage Right)\n~~~'), []);
   assert.deepEqual(detectFirstUseFlags('- ```\n  SR (Stage Right)\n  ```'), []);
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals

@@ -236,11 +236,11 @@ function publishLockViaLink(lockPath, payloadObj, label) {
   const tmpPath = join(dir, `.tmp-${label}-${process.pid}-${randomUUID()}`);
   const fd = openSync(tmpPath, 'wx', 0o600);
   try {
-    writeFileSync(fd, `${JSON.stringify(payloadObj)}\n`, 'utf8');
-  } finally {
-    closeSync(fd);
-  }
-  try {
+    try {
+      writeFileSync(fd, `${JSON.stringify(payloadObj)}\n`, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
     linkSync(tmpPath, lockPath);
     return true;
   } catch (err) {

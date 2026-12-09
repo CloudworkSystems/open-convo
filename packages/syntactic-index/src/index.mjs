@@ -600,6 +600,7 @@ function maskCodeAndUrls(text) {
   let activeFenceChar = null;
   let activeFenceLen = 0;
   let activeQuoteDepth = 0;
+  let activeContentIndent = 0;
   const stripQuotePrefix = (line, maxDepth) => {
     let rest = line;
     let depth = 0;
@@ -614,6 +615,7 @@ function maskCodeAndUrls(text) {
   const stripContainerPrefixes = (line) => {
     let rest = line;
     let quoteDepth = 0;
+    let listIndentAfterQuote = 0;
     let changed = true;
     while (changed) {
       changed = false;
@@ -621,16 +623,18 @@ function maskCodeAndUrls(text) {
       if (q) {
         rest = rest.slice(q[0].length);
         quoteDepth++;
+        listIndentAfterQuote = 0;
         changed = true;
         continue;
       }
       const li = rest.match(/^\s*(?:[-*+]|\d{1,9}[.)])\s+/);
       if (li) {
         rest = rest.slice(li[0].length);
+        listIndentAfterQuote += li[0].length;
         changed = true;
       }
     }
-    return { quoteDepth, rest };
+    return { quoteDepth, listIndentAfterQuote, rest };
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -640,26 +644,32 @@ function maskCodeAndUrls(text) {
         activeFenceChar = null;
         activeFenceLen = 0;
         activeQuoteDepth = 0;
+        activeContentIndent = 0;
       } else {
-        const closeRe = new RegExp(`^\\s*${activeFenceChar}{${activeFenceLen},}\\s*$`);
+        // CommonMark: a closing code fence may be indented at most 3 spaces past the container's content column.
+        const maxCloseIndent = activeContentIndent + 3;
+        const closeRe = new RegExp(`^ {0,${maxCloseIndent}}${activeFenceChar}{${activeFenceLen},}\\s*$`);
         lines[i] = ' '.repeat(line.length);
         if (closeRe.test(stripped.rest)) {
           activeFenceChar = null;
           activeFenceLen = 0;
           activeQuoteDepth = 0;
+          activeContentIndent = 0;
         }
         continue;
       }
     }
     const container = stripContainerPrefixes(line);
-    const open = container.rest.match(/^\s*(`{3,}|~{3,})/);
+    // CommonMark: an opening fence may be indented at most 3 spaces inside its container.
+    const open = container.rest.match(/^( {0,3})(`{3,}|~{3,})/);
     if (open) {
-      if (open[1][0] === '`' && container.rest.slice(open[0].length).includes('`')) {
+      if (open[2][0] === '`' && container.rest.slice(open[0].length).includes('`')) {
         continue;
       }
-      activeFenceChar = open[1][0];
-      activeFenceLen = open[1].length;
+      activeFenceChar = open[2][0];
+      activeFenceLen = open[2].length;
       activeQuoteDepth = container.quoteDepth;
+      activeContentIndent = container.listIndentAfterQuote;
       lines[i] = ' '.repeat(line.length);
     }
   }
