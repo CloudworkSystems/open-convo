@@ -552,10 +552,11 @@ export function lookupTerm(state, query, options = {}) {
   if (typeof query !== 'string' || query.trim() === '') {
     refuse('Lookup query must be a non-empty string.', 'invalid-input');
   }
-  const limit = options?.limit ?? DEFAULT_LOOKUP_LIMIT;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LOOKUP_LIMIT) {
-    refuse(`Lookup limit must be an integer between 1 and ${MAX_LOOKUP_LIMIT}.`, 'invalid-input');
+  const rawLimit = options?.limit ?? DEFAULT_LOOKUP_LIMIT;
+  if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) {
+    refuse('Lookup limit must be a positive integer.', 'invalid-input');
   }
+  const limit = Math.min(rawLimit, MAX_LOOKUP_LIMIT);
   const includeTentative = options?.includeTentative !== false;
   const normQuery = normalizeTerm(query);
 
@@ -593,26 +594,52 @@ export function lookupTerm(state, query, options = {}) {
 
 function maskCodeAndUrls(text) {
   let out = text;
-  // 1. Mask fenced code blocks (both ``` and ~~~ fences, preserving newlines so line indexing stays intact).
+  // 1. Mask fenced code blocks (``` and ~~~, including inside Markdown blockquotes like `> ~~~`),
+  // preserving exact character offsets and newlines.
   const lines = out.split('\n');
   let activeFenceChar = null;
   let activeFenceLen = 0;
+  let activeQuoteDepth = 0;
+  const stripQuotePrefix = (line, maxDepth) => {
+    let rest = line;
+    let depth = 0;
+    while (depth < maxDepth) {
+      const m = rest.match(/^\s{0,3}>\s?/);
+      if (!m) break;
+      rest = rest.slice(m[0].length);
+      depth++;
+    }
+    return { depth, rest };
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (activeFenceChar === null) {
-      const open = line.match(/^\s{0,3}(`{3,}|~{3,})/);
-      if (open) {
-        activeFenceChar = open[1][0];
-        activeFenceLen = open[1].length;
-        lines[i] = ' '.repeat(line.length);
-      }
-    } else {
-      const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
-      lines[i] = ' '.repeat(line.length);
-      if (closeRe.test(line)) {
+    if (activeFenceChar !== null) {
+      const stripped = stripQuotePrefix(line, activeQuoteDepth);
+      if (stripped.depth < activeQuoteDepth) {
         activeFenceChar = null;
         activeFenceLen = 0;
+        activeQuoteDepth = 0;
+      } else {
+        const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
+        lines[i] = ' '.repeat(line.length);
+        if (closeRe.test(stripped.rest)) {
+          activeFenceChar = null;
+          activeFenceLen = 0;
+          activeQuoteDepth = 0;
+        }
+        continue;
       }
+    }
+    const stripped = stripQuotePrefix(line, 16);
+    const open = stripped.rest.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (open) {
+      if (open[1][0] === '`' && stripped.rest.slice(open[0].length).includes('`')) {
+        continue;
+      }
+      activeFenceChar = open[1][0];
+      activeFenceLen = open[1].length;
+      activeQuoteDepth = stripped.depth;
+      lines[i] = ' '.repeat(line.length);
     }
   }
   out = lines.join('\n');
@@ -784,10 +811,10 @@ export function detectFirstUseFlags(text) {
   for (let li = 0; li < maskedLines.length; li++) {
     const mLine = maskedLines[li];
     const rLine = rawLines[li];
-    const explicitMatch = mLine.match(/^\s*index\s*:\s*(.+)$/i);
-    if (explicitMatch) {
-      // Require the raw line itself to start with unmasked `index:` and have no masked code/URLs in rhs.
-      if (!/^\s*index\s*:/i.test(rLine)) continue;
+    // Explicit `index:` form: only treat a line as an explicit directive when BOTH the raw
+    // line and masked line start with `index:` (so quoted code before `index:` falls through
+    // to normal inline parenthetical detection on the rest of the line).
+    if (/^\s*index\s*:/i.test(rLine) && /^\s*index\s*:\s*(.+)$/i.test(mLine)) {
       const colonIdx = rLine.indexOf(':');
       const rhs = colonIdx >= 0 ? rLine.slice(colonIdx + 1) : '';
       if (mLine.slice(colonIdx + 1) !== rhs) continue;

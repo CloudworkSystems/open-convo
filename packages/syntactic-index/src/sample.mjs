@@ -154,9 +154,20 @@ function atomicWriteFile(filePath, content, fileLabel, options = {}) {
   } finally {
     closeSync(fd);
   }
+  let backupPath = null;
+  let renamed = false;
   try {
     if (mode !== 0o600) chmodSync(tmpPath, mode);
     if (options.expectedBefore !== undefined) {
+      // Pin the current inode via a hard link before renaming so any concurrent in-place edit
+      // landing between the pre-check and renameSync is detected and atomically restored.
+      backupPath = join(dir, `.tmp-backup-${fileLabel}-${process.pid}-${randomUUID()}`);
+      try {
+        linkSync(filePath, backupPath);
+      } catch (err) {
+        backupPath = null;
+        if (err?.code !== 'ENOENT') throw err;
+      }
       let current;
       try {
         current = readFileSync(filePath, 'utf8');
@@ -170,14 +181,46 @@ function atomicWriteFile(filePath, content, fileLabel, options = {}) {
         );
       }
     }
+    if (typeof options.afterPreRenameCheck === 'function') {
+      options.afterPreRenameCheck({ filePath, backupPath });
+    }
     renameSync(tmpPath, filePath);
+    renamed = true;
+    if (backupPath !== null && options.expectedBefore !== undefined) {
+      let postBackup = null;
+      try {
+        postBackup = readFileSync(backupPath, 'utf8');
+      } catch {
+        postBackup = null;
+      }
+      if (postBackup !== options.expectedBefore) {
+        // An in-place concurrent edit modified the pinned inode right as renameSync ran:
+        // atomically restore the edited inode and refuse the save so the log rolls back.
+        renameSync(backupPath, filePath);
+        backupPath = null;
+        throw new SyntacticIndexError(
+          `${fileLabel} changed while saving. Your manual edit was kept; run check to inspect the log.`,
+          'concurrent-edit',
+        );
+      }
+    }
   } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      /* best effort */
+    if (!renamed) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        /* best effort */
+      }
     }
     throw err;
+  } finally {
+    if (backupPath !== null) {
+      try {
+        unlinkSync(backupPath);
+      } catch {
+        /* best effort */
+      }
+    }
   }
 }
 
@@ -775,7 +818,7 @@ export function runSampleCommand(argv, hooks = {}) {
 
   assertSampleMarker(absDir);
 
-  if (verb === 'check') {
+  const loadConsistentSnapshot = () => {
     const checkLocks = () => {
       const lockInfo = inspectLockFile(join(absDir, LOCK_FILE), LOCK_FILE);
       if (lockInfo.exists && lockInfo.malformed) {
@@ -786,7 +829,7 @@ export function runSampleCommand(argv, hooks = {}) {
       }
       if (lockInfo.exists && lockInfo.pidState === 'alive') {
         throw new SyntacticIndexError(
-          'A Syntactic Index save is currently in progress. Wait a moment and run check again.',
+          'A Syntactic Index save is currently in progress. Wait a moment and try again.',
           'lock-busy',
         );
       }
@@ -799,13 +842,14 @@ export function runSampleCommand(argv, hooks = {}) {
       }
       if (reclaimInfo.exists && reclaimInfo.pidState === 'alive') {
         throw new SyntacticIndexError(
-          'A Syntactic Index lock recovery is currently in progress. Wait a moment and run check again.',
+          'A Syntactic Index lock recovery is currently in progress. Wait a moment and try again.',
           'lock-busy',
         );
       }
     };
 
-    // Read a consistent snapshot across log + index so a save finishing mid-check is never misreported as interrupted.
+    // Read a consistent snapshot across log + index so a save running or finishing mid-read
+    // is never misreported as an interrupted write.
     for (let attempt = 0; attempt < 2; attempt++) {
       checkLocks();
       const logPath = join(absDir, LOG_FILE);
@@ -828,25 +872,34 @@ export function runSampleCommand(argv, hooks = {}) {
       if (logBefore !== logAfter || mdBefore !== mdAfter) {
         if (attempt === 0) continue;
         throw new SyntacticIndexError(
-          'A Syntactic Index save is currently in progress. Wait a moment and run check again.',
+          'A Syntactic Index save is currently in progress. Wait a moment and try again.',
           'lock-busy',
         );
       }
       if (loadErr) throw loadErr;
-      const result = {
-        ok: true,
-        verb: 'check',
-        revision: resultState.revision,
-        entries: resultState.entries.length,
-      };
-      return jsonOut
-        ? JSON.stringify(result, null, 2)
-        : `Syntactic Index and log match (${resultState.entries.length} entries, revision ${resultState.revision}).`;
+      return resultState;
     }
+    throw new SyntacticIndexError(
+      'A Syntactic Index save is currently in progress. Wait a moment and try again.',
+      'lock-busy',
+    );
+  };
+
+  if (verb === 'check') {
+    const resultState = loadConsistentSnapshot();
+    const result = {
+      ok: true,
+      verb: 'check',
+      revision: resultState.revision,
+      entries: resultState.entries.length,
+    };
+    return jsonOut
+      ? JSON.stringify(result, null, 2)
+      : `Syntactic Index and log match (${resultState.entries.length} entries, revision ${resultState.revision}).`;
   }
 
   if (verb === 'lookup') {
-    const { state } = loadCheckedState(absDir);
+    const state = loadConsistentSnapshot();
     if (state.entries.length === 0) {
       const msg = 'No terms in the Syntactic Index yet. Add one with capture or a first-use flag.';
       return jsonOut ? JSON.stringify({ status: 'empty', message: msg, matches: [] }, null, 2) : msg;
@@ -870,7 +923,7 @@ export function runSampleCommand(argv, hooks = {}) {
   }
 
   if (verb === 'digest') {
-    const { state } = loadCheckedState(absDir);
+    const state = loadConsistentSnapshot();
     if (state.entries.length === 0) {
       const msg = 'No terms in the Syntactic Index yet. Add one with capture or a first-use flag.';
       return jsonOut ? JSON.stringify({ status: 'empty', message: msg }, null, 2) : msg;
@@ -974,7 +1027,10 @@ export function runSampleCommand(argv, hooks = {}) {
         hooks.afterLogWrite({ logPath, indexPath });
       }
       try {
-        atomicWriteFile(indexPath, applied.markdown, INDEX_FILE, { expectedBefore: initialMd });
+        atomicWriteFile(indexPath, applied.markdown, INDEX_FILE, {
+          expectedBefore: initialMd,
+          afterPreRenameCheck: hooks.afterPreRenameCheck,
+        });
       } catch (err) {
         // If a concurrent manual edit was detected before renaming SYNTACTIC_INDEX.md,
         // roll back the uncommitted log record so the rejected save leaves the log consistent.

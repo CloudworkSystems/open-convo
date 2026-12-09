@@ -1850,3 +1850,76 @@ test('Regressions round 6: legacy secret opId refused without echo, quoted index
     assert.equal(ok.state.entries[0].category, catId);
   }
 });
+
+test('Regressions round 7: post-check in-place edit restored, quoted fenced code skipped, false index: falls through, lookup/digest lock-busy during write, lookup limit clamped at 50', () => {
+  // F7: fenced code blocks inside Markdown blockquotes are masked
+  assert.deepEqual(detectFirstUseFlags('> ~~~\n> SR (Stage Right)\n> ~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('>> ```\n>> Q2Q (Cue-to-Cue rehearsal)\n>> ```'), []);
+
+  // F8: quoted code before `index:` falls through to detect genuine inline parenthetical on same line
+  const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');
+  assert.equal(fall.length, 1);
+  assert.equal(fall[0].term, 'SR');
+  assert.equal(fall[0].definition, 'Stage Right');
+
+  // F10: lookupTerm caps limit > 50 to 50 instead of throwing
+  let st = emptyState({ lastUpdated: '2026-10-15' });
+  st = applyOperation(st, {
+    opId: 'lim-1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'SR', definition: 'Stage Right', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  const clamped = lookupTerm(st, 'SR', { limit: 75 });
+  assert.equal(clamped.status, 'found');
+  assert.equal(clamped.matches.length, 1);
+
+  const base = makeTempDir('si-reg7-');
+  try {
+    const dir = join(base, 'sample');
+    mkdirSync(dir);
+    runSampleCommand(['--dir', dir, 'init', '--now', NOW]);
+
+    // F9: lookup and digest during an active save report lock-busy (never interrupted-write)
+    const duringCodes = [];
+    runSampleCommand(
+      ['--dir', dir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW],
+      {
+        afterLogWrite() {
+          for (const argv of [
+            ['--dir', dir, 'lookup', '--query', 'SR'],
+            ['--dir', dir, 'digest'],
+          ]) {
+            try {
+              runSampleCommand(argv);
+            } catch (err) {
+              duringCodes.push(err.code);
+            }
+          }
+        },
+      },
+    );
+    assert.deepEqual(duringCodes, ['lock-busy', 'lock-busy']);
+    assert.match(runSampleCommand(['--dir', dir, 'check']), /match \(1 entries, revision 1\)/);
+
+    // F6: an in-place manual edit landing AFTER the pre-rename check is caught via hard-link backup,
+    // restored atomically, and the log is rolled back
+    const idxPath = join(dir, INDEX_FILE);
+    const logBefore = readFileSync(join(dir, LOG_FILE), 'utf8');
+    assert.throws(
+      () =>
+        runSampleCommand(
+          ['--dir', dir, 'capture', '--term', 'SL', '--definition', 'Stage Left', '--now', NOW],
+          {
+            afterPreRenameCheck() {
+              // Simulate an in-place editor write modifying the existing inode right before renameSync
+              writeFileSync(idxPath, `${readFileSync(idxPath, 'utf8')}Manual note\n`);
+            },
+          },
+        ),
+      (err) => err.code === 'concurrent-edit',
+    );
+    assert.ok(readFileSync(idxPath, 'utf8').includes('Manual note'));
+    assert.equal(readFileSync(join(dir, LOG_FILE), 'utf8'), logBefore);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
