@@ -1240,6 +1240,28 @@ struct FencedAgentWiringTests {
         #expect(compiledSBPL.contains("(subpath \"\(canonicalCliRoot)\")"))
         #expect(compiledSBPL.contains("(subpath \"\(canonicalNodeRoot)\")"))
 
+        // Codex P2 regression: symlinked workerBinary + allowedExecBinary with denySubprocessExec: true
+        // canonicalizes both consistently so FencedAgentCommandLineRule.isPinned succeeds!
+        let cliLink = brewBin.appendingPathComponent("fakecli")
+        try FileManager.default.createSymbolicLink(atPath: cliLink.path, withDestinationPath: cliExec.path)
+        let lockedOutcome = try await launcher.run(
+            FencedAgentJobRequest(
+                jobId: "job-locked-symlink",
+                workerKind: .simulatedTestWorker,
+                workerBinary: cliLink.path,
+                workDir: workDir.path,
+                network: "proxy",
+                proxyPorts: [18080],
+                denySubprocessExec: true,
+                allowedExecBinary: cliLink.path
+            ),
+            inheritedEnvironment: ["PATH=\(brewBin.path):/usr/bin:/bin"]
+        )
+        #expect(lockedOutcome.snapshotStatus == "completed")
+        let lockedSBPL = try #require(spawner.recordedSpecs.last?.compiledSBPL)
+        let canonicalCliExec = try #require(FencedPathCanonicalizer.resolveCanonical(cliExec.path))
+        #expect(lockedSBPL.contains("(literal \"\(canonicalCliExec)\")"))
+
         // Worker PATH contains narrow Cellar node bin (never broad /opt/homebrew/bin)
         let pathEntry = try #require(spec.environment.first(where: { $0.hasPrefix("PATH=") }))
         #expect(pathEntry == "PATH=\(canonicalNodeBin):/usr/bin:/bin:/usr/sbin:/sbin")

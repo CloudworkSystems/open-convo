@@ -1872,6 +1872,11 @@ public actor FencedAgentLauncher {
 
         var finalized = planned
         finalized.runtimeDirs = mergedRuntimeDirs
+        // Canonicalize `allowedExecBinary` consistently with `execWorkerBinary` so symlinked
+        // Homebrew binaries (e.g. `/opt/homebrew/bin/codex`) match `FencedAgentCommandLineRule.isPinned`.
+        finalized.allowedExecBinary = planned.allowedExecBinary.map {
+            FencedPathCanonicalizer.resolveCanonical($0) ?? $0
+        }
         return finalized
     }
 }
