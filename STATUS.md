@@ -92,10 +92,16 @@ chats only). Scope:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 - Engine join, slice 4 (one front door — fenced agents and unified Decision
-  Inbox): engine phases A1 to A6 are built and verified in CONVO-CORE
-  (`b566502`); app-side PR 1 proposes the plan, Contract v3, 58 pinned shared
-  Contract v3 vectors, and 4 pinned Seatbelt SBPL parity vectors (docs-only;
-  no code or `CODEOWNERS` paths touched; real app unchanged). Plan:
+  Inbox): built in True Convo Test only (the real app is unchanged). Engine
+  phases A1 to A6 are merged in CONVO-CORE (`e3ab6b6`); app-side PRs 1 to 4
+  are wired (#361 plan, Contract v3, 64 pinned shared vectors and 4 Seatbelt
+  SBPL parity vectors; #362 Contract v3 Swift client and isolated settings
+  guards; #363 native AppKit Decision Inbox and Fence Inspector; #364
+  consolidated `CODEOWNERS` supervisor, Swift SBPL verifier, Mach-O Homebrew
+  dylib resolver, dead-PID/PGID crash recovery, spend gate, and `EngineJoin`
+  wiring; PR 4 switches on the native **Decisions…** button and live Decision
+  Inbox bridge in True Convo Test only). Waiting on the owner's trial against
+  an isolated invented workspace and local mock vendor server. Plan:
   [docs/plans/engine-join-fence.md](docs/plans/engine-join-fence.md),
   contract: [docs/engine-helper-contract-v3.md](docs/engine-helper-contract-v3.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).

@@ -2,13 +2,14 @@ import Foundation
 
 // Native AppKit Decision Inbox, Fence Inspector, and 30-day APFS Undo model,
 // protocol, plain-English wording, and non-repeat keyboard batch triage guard
-// (docs/plans/engine-join-fence.md, pull request 3).
+// (docs/plans/engine-join-fence.md, PR 3 & PR 4).
 //
-// INACTIVE: the Desk window does not open this window until pull request 4,
-// in True Convo Test only. This module knows nothing of EngineHelperClient,
-// web content, or secrets: it sees plain values and keeps all human-only
-// permission decisions, Undo restores, and key-name toggles strictly inside
-// native AppKit and completely out of DeskHostProtocol and WebView JavaScript.
+// Opened from the Desk window's engine status line in True Convo Test only;
+// the real app never constructs `EngineJoin` and never shows this button or
+// window. This module knows nothing of EngineHelperClient, web content, or
+// secrets: it sees plain values and keeps all human-only permission decisions,
+// Undo restores, and key-name toggles strictly inside native AppKit and
+// completely out of DeskHostProtocol and WebView JavaScript.
 
 public enum DeskDecisionInboxTab: Int, CaseIterable, Equatable, Sendable {
     case pending = 0
@@ -522,6 +523,7 @@ public protocol DeskDecisionInboxProviding: AnyObject {
 // MARK: - Plain-English Wording
 
 public enum DeskDecisionInboxWording {
+    public static let openButton = "Decisions…"
     public static let windowTitle = "Decision Inbox"
     public static let refreshButton = "Refresh"
     public static let retryButton = "Retry"
