@@ -592,14 +592,66 @@ export function lookupTerm(state, query, options = {}) {
   };
 }
 
+function maskInlineCodeSpans(blockText) {
+  // Mask CommonMark inline code spans (1+ backticks, including multi-line spans within one block),
+  // preserving exact character offsets and newlines. Skip backslash-escaped literal backticks.
+  let maskedCode = '';
+  let i = 0;
+  while (i < blockText.length) {
+    if (blockText[i] === '`') {
+      let bs = 0;
+      while (i - 1 - bs >= 0 && blockText[i - 1 - bs] === '\\') bs++;
+      if (bs % 2 === 1) {
+        maskedCode += '`';
+        i++;
+        continue;
+      }
+      let tickLen = 0;
+      while (i + tickLen < blockText.length && blockText[i + tickLen] === '`') tickLen++;
+      let j = i + tickLen;
+      let closeIdx = -1;
+      while (j < blockText.length) {
+        if (blockText[j] === '`') {
+          let run = 0;
+          while (j + run < blockText.length && blockText[j + run] === '`') run++;
+          if (run === tickLen) {
+            closeIdx = j + run;
+            break;
+          }
+          j += run;
+        } else {
+          j++;
+        }
+      }
+      if (closeIdx !== -1) {
+        maskedCode += blockText.slice(i, closeIdx).replace(/[^\n]/g, ' ');
+        i = closeIdx;
+      } else {
+        maskedCode += blockText.slice(i, i + tickLen);
+        i += tickLen;
+      }
+    } else {
+      maskedCode += blockText[i];
+      i++;
+    }
+  }
+  return maskedCode;
+}
+
 function maskCodeAndUrls(text) {
-  let out = text;
-  // 1. Mask fenced code blocks (``` and ~~~) with CommonMark 0.31.2 container-block tracking
-  // (blockquotes, ordered/unordered lists, blank lines, and 4-column tab stops), preserving
-  // exact character offsets and newlines.
-  const lines = out.split('\n');
+  // 1. Mask fenced and indented code blocks using CommonMark 0.31.2 container-block tracking
+  // (blockquotes, ordered/unordered lists, lazy paragraph continuations, thematic breaks,
+  // blank lines, and 4-column tab stops) and assign each line a blockId so inline code spans
+  // never pair across block boundaries. Preserves exact character offsets and newlines.
+  const lines = text.split('\n');
+  const lineBlockIds = new Array(lines.length).fill(0);
   let containers = []; // elements: { type: 'blockquote' } | { type: 'list', indent: number }
   let activeFence = null; // null | { char: string, len: number, depth: number }
+  let inParagraph = false;
+  let currentBlockId = 0;
+
+  const isThematicBreak = (s) => /^(\*[ \t]*){3,}$|^(-[ \t]*){3,}$|^(_[ \t]*){3,}$/.test(s);
+  const isAtxHeading = (s) => /^#{1,6}(?:[ \t]|$)/.test(s);
 
   const measureIndent = (line, cur) => {
     let cols = cur.pending;
@@ -654,6 +706,26 @@ function maskCodeAndUrls(text) {
 
   const isBlankFrom = (line, cur) => measureIndent(line, cur).nextIdx === line.length;
 
+  const canInterruptParagraph = (line, cur) => {
+    const ind = measureIndent(line, cur);
+    if (ind.nextIdx >= line.length) return true;
+    if (ind.cols > 3) return false;
+    const rest = line.slice(ind.nextIdx);
+    if (rest[0] === '>') return true;
+    if (isThematicBreak(rest) || isAtxHeading(rest)) return true;
+    const open = rest.match(/^(`{3,}|~{3,})(.*)$/);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) return true;
+    const lm = rest.match(/^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/);
+    if (lm) {
+      const afterM = { idx: ind.nextIdx + lm[1].length, col: ind.nextCol + lm[1].length, pending: 0 };
+      const nonEmpty = !isBlankFrom(line, afterM);
+      if (!nonEmpty) return false;
+      if (/^\d/.test(lm[1])) return /^1[.)]$/.test(lm[1]);
+      return true;
+    }
+    return false;
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const cur = { idx: 0, col: 0, pending: 0 };
@@ -668,7 +740,6 @@ function maskCodeAndUrls(text) {
           cur.pending = 0;
           cur.idx = ind.nextIdx + 1;
           cur.col = ind.nextCol + 1;
-          // Optional single space (or 1 column of a tab) following `>`.
           if (cur.idx < line.length && (line[cur.idx] === ' ' || line[cur.idx] === '\t')) {
             consumeCols(line, cur, 1);
           }
@@ -676,7 +747,6 @@ function maskCodeAndUrls(text) {
         }
         break;
       }
-      // List item container: stays open across blank lines or lines indented >= c.indent columns.
       if (ind.nextIdx === line.length) {
         cur.pending = 0;
         cur.idx = line.length;
@@ -690,17 +760,33 @@ function maskCodeAndUrls(text) {
       break;
     }
 
+    // CommonMark lazy continuation: an unindented prose line continuing an open paragraph
+    // keeps its enclosing containers open without starting a new block.
+    if (
+      matched < containers.length &&
+      activeFence === null &&
+      inParagraph &&
+      !isBlankFrom(line, cur) &&
+      !canInterruptParagraph(line, cur)
+    ) {
+      lineBlockIds[i] = currentBlockId;
+      continue;
+    }
+
     // Close any containers that did not match on this line (and any fence opened inside them).
     if (matched < containers.length) {
       containers = containers.slice(0, matched);
       if (activeFence !== null && activeFence.depth > matched) {
         activeFence = null;
       }
+      inParagraph = false;
+      currentBlockId += 1;
     }
 
     if (activeFence !== null) {
       const ind = measureIndent(line, cur);
       lines[i] = ' '.repeat(line.length);
+      lineBlockIds[i] = ++currentBlockId;
       if (ind.cols <= 3 && ind.nextIdx < line.length) {
         const rest = line.slice(ind.nextIdx);
         const closeRe = new RegExp(`^${activeFence.char}{${activeFence.len},}[ \\t]*$`);
@@ -711,11 +797,19 @@ function maskCodeAndUrls(text) {
       continue;
     }
 
+    if (isBlankFrom(line, cur)) {
+      inParagraph = false;
+      lineBlockIds[i] = ++currentBlockId;
+      continue;
+    }
+
     // Open any new nested containers (blockquotes / list items) on this line.
+    let openedContainer = false;
     while (!isBlankFrom(line, cur)) {
       const ind = measureIndent(line, cur);
       if (ind.cols > 3 || ind.nextIdx >= line.length) break;
       const rest = line.slice(ind.nextIdx);
+      if (isThematicBreak(rest)) break;
       if (rest[0] === '>') {
         cur.pending = 0;
         cur.idx = ind.nextIdx + 1;
@@ -724,6 +818,8 @@ function maskCodeAndUrls(text) {
           consumeCols(line, cur, 1);
         }
         containers.push({ type: 'blockquote' });
+        inParagraph = false;
+        openedContainer = true;
         continue;
       }
       const listMatch = rest.match(/^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/);
@@ -731,7 +827,10 @@ function maskCodeAndUrls(text) {
         const markerLen = listMatch[1].length;
         const afterMarker = { idx: ind.nextIdx + markerLen, col: ind.nextCol + markerLen, pending: 0 };
         const ws = measureIndent(line, afterMarker);
-        // CommonMark §5.2: 1..4 spaces after marker sets content column; blank or >= 5 spaces uses marker + 1.
+        // CommonMark §5.2: an empty item or an ordered item starting != 1 cannot interrupt a paragraph.
+        if (inParagraph && (ws.nextIdx === line.length || (/^\d/.test(listMatch[1]) && !/^1[.)]$/.test(listMatch[1])))) {
+          break;
+        }
         const padCols = ws.nextIdx === line.length || ws.cols > 4 ? 1 : Math.max(ws.cols, 1);
         const contentIndent = ind.cols + markerLen + padCols;
         cur.pending = 0;
@@ -741,68 +840,72 @@ function maskCodeAndUrls(text) {
           consumeCols(line, cur, padCols);
         }
         containers.push({ type: 'list', indent: contentIndent });
+        inParagraph = false;
+        openedContainer = true;
         continue;
       }
       break;
     }
 
-    // Check for an opening code fence at the current container depth (0..3 leading cols).
+    if (openedContainer) {
+      currentBlockId += 1;
+    }
+
     const ind = measureIndent(line, cur);
-    if (ind.cols <= 3 && ind.nextIdx < line.length) {
-      const rest = line.slice(ind.nextIdx);
+    if (ind.nextIdx >= line.length) {
+      inParagraph = false;
+      lineBlockIds[i] = ++currentBlockId;
+      continue;
+    }
+
+    // CommonMark §4.4: 4+ columns of indentation outside a paragraph is an indented code block.
+    if (!inParagraph && ind.cols >= 4) {
+      lines[i] = ' '.repeat(line.length);
+      lineBlockIds[i] = ++currentBlockId;
+      continue;
+    }
+
+    const rest = line.slice(ind.nextIdx);
+    // CommonMark §4.5: opening code fence (0..3 leading cols).
+    if (ind.cols <= 3) {
       const open = rest.match(/^(`{3,}|~{3,})(.*)$/);
       if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
         activeFence = { char: open[1][0], len: open[1].length, depth: containers.length };
+        inParagraph = false;
         lines[i] = ' '.repeat(line.length);
-      }
-    }
-  }
-  out = lines.join('\n');
-
-  // 2. Mask CommonMark inline code spans (1+ backticks, including multi-line spans), preserving newlines.
-  // Skip backslash-escaped literal backticks (odd number of preceding backslashes).
-  let maskedCode = '';
-  let i = 0;
-  while (i < out.length) {
-    if (out[i] === '`') {
-      let bs = 0;
-      while (i - 1 - bs >= 0 && out[i - 1 - bs] === '\\') bs++;
-      if (bs % 2 === 1) {
-        maskedCode += '`';
-        i++;
+        lineBlockIds[i] = ++currentBlockId;
         continue;
       }
-      let tickLen = 0;
-      while (i + tickLen < out.length && out[i + tickLen] === '`') tickLen++;
-      // Find matching closing run of exact length `tickLen`.
-      let j = i + tickLen;
-      let closeIdx = -1;
-      while (j < out.length) {
-        if (out[j] === '`') {
-          let run = 0;
-          while (j + run < out.length && out[j + run] === '`') run++;
-          if (run === tickLen) {
-            closeIdx = j + run;
-            break;
-          }
-          j += run;
-        } else {
-          j++;
-        }
+      if (isThematicBreak(rest) || isAtxHeading(rest)) {
+        inParagraph = false;
+        lineBlockIds[i] = ++currentBlockId;
+        continue;
       }
-      if (closeIdx !== -1) {
-        maskedCode += out.slice(i, closeIdx).replace(/[^\n]/g, ' ');
-        i = closeIdx;
-      } else {
-        maskedCode += out.slice(i, i + tickLen);
-        i += tickLen;
-      }
-    } else {
-      maskedCode += out[i];
-      i++;
     }
+
+    if (!inParagraph) {
+      currentBlockId += 1;
+      inParagraph = true;
+    }
+    lineBlockIds[i] = currentBlockId;
   }
-  out = maskedCode;
+
+  // 2. Mask inline code spans independently within each contiguous block so an unmatched
+  // backtick in one list item/paragraph can never pair with a backtick in another block.
+  const maskedLines = new Array(lines.length);
+  let segStart = 0;
+  while (segStart < lines.length) {
+    let segEnd = segStart + 1;
+    while (segEnd < lines.length && lineBlockIds[segEnd] === lineBlockIds[segStart]) {
+      segEnd += 1;
+    }
+    const blockMasked = maskInlineCodeSpans(lines.slice(segStart, segEnd).join('\n')).split('\n');
+    for (let k = 0; k < blockMasked.length; k++) {
+      maskedLines[segStart + k] = blockMasked[k];
+    }
+    segStart = segEnd;
+  }
+  let out = maskedLines.join('\n');
 
   // 3. Mask URLs and URI schemes (http, https, file, mailto, etc.) while preserving exact offsets.
   out = out.replace(/\b(?:[a-z][a-z0-9+.-]{1,15}:\/\/|mailto:)\S+/gi, (m) => ' '.repeat(m.length));

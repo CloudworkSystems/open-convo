@@ -1868,6 +1868,18 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   const tabClose = detectFirstUseFlags('- ~~~\n  sample\n\t~~~\n  SR (Stage Right)');
   assert.equal(tabClose.length, 1);
   assert.equal(tabClose[0].term, 'SR');
+  // Lazy list paragraph continuation, thematic break / non-1 ordered list not opening fake list, indented code block, block-scoped inline code
+  assert.deepEqual(
+    detectFirstUseFlags('10. Example\ncontinued here\n\n    ~~~text\n    SR (Stage Right)\n    ~~~'),
+    [],
+  );
+  assert.deepEqual(detectFirstUseFlags('* * *\n  ~~~\nSR (Stage Right)\n~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('Rehearsal notes\n2. Example\n   ~~~\nSR (Stage Right)\n~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('Sample:\n\n    SR (Stage Right)'), []);
+  assert.deepEqual(
+    detectFirstUseFlags('- Type a literal ` here.\n- Use `SR (Stage Right)` as the example.'),
+    [],
+  );
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');
