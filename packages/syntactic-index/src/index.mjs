@@ -185,21 +185,21 @@ function validateDefinition(rawDef, { allowNewlines = true, label = 'Definition'
 
 function validateCategory(category) {
   if (typeof category !== 'string' || !CATEGORY_BY_ID.has(category)) {
-    refuse(`Unknown Syntactic Index category "${String(category)}".`, 'invalid-input');
+    refuse('Unknown Syntactic Index category. Expected acronyms, terms, or conventions.', 'invalid-input');
   }
   return category;
 }
 
 function validateStatus(status) {
   if (typeof status !== 'string' || !VALID_STATUSES.has(status)) {
-    refuse(`Invalid entry status "${String(status)}". Expected active or tentative.`, 'invalid-input');
+    refuse('Invalid entry status. Expected active or tentative.', 'invalid-input');
   }
   return status;
 }
 
 function validateSource(source) {
   if (typeof source !== 'string' || !VALID_SOURCES.has(source)) {
-    refuse(`Invalid entry source "${String(source)}".`, 'invalid-input');
+    refuse('Invalid entry source.', 'invalid-input');
   }
   return source;
 }
@@ -252,6 +252,7 @@ function validateActor(actor, actorId) {
       'invalid-actor',
     );
   }
+  assertNoSecret(actorId);
   return { actor: 'agent', actorId };
 }
 
@@ -363,7 +364,7 @@ export function parseSyntacticIndex(markdown) {
     const heading = headingLine.slice(3).trim();
     const categoryId = CATEGORY_BY_HEADING.get(heading);
     if (!categoryId) {
-      refuse(`Unknown Syntactic Index section "${heading}" on line ${lineNum}.`, 'parse-error');
+      refuse(`Unknown Syntactic Index section on line ${lineNum}.`, 'parse-error');
     }
     if (seenSections.has(categoryId)) {
       refuse(`Duplicate Syntactic Index section "${heading}" on line ${lineNum}.`, 'parse-error');
@@ -420,7 +421,7 @@ export function parseSyntacticIndex(markdown) {
       });
       const normalizedTerm = normalizeTerm(term);
       if (seenTerms.has(normalizedTerm)) {
-        refuse(`Duplicate term "${term}" on line ${rowNum}.`, 'parse-error');
+        refuse(`Duplicate term on line ${rowNum}.`, 'parse-error');
       }
       seenTerms.add(normalizedTerm);
       if (entries.length >= MAX_ENTRIES) {
@@ -462,7 +463,7 @@ function validateState(state) {
     refuse('Syntactic Index state must be an object.', 'invalid-state');
   }
   if (state.schemaVersion !== SCHEMA_VERSION) {
-    refuse(`Unsupported Syntactic Index schemaVersion "${String(state.schemaVersion)}".`, 'invalid-state');
+    refuse('Unsupported Syntactic Index schemaVersion.', 'invalid-state');
   }
   if (!Number.isSafeInteger(state.revision) || state.revision < 0) {
     refuse('State revision must be a non-negative integer.', 'invalid-state');
@@ -508,7 +509,7 @@ export function renderSyntacticIndex(state, options = {}) {
   validateState(state);
   const sortMode = options?.sort ?? 'alpha';
   if (sortMode !== 'alpha' && sortMode !== 'preserve') {
-    refuse(`Unsupported sort mode "${String(sortMode)}".`, 'invalid-input');
+    refuse('Unsupported sort mode. Expected alpha or preserve.', 'invalid-input');
   }
 
   const byCategory = new Map(CATEGORIES.map((c) => [c.id, []]));
@@ -807,6 +808,12 @@ export function detectFirstUseFlags(text) {
     const re = /(^|[^\w/@.:-])([A-Za-z][A-Za-z0-9-]{1,119})\s+\(([^()\n]{5,1000})\)/g;
     let match;
     while ((match = re.exec(mLine)) !== null) {
+      const spanStart = match.index + match[1].length;
+      const spanEnd = match.index + match[0].length;
+      // Reject any parenthetical whose raw span contained masked inline code or URLs,
+      // so masked text is never silently dropped from a captured definition.
+      if (mLine.slice(spanStart, spanEnd) !== rLine.slice(spanStart, spanEnd)) continue;
+
       const term = match[2];
       const rawExpansion = match[3];
       const expansion = normalizeWhitespace(rawExpansion);
@@ -851,8 +858,9 @@ export function applyOperation(state, operation) {
   if (typeof opId !== 'string' || opId.trim() === '' || CONTROL_CHAR_RE.test(opId)) {
     refuse('Operation requires a non-empty opId without control characters.', 'invalid-input');
   }
+  assertNoSecret(opId);
   if (state.log.some((entry) => entry.opId === opId)) {
-    refuse(`Operation id "${opId}" already exists in the log.`, 'duplicate-op');
+    refuse('Operation id already exists in the log.', 'duplicate-op');
   }
   validateIsoTimestamp(now, 'now');
   const caller = validateActor(actor, actorId);
@@ -952,7 +960,7 @@ export function applyOperation(state, operation) {
     const lookupKey = normalizeTerm(validateTerm(operation.term, 'Term'));
     const idx = next.entries.findIndex((e) => e.normalizedTerm === lookupKey);
     if (idx === -1) {
-      refuse(`Term "${operation.term}" was not found in the Syntactic Index.`, 'term-not-found');
+      refuse('That term was not found in the Syntactic Index.', 'term-not-found');
     }
     const existing = next.entries[idx];
     const nextTerm =
@@ -983,7 +991,7 @@ export function applyOperation(state, operation) {
       nextNorm !== existing.normalizedTerm &&
       next.entries.some((e, i) => i !== idx && e.normalizedTerm === nextNorm)
     ) {
-      refuse(`Cannot rename to "${nextTerm}" because that term already exists.`, 'duplicate-term');
+      refuse('Cannot rename because that target term already exists.', 'duplicate-term');
     }
 
     const updated = {
@@ -1039,7 +1047,7 @@ export function applyOperation(state, operation) {
     const lookupKey = normalizeTerm(validateTerm(operation.term, 'Term'));
     const idx = next.entries.findIndex((e) => e.normalizedTerm === lookupKey);
     if (idx === -1) {
-      refuse(`Term "${operation.term}" was not found in the Syntactic Index.`, 'term-not-found');
+      refuse('That term was not found in the Syntactic Index.', 'term-not-found');
     }
     const removed = next.entries[idx];
     const beforeTermsBefore = next.entries.slice(0, idx).map((e) => e.normalizedTerm);
@@ -1085,7 +1093,7 @@ export function applyOperation(state, operation) {
     }
     const targetIdx = next.log.findIndex((r) => r.opId === targetOpId);
     if (targetIdx === -1) {
-      refuse(`Operation "${targetOpId}" was not found in the log.`, 'op-not-found');
+      refuse('Target operation was not found in the log.', 'op-not-found');
     }
     const target = next.log[targetIdx];
     if (target.kind === 'undo' || !MUTATING_KINDS.has(target.kind)) {
@@ -1153,117 +1161,7 @@ export function applyOperation(state, operation) {
       if (next.entries.length >= MAX_ENTRIES) {
         refuse(`Syntactic Index has reached the ${MAX_ENTRIES}-entry limit.`, 'size-limit');
       }
-      const restoredKey = target.before.normalizedTerm;
-      const targetIdx = next.log.indexOf(target);
-      // Compute active creation index for every log-captured entry currently alive
-      // (plus the entry being restored by `target`). Pre-log parsed entries are absent
-      // from `captureIdx` and strictly predate all log-captured entries.
-      const captureIdx = new Map();
-      for (let i = 0; i < next.log.length; i++) {
-        const rec = next.log[i];
-        if (rec.kind === 'capture' && rec.undoneBy === null && rec.after) {
-          captureIdx.set(rec.after.normalizedTerm, i);
-        } else if (rec.kind === 'tune' && rec.undoneBy === null && rec.before && rec.after) {
-          if (captureIdx.has(rec.before.normalizedTerm)) {
-            const c = captureIdx.get(rec.before.normalizedTerm);
-            captureIdx.delete(rec.before.normalizedTerm);
-            captureIdx.set(rec.after.normalizedTerm, c);
-          } else {
-            captureIdx.delete(rec.after.normalizedTerm);
-          }
-        } else if (rec.kind === 'remove' && rec.undoneBy === null && rec !== target && rec.before) {
-          captureIdx.delete(rec.before.normalizedTerm);
-        }
-      }
-
-      const restoredCap = captureIdx.get(restoredKey);
-      const beforeSet = new Set();
-      const afterSet = new Set();
-
-      if (restoredCap === undefined) {
-        for (const k of target.beforeTermsBefore ?? []) beforeSet.add(k);
-        for (const k of target.beforeTermsAfter ?? []) afterSet.add(k);
-        // Project target's pre-log neighbor keys forward across subsequent removes and renames.
-        for (let i = targetIdx + 1; i < next.log.length; i++) {
-          const rec = next.log[i];
-          if (rec.undoneBy !== null) continue;
-          if (rec.kind === 'remove' && rec.before) {
-            beforeSet.delete(rec.before.normalizedTerm);
-            afterSet.delete(rec.before.normalizedTerm);
-          } else if (rec.kind === 'tune' && rec.before && rec.after) {
-            const oldK = rec.before.normalizedTerm;
-            const newK = rec.after.normalizedTerm;
-            if (oldK !== newK) {
-              if (beforeSet.has(oldK)) {
-                beforeSet.delete(oldK);
-                beforeSet.add(newK);
-              }
-              if (afterSet.has(oldK)) {
-                afterSet.delete(oldK);
-                afterSet.add(newK);
-              }
-            }
-          }
-        }
-        // Reciprocal constraints from earlier undone removes of other still-pre-log entries.
-        for (let i = 0; i < next.log.length; i++) {
-          const rec = next.log[i];
-          if (rec.kind !== 'remove' || rec.undoneBy === null || !rec.before) continue;
-          let otherCurr = rec.before.normalizedTerm;
-          let otherStillPreLog = true;
-          for (let j = i + 1; j < next.log.length; j++) {
-            const later = next.log[j];
-            if (later.undoneBy !== null) continue;
-            if (later.kind === 'remove' && later !== target && later.before?.normalizedTerm === otherCurr) {
-              otherStillPreLog = false;
-              break;
-            }
-            if (later.kind === 'tune' && later.before?.normalizedTerm === otherCurr && later.after) {
-              otherCurr = later.after.normalizedTerm;
-            }
-          }
-          if (!otherStillPreLog || otherCurr === restoredKey || captureIdx.has(otherCurr)) continue;
-          if (Array.isArray(rec.beforeTermsAfter) && rec.beforeTermsAfter.includes(restoredKey)) {
-            beforeSet.add(otherCurr);
-          }
-          if (Array.isArray(rec.beforeTermsBefore) && rec.beforeTermsBefore.includes(restoredKey)) {
-            afterSet.add(otherCurr);
-          }
-        }
-      }
-
-      let insertAt = next.entries.length;
-      if (
-        restoredCap !== undefined ||
-        beforeSet.size > 0 ||
-        afterSet.size > 0 ||
-        Array.isArray(target.beforeTermsBefore)
-      ) {
-        let minIdx = 0;
-        let maxIdx = next.entries.length;
-        for (let i = 0; i < next.entries.length; i++) {
-          const k = next.entries[i].normalizedTerm;
-          const otherCap = captureIdx.get(k);
-          let isBefore = false;
-          let isAfter = false;
-          if (restoredCap !== undefined && otherCap !== undefined) {
-            isBefore = otherCap < restoredCap;
-            isAfter = otherCap > restoredCap;
-          } else if (restoredCap === undefined && otherCap !== undefined) {
-            isAfter = true;
-          } else if (restoredCap !== undefined && otherCap === undefined) {
-            isBefore = true;
-          } else {
-            isBefore = beforeSet.has(k);
-            isAfter = afterSet.has(k);
-          }
-          if (isBefore) minIdx = i + 1;
-          else if (isAfter && maxIdx === next.entries.length) maxIdx = i;
-        }
-        insertAt = Math.min(minIdx, maxIdx);
-      } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
-        insertAt = Math.min(target.beforeIndex, next.entries.length);
-      }
+      const insertAt = computeRemoveUndoIndex(next.log, target, next.entries);
       next.entries.splice(insertAt, 0, clone(target.before));
     }
 
@@ -1296,7 +1194,150 @@ export function applyOperation(state, operation) {
     };
   }
 
-  refuse(`Unknown Syntactic Index operation "${String(kind)}".`, 'invalid-input');
+  refuse('Unknown Syntactic Index operation.', 'invalid-input');
+}
+
+function projectTrackedKeys(log, opById, startIdx, initialLive, initialParked = []) {
+  const live = new Set(initialLive);
+  const parked = new Map(initialParked);
+  for (let i = startIdx; i < log.length; i++) {
+    const rec = log[i];
+    if (rec.kind === 'tune' && rec.before && rec.after) {
+      const oldK = rec.before.normalizedTerm;
+      const newK = rec.after.normalizedTerm;
+      if (oldK !== newK && live.has(oldK)) {
+        live.delete(oldK);
+        live.add(newK);
+      }
+    } else if (rec.kind === 'remove' && rec.before) {
+      const k = rec.before.normalizedTerm;
+      if (live.has(k)) {
+        live.delete(k);
+        parked.set(rec.opId, k);
+      }
+    } else if (rec.kind === 'undo') {
+      const uTarget = opById.get(rec.targetOpId);
+      if (uTarget?.kind === 'tune' && uTarget.before && uTarget.after) {
+        const oldK = uTarget.after.normalizedTerm;
+        const newK = uTarget.before.normalizedTerm;
+        if (oldK !== newK && live.has(oldK)) {
+          live.delete(oldK);
+          live.add(newK);
+        }
+      } else if (uTarget?.kind === 'remove' && parked.has(uTarget.opId)) {
+        live.add(parked.get(uTarget.opId));
+        parked.delete(uTarget.opId);
+      }
+    }
+  }
+  return { live, parked };
+}
+
+function computeRemoveUndoIndex(log, target, entries) {
+  const opById = new Map(log.map((r) => [r.opId, r]));
+  const targetIdx = log.indexOf(target);
+
+  // Chronologically simulate capture identities across the full log so every currently live
+  // captured entry (and the removed entry parked under `target.opId`) maps to its exact
+  // capture log index, while pre-log parsed entries remain absent (`undefined`).
+  const liveCap = new Map();
+  const parkedCap = new Map();
+  for (let i = 0; i < log.length; i++) {
+    const rec = log[i];
+    if (rec.kind === 'capture' && rec.after) {
+      liveCap.set(rec.after.normalizedTerm, i);
+    } else if (rec.kind === 'tune' && rec.before && rec.after) {
+      const oldK = rec.before.normalizedTerm;
+      const newK = rec.after.normalizedTerm;
+      if (oldK !== newK && liveCap.has(oldK)) {
+        const c = liveCap.get(oldK);
+        liveCap.delete(oldK);
+        liveCap.set(newK, c);
+      }
+    } else if (rec.kind === 'remove' && rec.before) {
+      const k = rec.before.normalizedTerm;
+      if (liveCap.has(k)) {
+        parkedCap.set(rec.opId, { key: k, capIdx: liveCap.get(k) });
+        liveCap.delete(k);
+      }
+    } else if (rec.kind === 'undo') {
+      const uTarget = opById.get(rec.targetOpId);
+      if (uTarget?.kind === 'capture' && uTarget.after) {
+        liveCap.delete(uTarget.after.normalizedTerm);
+      } else if (uTarget?.kind === 'tune' && uTarget.before && uTarget.after) {
+        const oldK = uTarget.after.normalizedTerm;
+        const newK = uTarget.before.normalizedTerm;
+        if (oldK !== newK && liveCap.has(oldK)) {
+          const c = liveCap.get(oldK);
+          liveCap.delete(oldK);
+          liveCap.set(newK, c);
+        }
+      } else if (uTarget?.kind === 'remove' && parkedCap.has(uTarget.opId)) {
+        const saved = parkedCap.get(uTarget.opId);
+        parkedCap.delete(uTarget.opId);
+        liveCap.set(saved.key, saved.capIdx);
+      }
+    }
+  }
+
+  const restoredCap = parkedCap.get(target.opId)?.capIdx;
+  const beforeSet = new Set();
+  const afterSet = new Set();
+
+  if (restoredCap === undefined) {
+    const beforeProj = projectTrackedKeys(log, opById, targetIdx + 1, target.beforeTermsBefore ?? []);
+    const afterProj = projectTrackedKeys(log, opById, targetIdx + 1, target.beforeTermsAfter ?? []);
+    for (const k of beforeProj.live) beforeSet.add(k);
+    for (const k of afterProj.live) afterSet.add(k);
+
+    // Reciprocal constraints from any earlier undone remove whose restored pre-log entry is still alive.
+    for (let i = 0; i < log.length; i++) {
+      const rec = log[i];
+      if (rec.kind !== 'remove' || rec === target || !rec.before) continue;
+      const otherProj = projectTrackedKeys(log, opById, i + 1, [], [[rec.opId, rec.before.normalizedTerm]]);
+      if (otherProj.live.size !== 1) continue;
+      const [otherCurr] = otherProj.live;
+      if (liveCap.has(otherCurr)) continue;
+      const recAfter = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsAfter ?? []);
+      if (recAfter.parked.has(target.opId)) beforeSet.add(otherCurr);
+      const recBefore = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsBefore ?? []);
+      if (recBefore.parked.has(target.opId)) afterSet.add(otherCurr);
+    }
+  }
+
+  let insertAt = entries.length;
+  if (
+    restoredCap !== undefined ||
+    beforeSet.size > 0 ||
+    afterSet.size > 0 ||
+    Array.isArray(target.beforeTermsBefore)
+  ) {
+    let minIdx = 0;
+    let maxIdx = entries.length;
+    for (let i = 0; i < entries.length; i++) {
+      const k = entries[i].normalizedTerm;
+      const otherCap = liveCap.get(k);
+      let isBefore = false;
+      let isAfter = false;
+      if (restoredCap !== undefined && otherCap !== undefined) {
+        isBefore = otherCap < restoredCap;
+        isAfter = otherCap > restoredCap;
+      } else if (restoredCap === undefined && otherCap !== undefined) {
+        isAfter = true;
+      } else if (restoredCap !== undefined && otherCap === undefined) {
+        isBefore = true;
+      } else {
+        isBefore = beforeSet.has(k);
+        isAfter = afterSet.has(k);
+      }
+      if (isBefore) minIdx = i + 1;
+      else if (isAfter && maxIdx === entries.length) maxIdx = i;
+    }
+    insertAt = Math.min(minIdx, maxIdx);
+  } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
+    insertAt = Math.min(target.beforeIndex, entries.length);
+  }
+  return insertAt;
 }
 
 export function buildStartupDigest(state, options = {}) {

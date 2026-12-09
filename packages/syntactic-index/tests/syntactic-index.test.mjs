@@ -138,14 +138,14 @@ test('2. parse refusals: missing section, unknown heading, duplicates (case & NF
 
   // Unknown heading
   const unknownSec = `${FIXTURE_MD}\n## Extra Random Section\n\n| Term | Definition |\n|---|---|\n`;
-  assert.throws(() => parseSyntacticIndex(unknownSec), /Unknown Syntactic Index section "Extra Random Section"/);
+  assert.throws(() => parseSyntacticIndex(unknownSec), /Unknown Syntactic Index section on line/);
 
   // Case-insensitive duplicate across rows
   const dupCase = FIXTURE_MD.replace(
     '| SR | Stage Right (the performer\'s right when facing the audience). |',
     '| SR | Stage Right (the performer\'s right when facing the audience). |\n| q2q | Lowercase duplicate. |',
   );
-  assert.throws(() => parseSyntacticIndex(dupCase), /Duplicate term "q2q"/);
+  assert.throws(() => parseSyntacticIndex(dupCase), /Duplicate term on line/);
 
   // Unicode NFC vs NFD duplicate ("café" composed vs decomposed)
   const nfc = 'caf\u00e9';
@@ -1648,4 +1648,102 @@ test('Regressions round 4: zero secret echo on --flag=value or unknown verb, and
     expectedRevision: st3.revision, targetOpId: 'p0',
   }).state;
   assert.deepEqual(st3.entries.map((e) => e.term), ['XX', 'BB', 'CC']);
+});
+
+test('Regressions round 5: zero echo on recognized-flag errors, inline code inside parenthetical skipped, undo-rename before undo-remove preserves order', () => {
+  const secretVal = ['password', 'DEMO_ONLY_99'].join('=');
+  const base = makeTempDir('si-reg5-');
+  try {
+    const dir = join(base, 'sample');
+    mkdirSync(dir);
+    runSampleCommand(['--dir', dir, 'init', '--now', NOW]);
+
+    // F16: values passed to recognized flags (--target, --category, --term, --status, --source, --op-id, --query)
+    // must NEVER echo into error messages or not-found output
+    for (const argv of [
+      ['--dir', dir, 'undo', '--target', secretVal, '--now', NOW],
+      ['--dir', dir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--category', secretVal, '--now', NOW],
+      ['--dir', dir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--status', secretVal, '--now', NOW],
+      ['--dir', dir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--source', secretVal, '--now', NOW],
+      ['--dir', dir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--op-id', secretVal, '--now', NOW],
+      ['--dir', dir, 'remove', '--term', secretVal, '--now', NOW],
+      ['--dir', dir, 'tune', '--term', secretVal, '--definition', 'Other', '--now', NOW],
+    ]) {
+      assert.throws(
+        () => runSampleCommand(argv),
+        (err) => {
+          assert.ok(!err.message.includes('DEMO_ONLY_99'), `Secret leaked for ${argv.join(' ')}: ${err.message}`);
+          return true;
+        },
+      );
+    }
+    runSampleCommand([
+      '--dir', dir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW,
+    ]);
+    const lookupOut = runSampleCommand(['--dir', dir, 'lookup', '--query', secretVal]);
+    assert.ok(!lookupOut.includes('DEMO_ONLY_99'));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+
+  // Inline code or URL inside parenthetical must NOT silently drop words and produce a truncated candidate
+  assert.deepEqual(detectFirstUseFlags('SR (Stage Right during `Act II` only)'), []);
+  assert.deepEqual(detectFirstUseFlags('SR (Stage Right see https://example.com/stage only)'), []);
+
+  // F14: parsed [AA, BB] -> tune AA->XX -> remove BB -> undo tune -> undo remove BB => [AA, BB]
+  let seed = emptyState({ lastUpdated: '2026-10-15' });
+  seed = applyOperation(seed, {
+    opId: 'k0', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'AA', definition: 'First.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  seed = applyOperation(seed, {
+    opId: 'k1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'BB', definition: 'Second.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  let st = parseSyntacticIndex(renderSyntacticIndex(seed)).state;
+  st = applyOperation(st, {
+    opId: 't0', kind: 'tune', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, term: 'AA', newTerm: 'XX',
+  }).state;
+  st = applyOperation(st, {
+    opId: 'r1', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, term: 'BB',
+  }).state;
+  st = applyOperation(st, {
+    opId: 'u2', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, targetOpId: 't0',
+  }).state;
+  st = applyOperation(st, {
+    opId: 'u3', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, targetOpId: 'r1',
+  }).state;
+  assert.deepEqual(st.entries.map((e) => e.term), ['AA', 'BB']);
+
+  // Reciprocal double-rename case: parsed [AA, BB] -> remove AA -> tune BB->YY -> remove YY -> undo remove AA -> tune AA->XX -> undo remove YY => [XX, YY]
+  let st2 = parseSyntacticIndex(renderSyntacticIndex(seed)).state;
+  st2 = applyOperation(st2, {
+    opId: 'd0', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st2.revision, term: 'AA',
+  }).state;
+  st2 = applyOperation(st2, {
+    opId: 'd1', kind: 'tune', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st2.revision, term: 'BB', newTerm: 'YY',
+  }).state;
+  st2 = applyOperation(st2, {
+    opId: 'd2', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st2.revision, term: 'YY',
+  }).state;
+  st2 = applyOperation(st2, {
+    opId: 'd3', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st2.revision, targetOpId: 'd0',
+  }).state;
+  st2 = applyOperation(st2, {
+    opId: 'd4', kind: 'tune', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st2.revision, term: 'AA', newTerm: 'XX',
+  }).state;
+  st2 = applyOperation(st2, {
+    opId: 'd5', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st2.revision, targetOpId: 'd2',
+  }).state;
+  assert.deepEqual(st2.entries.map((e) => e.term), ['XX', 'YY']);
 });

@@ -382,6 +382,140 @@ function serializeLog(records) {
   return records.length === 0 ? '' : `${records.map((r) => JSON.stringify(r)).join('\n')}\n`;
 }
 
+function projectTrackedKeys(log, opById, startIdx, initialLive, initialParked = []) {
+  const live = new Set(initialLive);
+  const parked = new Map(initialParked);
+  for (let i = startIdx; i < log.length; i++) {
+    const rec = log[i];
+    if (rec.kind === 'tune' && rec.before && rec.after) {
+      const oldK = rec.before.normalizedTerm;
+      const newK = rec.after.normalizedTerm;
+      if (oldK !== newK && live.has(oldK)) {
+        live.delete(oldK);
+        live.add(newK);
+      }
+    } else if (rec.kind === 'remove' && rec.before) {
+      const k = rec.before.normalizedTerm;
+      if (live.has(k)) {
+        live.delete(k);
+        parked.set(rec.opId, k);
+      }
+    } else if (rec.kind === 'undo') {
+      const uTarget = opById.get(rec.targetOpId);
+      if (uTarget?.kind === 'tune' && uTarget.before && uTarget.after) {
+        const oldK = uTarget.after.normalizedTerm;
+        const newK = uTarget.before.normalizedTerm;
+        if (oldK !== newK && live.has(oldK)) {
+          live.delete(oldK);
+          live.add(newK);
+        }
+      } else if (uTarget?.kind === 'remove' && parked.has(uTarget.opId)) {
+        live.add(parked.get(uTarget.opId));
+        parked.delete(uTarget.opId);
+      }
+    }
+  }
+  return { live, parked };
+}
+
+function computeRemoveUndoIndex(log, target, entries) {
+  const opById = new Map(log.map((r) => [r.opId, r]));
+  const targetIdx = log.indexOf(target);
+  const liveCap = new Map();
+  const parkedCap = new Map();
+  for (let i = 0; i < log.length; i++) {
+    const rec = log[i];
+    if (rec.kind === 'capture' && rec.after) {
+      liveCap.set(rec.after.normalizedTerm, i);
+    } else if (rec.kind === 'tune' && rec.before && rec.after) {
+      const oldK = rec.before.normalizedTerm;
+      const newK = rec.after.normalizedTerm;
+      if (oldK !== newK && liveCap.has(oldK)) {
+        const c = liveCap.get(oldK);
+        liveCap.delete(oldK);
+        liveCap.set(newK, c);
+      }
+    } else if (rec.kind === 'remove' && rec.before) {
+      const k = rec.before.normalizedTerm;
+      if (liveCap.has(k)) {
+        parkedCap.set(rec.opId, { key: k, capIdx: liveCap.get(k) });
+        liveCap.delete(k);
+      }
+    } else if (rec.kind === 'undo') {
+      const uTarget = opById.get(rec.targetOpId);
+      if (uTarget?.kind === 'capture' && uTarget.after) {
+        liveCap.delete(uTarget.after.normalizedTerm);
+      } else if (uTarget?.kind === 'tune' && uTarget.before && uTarget.after) {
+        const oldK = uTarget.after.normalizedTerm;
+        const newK = uTarget.before.normalizedTerm;
+        if (oldK !== newK && liveCap.has(oldK)) {
+          const c = liveCap.get(oldK);
+          liveCap.delete(oldK);
+          liveCap.set(newK, c);
+        }
+      } else if (uTarget?.kind === 'remove' && parkedCap.has(uTarget.opId)) {
+        const saved = parkedCap.get(uTarget.opId);
+        parkedCap.delete(uTarget.opId);
+        liveCap.set(saved.key, saved.capIdx);
+      }
+    }
+  }
+  const restoredCap = parkedCap.get(target.opId)?.capIdx;
+  const beforeSet = new Set();
+  const afterSet = new Set();
+  if (restoredCap === undefined) {
+    const beforeProj = projectTrackedKeys(log, opById, targetIdx + 1, target.beforeTermsBefore ?? []);
+    const afterProj = projectTrackedKeys(log, opById, targetIdx + 1, target.beforeTermsAfter ?? []);
+    for (const k of beforeProj.live) beforeSet.add(k);
+    for (const k of afterProj.live) afterSet.add(k);
+    for (let i = 0; i < log.length; i++) {
+      const rec = log[i];
+      if (rec.kind !== 'remove' || rec === target || !rec.before) continue;
+      const otherProj = projectTrackedKeys(log, opById, i + 1, [], [[rec.opId, rec.before.normalizedTerm]]);
+      if (otherProj.live.size !== 1) continue;
+      const [otherCurr] = otherProj.live;
+      if (liveCap.has(otherCurr)) continue;
+      const recAfter = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsAfter ?? []);
+      if (recAfter.parked.has(target.opId)) beforeSet.add(otherCurr);
+      const recBefore = projectTrackedKeys(log, opById, i + 1, rec.beforeTermsBefore ?? []);
+      if (recBefore.parked.has(target.opId)) afterSet.add(otherCurr);
+    }
+  }
+  let insertAt = entries.length;
+  if (
+    restoredCap !== undefined ||
+    beforeSet.size > 0 ||
+    afterSet.size > 0 ||
+    Array.isArray(target.beforeTermsBefore)
+  ) {
+    let minIdx = 0;
+    let maxIdx = entries.length;
+    for (let i = 0; i < entries.length; i++) {
+      const k = entries[i].normalizedTerm;
+      const otherCap = liveCap.get(k);
+      let isBefore = false;
+      let isAfter = false;
+      if (restoredCap !== undefined && otherCap !== undefined) {
+        isBefore = otherCap < restoredCap;
+        isAfter = otherCap > restoredCap;
+      } else if (restoredCap === undefined && otherCap !== undefined) {
+        isAfter = true;
+      } else if (restoredCap !== undefined && otherCap === undefined) {
+        isBefore = true;
+      } else {
+        isBefore = beforeSet.has(k);
+        isAfter = afterSet.has(k);
+      }
+      if (isBefore) minIdx = i + 1;
+      else if (isAfter && maxIdx === entries.length) maxIdx = i;
+    }
+    insertAt = Math.min(minIdx, maxIdx);
+  } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
+    insertAt = Math.min(target.beforeIndex, entries.length);
+  }
+  return insertAt;
+}
+
 export function reconstructStateFromLog(baseLastUpdated, records) {
   const state = emptyState({ lastUpdated: baseLastUpdated });
   for (const rec of records) {
@@ -411,114 +545,12 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
         const idx = state.entries.findIndex((e) => e.normalizedTerm === target.after.normalizedTerm);
         if (idx !== -1) state.entries[idx] = structuredClone(target.before);
       } else if (target.kind === 'remove') {
-        const restoredKey = target.before.normalizedTerm;
-        const targetIdx = state.log.indexOf(target);
-        const captureIdx = new Map();
-        for (let i = 0; i < state.log.length; i++) {
-          const lr = state.log[i];
-          if (lr.kind === 'capture' && lr.undoneBy === null && lr.after) {
-            captureIdx.set(lr.after.normalizedTerm, i);
-          } else if (lr.kind === 'tune' && lr.undoneBy === null && lr.before && lr.after) {
-            if (captureIdx.has(lr.before.normalizedTerm)) {
-              const c = captureIdx.get(lr.before.normalizedTerm);
-              captureIdx.delete(lr.before.normalizedTerm);
-              captureIdx.set(lr.after.normalizedTerm, c);
-            } else {
-              captureIdx.delete(lr.after.normalizedTerm);
-            }
-          } else if (lr.kind === 'remove' && lr.undoneBy === null && lr !== target && lr.before) {
-            captureIdx.delete(lr.before.normalizedTerm);
-          }
-        }
-        const restoredCap = captureIdx.get(restoredKey);
-        const beforeSet = new Set();
-        const afterSet = new Set();
-        if (restoredCap === undefined) {
-          for (const k of target.beforeTermsBefore ?? []) beforeSet.add(k);
-          for (const k of target.beforeTermsAfter ?? []) afterSet.add(k);
-          for (let i = targetIdx + 1; i < state.log.length; i++) {
-            const lr = state.log[i];
-            if (lr.undoneBy !== null) continue;
-            if (lr.kind === 'remove' && lr.before) {
-              beforeSet.delete(lr.before.normalizedTerm);
-              afterSet.delete(lr.before.normalizedTerm);
-            } else if (lr.kind === 'tune' && lr.before && lr.after) {
-              const oldK = lr.before.normalizedTerm;
-              const newK = lr.after.normalizedTerm;
-              if (oldK !== newK) {
-                if (beforeSet.has(oldK)) {
-                  beforeSet.delete(oldK);
-                  beforeSet.add(newK);
-                }
-                if (afterSet.has(oldK)) {
-                  afterSet.delete(oldK);
-                  afterSet.add(newK);
-                }
-              }
-            }
-          }
-          for (let i = 0; i < state.log.length; i++) {
-            const lr = state.log[i];
-            if (lr.kind !== 'remove' || lr.undoneBy === null || !lr.before) continue;
-            let otherCurr = lr.before.normalizedTerm;
-            let otherStillPreLog = true;
-            for (let j = i + 1; j < state.log.length; j++) {
-              const later = state.log[j];
-              if (later.undoneBy !== null) continue;
-              if (later.kind === 'remove' && later !== target && later.before?.normalizedTerm === otherCurr) {
-                otherStillPreLog = false;
-                break;
-              }
-              if (later.kind === 'tune' && later.before?.normalizedTerm === otherCurr && later.after) {
-                otherCurr = later.after.normalizedTerm;
-              }
-            }
-            if (!otherStillPreLog || otherCurr === restoredKey || captureIdx.has(otherCurr)) continue;
-            if (Array.isArray(lr.beforeTermsAfter) && lr.beforeTermsAfter.includes(restoredKey)) {
-              beforeSet.add(otherCurr);
-            }
-            if (Array.isArray(lr.beforeTermsBefore) && lr.beforeTermsBefore.includes(restoredKey)) {
-              afterSet.add(otherCurr);
-            }
-          }
-        }
-        let insertAt = state.entries.length;
-        if (
-          restoredCap !== undefined ||
-          beforeSet.size > 0 ||
-          afterSet.size > 0 ||
-          Array.isArray(target.beforeTermsBefore)
-        ) {
-          let minIdx = 0;
-          let maxIdx = state.entries.length;
-          for (let i = 0; i < state.entries.length; i++) {
-            const k = state.entries[i].normalizedTerm;
-            const otherCap = captureIdx.get(k);
-            let isBefore = false;
-            let isAfter = false;
-            if (restoredCap !== undefined && otherCap !== undefined) {
-              isBefore = otherCap < restoredCap;
-              isAfter = otherCap > restoredCap;
-            } else if (restoredCap === undefined && otherCap !== undefined) {
-              isAfter = true;
-            } else if (restoredCap !== undefined && otherCap === undefined) {
-              isBefore = true;
-            } else {
-              isBefore = beforeSet.has(k);
-              isAfter = afterSet.has(k);
-            }
-            if (isBefore) minIdx = i + 1;
-            else if (isAfter && maxIdx === state.entries.length) maxIdx = i;
-          }
-          insertAt = Math.min(minIdx, maxIdx);
-        } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
-          insertAt = Math.min(target.beforeIndex, state.entries.length);
-        }
+        const insertAt = computeRemoveUndoIndex(state.log, target, state.entries);
         state.entries.splice(insertAt, 0, structuredClone(target.before));
       }
       target.undoneBy = rec.opId;
     } else {
-      throw new SyntacticIndexError(`Unknown log kind "${String(rec.kind)}".`, 'log-corrupt');
+      throw new SyntacticIndexError('Unknown log record kind.', 'log-corrupt');
     }
     state.revision += 1;
     state.lastUpdated = rec.at.slice(0, 10);
@@ -817,7 +849,7 @@ export function runSampleCommand(argv, hooks = {}) {
       includeTentative: flags['active-only'] ? false : true,
     });
     if (jsonOut) return JSON.stringify(res, null, 2);
-    if (res.status === 'not_found') return `No match found for "${flags.query}".`;
+    if (res.status === 'not_found') return 'No match found in the Syntactic Index.';
     return res.matches
       .map((m) => `${m.term} [${m.category}, ${m.status}]: ${m.definition}`)
       .join('\n');
