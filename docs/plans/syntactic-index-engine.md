@@ -160,20 +160,27 @@ Hard bounds (checked before every mutation and on parse):
      - **Inline parenthetical form (`first_use_flag`):** `<TERM> (<expansion>)`
        outside inline/fenced code blocks and URLs, requiring an unmistakable
        shorthand signal so ordinary English parentheticals (such as
-       `"We rehearse tonight (after the show)"`) never match:
+       `"We rehearse tonight (after the show)"` or
+       `"We visited NASA (in Houston)"`) never match:
        - `<TERM>` must be either an all-caps acronym/code
-         (`^[A-Z][A-Z0-9-]{1,15}$` containing at least two uppercase letters,
-         such as `Q2Q` or `SR`) or a mixed-case/digit shorthand token
-         containing at least one internal uppercase letter or digit (such as
-         `StageOp` or `v2Run`), never an ordinary lowercase or title-case
-         dictionary word (`tonight`, `Monday`).
+         (`^[A-Z][A-Z0-9-]{1,15}$` containing at least two uppercase letters
+         and not in the short editorial/common stop-list `OK`, `OR`, `NO`,
+         `SO`, `TO`, `DO`, `GO`, `IF`, `IN`, `ON`, `AT`, `BY`, `AS`, `AN`,
+         `IS`, `IT`, `BE`, `WE`, `HE`, `ME`, `MY`, `UP`, `US`, `AND`, `THE`,
+         `FOR`, `NOT`, `BUT`, `NOTE`, `TODO`, `FYI`, `TBD`, such as `Q2Q` or
+         `SR`) or a mixed-case/digit shorthand token containing at least one
+         internal uppercase letter or digit (such as `StageOp` or `v2Run`),
+         never an ordinary lowercase or title-case dictionary word
+         (`tonight`, `Monday`).
        - `<expansion>` must be 2 to 12 words (at least 5 characters, not
-         purely numeric, not a stop-phrase like `see above`, `for example`,
-         `optional`, `default`, `e.g.`, `i.e.`) and, for all-caps acronyms,
-         its content words must spell out the acronym's letters in order (or
-         begin with the acronym's leading letter/digit sequence, e.g. `Q2Q`
-         -> `Cue-to-Cue` or `SR` -> `Stage Right`). Ordinary lowercase terms
-         and multi-word phrases use the explicit `index:` form instead.
+         purely numeric) and must not begin with a non-definitional aside or
+         preposition (`see`, `e.g.`, `i.e.`, `for example`, `optional`,
+         `default`, `at`, `in`, `on`, `after`, `before`, `since`, `until`,
+         `during`, `about`, `with`, `without`, `if`, `when`, `or`, `and`,
+         `not`). This accepts phonetic and alphanumeric shorthands like
+         `Q2Q (Cue-to-Cue rehearsal)` and `SR (Stage Right)` while rejecting
+         ordinary prose asides. Ordinary lowercase terms and multi-word
+         phrases use the explicit `index:` form instead.
    - Returns an empty array when nothing qualifies; never guesses across
      sentence boundaries.
 5. **`applyOperation(state, operation)`**
@@ -215,19 +222,23 @@ Hard bounds (checked before every mutation and on parse):
      - **`remove`**: Removes an existing entry by `term` (`actor: "person"`
        only, requires `expectedRevision === state.revision`), recording the
        full `before` entry in `log` so `undo` can restore it.
-     - **`undo`**: Reverses one earlier `opId` (`capture`, `tune`, or
-       `remove`). Refuses if `opId` is unknown, already undone, or superseded
-       by any later non-undone operation in `state.log` whose `affectedTerms`
-       intersects the target operation's `affectedTerms` (checking **both**
-       old and new `normalizedTerm` on a rename so neither a newer capture
-       reusing the old name nor a newer edit on the renamed term can be
-       overwritten, and naming the blocking `opId`). Also refuses if restoring
-       `before` would collide with an active entry currently under
-       `before.normalizedTerm`. Requires `expectedRevision === state.revision`.
-       An `agent` may undo only its own unconfirmed `tentative` capture
-       (`target.actor === "agent"` and `target.actorId === operation.actorId`);
-       a second agent with a different `actorId` is refused, and all other
-       undos require `actor: "person"`.
+     - **`undo`**: Reverses one earlier mutating `opId` (`capture`, `tune`,
+       or `remove`). Refuses if `opId` is unknown, is itself an `undo`
+       record, is already undone, or is superseded by any later **still-in-effect
+       mutating** operation in `state.log` (`kind` in
+       `["capture", "tune", "remove"]` with `undoneBy === null`) whose
+       `affectedTerms` intersects the target operation's `affectedTerms`
+       (checking **both** old and new `normalizedTerm` on a rename so neither
+       a newer active capture reusing the old name nor a newer active edit on
+       the renamed term can be overwritten, while allowing the rename undo
+       once the newer conflicting change has itself been undone, and naming
+       the blocking `opId`). Also refuses if restoring `before` would collide
+       with an active entry currently under `before.normalizedTerm`. Requires
+       `expectedRevision === state.revision`. An `agent` may undo only its
+       own unconfirmed `tentative` capture (`target.actor === "agent"` and
+       `target.actorId === operation.actorId`); a second agent with a
+       different `actorId` is refused, and all other undos require
+       `actor: "person"`.
 6. **`buildStartupDigest(state, options?)`**
    - Renders a compact, deterministic plain-text vocabulary summary within
      `maxChars` (default `1200`, minimum `200`, maximum `4000`).
@@ -262,11 +273,15 @@ Verbs: `init`, `lookup`, `detect`, `capture`, `tune`, `remove`, `undo`,
   an invented `SYNTACTIC_INDEX.md`, and `.si-log.jsonl` in an empty folder).
 - Passes `now` via `--now <iso>` (defaulting to a fixed invented timestamp)
   so runs are deterministic and never depend on the host clock.
-- Serializes mutating runs with an exclusive lock file (`.si.lock` created
-  atomically with `O_CREAT | O_EXCL` / `wx` and removed in `finally`, refusing
-  with a plain busy message if another writer holds the lock) so two
-  competing saves can never race past the change check and overwrite each
-  other.
+- Serializes mutating runs with an exclusive lock file (`.si.lock`, mode
+  `0600`, created atomically with `O_CREAT | O_EXCL` / `wx` containing
+  `{"pid": <pid>, "at": "<now>"}` and removed in `finally`). If `.si.lock`
+  already exists, the driver inspects its recorded `pid`: if that process is
+  no longer running (`process.kill(pid, 0)` fails with `ESRCH`) or the lock
+  file is malformed, the driver safely reclaims the stale lock (unlink plus
+  one atomic `wx` retry) so a prior crash never permanently blocks future
+  saves. If a live process holds the lock (or wins the reclaim race), the
+  driver refuses immediately with a plain busy message.
 - Commits mutations in write-ahead order inside the lock: writes the updated
   `.si-log.jsonl` (carrying the full `before` and `after` snapshots) via
   temporary file + atomic rename **first**, then writes `SYNTACTIC_INDEX.md`
@@ -330,15 +345,17 @@ in `tests/fixtures/`):
 4. **First-use flag detection:** captures `index: Q2Q, Cue-to-Cue rehearsal`,
    `Index: SR - Stage Right`, and inline `Q2Q (Cue-to-Cue rehearsal)` /
    `SR (Stage Right)`; skips ordinary parenthetical prose (`"We rehearse
-   tonight (after the show)"`, `"Let's meet Monday (at noon)"`), code blocks,
-   URLs, numeric years `(2026)`, and filler parentheticals `(optional)` /
-   `(see above)`.
+   tonight (after the show)"`, `"Let's meet Monday (at noon)"`,
+   `"We visited NASA (in Houston)"`), code blocks, URLs, numeric years
+   `(2026)`, and filler parentheticals `(optional)` / `(see above)`.
 5. **Capture, tune, remove, and undo:** duplicate capture is refused; `tune`
    updates definition/category, renames terms, and promotes
    `tentative -> active`; stale `expectedRevision` is refused; `undo`
    reverses `capture`, `tune`, and `remove`; `undo` of a rename (`A -> B`)
-   is refused both when a later operation tunes `B` **and** when a later
-   operation captures a new `A` (naming the blocking `opId` in each case).
+   is refused both when a later active operation tunes `B` **and** when a
+   later active operation captures a new `A` (naming the blocking `opId` in
+   each case), and **succeeds** once that newer conflicting `A` capture has
+   itself been undone.
 6. **Actor and caller-id boundaries:** an `agent` actor can capture
    `first_use_flag` or `explicit_index`, and `tentative` `/si`, and undo
    only its own tentative capture (matching `actorId`), but is refused for
@@ -357,7 +374,8 @@ in `tests/fixtures/`):
    undone or non-terminology records.
 10. **Sample driver, locking, and crash/race guards:** refuses a folder
     without `SAMPLE-ONLY` and refuses a folder with `.git`; creates `0600`
-    files; serializes/refuses concurrent writers via `.si.lock`; refuses
+    files; refuses live concurrent `.si.lock` contention while automatically
+    reclaiming a stale `.si.lock` left behind by a dead PID; refuses
     out-of-band file edits; tests interrupting a `remove` between log write
     and glossary rename and confirms `check` reports the unfinished change
     while the log retains the full `before` snapshot for recovery.
