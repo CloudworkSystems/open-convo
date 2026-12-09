@@ -1,0 +1,1090 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  applyOperation,
+  buildStartupDigest,
+  CATEGORIES,
+  detectFirstUseFlags,
+  DIGEST_HEADER,
+  emptyState,
+  fromClarityPreferredTerm,
+  lookupTerm,
+  MAX_FILE_BYTES,
+  normalizeTerm,
+  parseSyntacticIndex,
+  renderSyntacticIndex,
+  SECRET_REFUSAL,
+  TENTATIVE_PREFIX,
+} from '../src/index.mjs';
+import {
+  acquireSampleLock,
+  INDEX_FILE,
+  LOCK_FILE,
+  LOG_FILE,
+  MARKER_FILE,
+  RECLAIM_LOCK_FILE,
+  runSampleCommand,
+} from '../src/sample.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const FIXTURE_MD = readFileSync(join(HERE, 'fixtures', 'sample-index.md'), 'utf8');
+const NOW = '2026-10-15T12:00:00Z';
+
+function makeTempDir(prefix = 'si-test-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeClarityRecord(overrides = {}) {
+  const base = {
+    schema_version: 'open-convo.communication-preference.v1',
+    id: 'communication-preference-sample-001',
+    kind: 'communication_preference',
+    status: 'active',
+    owner_visible: true,
+    preference: {
+      version: 1,
+      active: true,
+      category: 'terminology',
+      trigger: 'deployment pipeline',
+      statement: 'When "deployment pipeline" is relevant, use "release step".',
+      preferred_wording: 'release step',
+      durability: 'core',
+      scope: ['owner_private', 'topic:terminology'],
+      retrieval: { mode: 'active_owner_private', passive_promotion_allowed: false },
+    },
+    approval: {
+      signal: 'remember_preferred_term',
+      strength: 'explicit_approved',
+      direct_user_action: true,
+    },
+    provenance: {
+      source_action: 'remember_preferred_term',
+      source_record_id: 'msg-secret-999',
+      source_refs: ['trueconvo://session/sess-42/message/msg-secret-999#preferred-term'],
+      captured_at: NOW,
+    },
+    audit: {
+      created_at: NOW,
+      updated_at: NOW,
+      actions: [{ action: 'remember', actor: 'owner-private-id', at: NOW, reason: 'explicit' }],
+    },
+    access: { visibility: 'owner_private', owner_id: 'owner-private-id' },
+  };
+  return {
+    ...base,
+    ...overrides,
+    preference: { ...base.preference, ...(overrides.preference ?? {}) },
+    approval: { ...base.approval, ...(overrides.approval ?? {}) },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Parse and deterministic round-trip
+// ---------------------------------------------------------------------------
+test('1. parse and deterministic round-trip including escaped pipes and [tentative] prefix', () => {
+  const { state } = parseSyntacticIndex(FIXTURE_MD);
+  assert.equal(state.entries.length, 6);
+  assert.equal(state.lastUpdated, '2026-10-15');
+  const pipeEntry = state.entries.find((e) => e.term === 'Pipe Rule');
+  assert.equal(pipeEntry.definition, 'Use `a|b` syntax in cue sheets to mark simultaneous triggers.');
+
+  const rendered1 = renderSyntacticIndex(state);
+  const rendered2 = renderSyntacticIndex(parseSyntacticIndex(rendered1).state);
+  assert.equal(rendered1, rendered2);
+
+  // Backslash + pipe edge case and [tentative] round-trip.
+  const s0 = emptyState({ lastUpdated: '2026-10-15' });
+  const r1 = applyOperation(s0, {
+    opId: 'op-1',
+    kind: 'capture',
+    now: NOW,
+    actor: 'agent',
+    actorId: 'agent-a',
+    term: 'Cue\\|Split',
+    definition: 'Literal backslash-pipe \\| and pipe | in one cue.',
+    category: 'conventions',
+    status: 'tentative',
+    source: 'slash_si',
+  });
+  assert.match(r1.markdown, /\[tentative\] /);
+  const reparsed = parseSyntacticIndex(r1.markdown).state;
+  assert.equal(reparsed.entries.length, 1);
+  assert.equal(reparsed.entries[0].term, 'Cue\\|Split');
+  assert.equal(reparsed.entries[0].definition, 'Literal backslash-pipe \\| and pipe | in one cue.');
+  assert.equal(reparsed.entries[0].status, 'tentative');
+  assert.equal(renderSyntacticIndex(reparsed), r1.markdown);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Parse refusals
+// ---------------------------------------------------------------------------
+test('2. parse refusals: missing section, unknown heading, duplicates (case & NFC/NFD), control chars, secrets, >256 KiB', () => {
+  // Missing section
+  const missingSec = FIXTURE_MD.replace('## File Paths\n\n| Term | Definition |\n|---|---|\n', '');
+  assert.throws(() => parseSyntacticIndex(missingSec), /missing required section "File Paths"/i);
+
+  // Unknown heading
+  const unknownSec = `${FIXTURE_MD}\n## Extra Random Section\n\n| Term | Definition |\n|---|---|\n`;
+  assert.throws(() => parseSyntacticIndex(unknownSec), /Unknown Syntactic Index section "Extra Random Section"/);
+
+  // Case-insensitive duplicate across rows
+  const dupCase = FIXTURE_MD.replace(
+    '| SR | Stage Right (the performer\'s right when facing the audience). |',
+    '| SR | Stage Right (the performer\'s right when facing the audience). |\n| q2q | Lowercase duplicate. |',
+  );
+  assert.throws(() => parseSyntacticIndex(dupCase), /Duplicate term "q2q"/);
+
+  // Unicode NFC vs NFD duplicate ("café" composed vs decomposed)
+  const nfc = 'caf\u00e9';
+  const nfd = 'cafe\u0301';
+  const dupUnicode = FIXTURE_MD.replace(
+    '| Green Room | Backstage lounge where performers wait before entrances. |',
+    `| ${nfc} | Composed spelling. |\n| ${nfd} | Decomposed spelling. |`,
+  );
+  assert.throws(() => parseSyntacticIndex(dupUnicode), /Duplicate term/);
+
+  // Control character
+  const withCtrl = `${FIXTURE_MD.slice(0, 40)}\u0007${FIXTURE_MD.slice(40)}`;
+  assert.throws(() => parseSyntacticIndex(withCtrl), /disallowed control character/i);
+
+  // Hand-pasted secret in Markdown cell (refused without echoing secret)
+  const syntheticSecret = ['sk', 'example000123456'].join('-');
+  const withSecret = FIXTURE_MD.replace(
+    '| Green Room | Backstage lounge where performers wait before entrances. |',
+    `| Green Room | Token ${syntheticSecret} pasted by mistake. |`,
+  );
+  assert.throws(
+    () => parseSyntacticIndex(withSecret),
+    (err) => {
+      assert.equal(err.message, SECRET_REFUSAL);
+      assert.ok(!err.message.includes(syntheticSecret));
+      return true;
+    },
+  );
+
+  // > 256 KiB file
+  const oversized = `${FIXTURE_MD}${' '.repeat(MAX_FILE_BYTES + 100)}`;
+  assert.throws(() => parseSyntacticIndex(oversized), /exceeds the .*byte limit/i);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Lookup ranking
+// ---------------------------------------------------------------------------
+test('3. lookup ranking: exact > prefix > substring, not_found, includeTentative flag', () => {
+  let state = emptyState({ lastUpdated: '2026-10-15' });
+  const add = (opId, term, def, status = 'active') => {
+    state = applyOperation(state, {
+      opId,
+      kind: 'capture',
+      now: NOW,
+      actor: status === 'active' ? 'person' : 'agent',
+      actorId: status === 'active' ? 'person' : 'agent-a',
+      term,
+      definition: def,
+      category: 'acronyms',
+      status,
+      source: status === 'active' ? 'manual' : 'slash_si',
+    }).state;
+  };
+  add('op-1', 'Cue', 'Exact match cue term.');
+  add('op-2', 'CueSheet', 'Prefix match cue sheet.');
+  add('op-3', 'Q2Q', 'Substring match referencing cue timing.');
+  add('op-4', 'CueDraft', 'Tentative cue prefix entry.', 'tentative');
+
+  const res = lookupTerm(state, 'cue');
+  assert.equal(res.status, 'found');
+  assert.equal(res.exact.term, 'Cue');
+  assert.deepEqual(
+    res.matches.map((m) => m.term),
+    ['Cue', 'CueDraft', 'CueSheet', 'Q2Q'],
+  );
+
+  const activeOnly = lookupTerm(state, 'cue', { includeTentative: false });
+  assert.deepEqual(
+    activeOnly.matches.map((m) => m.term),
+    ['Cue', 'CueSheet', 'Q2Q'],
+  );
+
+  const missing = lookupTerm(state, 'nonexistent-term');
+  assert.equal(missing.status, 'not_found');
+  assert.equal(missing.exact, null);
+  assert.deepEqual(missing.matches, []);
+});
+
+// ---------------------------------------------------------------------------
+// 4. First-use flag detection
+// ---------------------------------------------------------------------------
+test('4. first-use flag detection: explicit index:, phonetic/lexical inline shorthands, prose/code/URL skips', () => {
+  const explicit1 = detectFirstUseFlags('index: Q2Q, Cue-to-Cue rehearsal');
+  assert.equal(explicit1.length, 1);
+  assert.equal(explicit1[0].kind, 'explicit_index');
+  assert.equal(explicit1[0].term, 'Q2Q');
+  assert.equal(explicit1[0].definition, 'Cue-to-Cue rehearsal');
+
+  const explicit2 = detectFirstUseFlags('Index: SR - Stage Right');
+  assert.equal(explicit2.length, 1);
+  assert.equal(explicit2[0].term, 'SR');
+  assert.equal(explicit2[0].definition, 'Stage Right');
+
+  const inlinePos = detectFirstUseFlags(
+    'We run Q2Q (Cue-to-Cue rehearsal) on SR (Stage Right) with StageOp (Stage Operator) tonight.',
+  );
+  assert.deepEqual(
+    inlinePos.map((c) => ({ kind: c.kind, term: c.term, def: c.definition })),
+    [
+      { kind: 'first_use_flag', term: 'Q2Q', def: 'Cue-to-Cue rehearsal' },
+      { kind: 'first_use_flag', term: 'SR', def: 'Stage Right' },
+      { kind: 'first_use_flag', term: 'StageOp', def: 'Stage Operator' },
+    ],
+  );
+
+  // Ordinary parenthetical prose, code blocks, URLs, years, filler asides MUST be skipped.
+  const negatives = [
+    'We rehearse tonight (after the show).',
+    "Let's meet Monday (at noon).",
+    'We visited NASA (in Houston).',
+    'We visited NASA (my favorite stop).',
+    'Ask StageOp (my favorite stop) later.',
+    'Check Q2Q (see above) or SR (optional).',
+    'See season (2026) notes.',
+    'Inline `SR (Stage Right)` stays untouched.',
+    '```\nQ2Q (Cue-to-Cue rehearsal)\nindex: SR, Stage Right\n```',
+    'Link https://example.com/SR (Stage Right) ignored when part of URL.',
+  ];
+  for (const sample of negatives) {
+    assert.deepEqual(detectFirstUseFlags(sample), [], `Expected zero matches for: ${sample}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Capture, tune, remove, and undo (including rename undo-after-undo)
+// ---------------------------------------------------------------------------
+test('5. capture, tune, remove, undo, stale revision refusal, and dual-term rename undo-after-undo', () => {
+  let state = emptyState({ lastUpdated: '2026-10-15' });
+
+  // Capture A
+  const c1 = applyOperation(state, {
+    opId: 'op-1',
+    kind: 'capture',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    term: 'Alpha',
+    definition: 'First rehearsal slot.',
+    category: 'conventions',
+    status: 'active',
+    source: 'manual',
+  });
+  state = c1.state;
+
+  // Duplicate capture refused (case-insensitive)
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-dup',
+        kind: 'capture',
+        now: NOW,
+        actor: 'person',
+        actorId: 'person',
+        term: 'alpha',
+        definition: 'Duplicate.',
+        category: 'conventions',
+        status: 'active',
+        source: 'manual',
+      }),
+    /already in the Syntactic Index/i,
+  );
+
+  // In-place tune + undo of in-place tune (must NOT be blocked by same entry occupying same name)
+  const tInPlace = applyOperation(state, {
+    opId: 'op-2',
+    kind: 'tune',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    term: 'Alpha',
+    definition: 'Updated first rehearsal slot.',
+  });
+  state = tInPlace.state;
+  assert.equal(state.entries[0].definition, 'Updated first rehearsal slot.');
+
+  // Stale expectedRevision refused
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-stale',
+        kind: 'tune',
+        now: NOW,
+        actor: 'person',
+        actorId: 'person',
+        expectedRevision: 0,
+        term: 'Alpha',
+        definition: 'Stale.',
+      }),
+    /changed since you loaded it/i,
+  );
+
+  const uInPlace = applyOperation(state, {
+    opId: 'op-3',
+    kind: 'undo',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    targetOpId: 'op-2',
+  });
+  state = uInPlace.state;
+  assert.equal(state.entries[0].definition, 'First rehearsal slot.');
+
+  // Rename Alpha -> Beta (op-4)
+  const tRename = applyOperation(state, {
+    opId: 'op-4',
+    kind: 'tune',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    term: 'Alpha',
+    newTerm: 'Beta',
+  });
+  state = tRename.state;
+
+  // Capture a brand-new Alpha (op-5) -> blocks undoing op-4
+  const cNewA = applyOperation(state, {
+    opId: 'op-5',
+    kind: 'capture',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    term: 'Alpha',
+    definition: 'New meaning for Alpha.',
+    category: 'conventions',
+    status: 'active',
+    source: 'manual',
+  });
+  state = cNewA.state;
+
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-try-undo-rename-1',
+        kind: 'undo',
+        now: NOW,
+        actor: 'person',
+        actorId: 'person',
+        expectedRevision: state.revision,
+        targetOpId: 'op-4',
+      }),
+    /op-5/,
+  );
+
+  // Tune Beta (op-6) -> also blocks undoing op-4
+  state = applyOperation(state, {
+    opId: 'op-6',
+    kind: 'tune',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    term: 'Beta',
+    definition: 'Tuned Beta.',
+  }).state;
+
+  // Undo op-5 (new Alpha capture) -> op-6 still blocks op-4
+  state = applyOperation(state, {
+    opId: 'op-7',
+    kind: 'undo',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    targetOpId: 'op-5',
+  }).state;
+
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-try-undo-rename-2',
+        kind: 'undo',
+        now: NOW,
+        actor: 'person',
+        actorId: 'person',
+        expectedRevision: state.revision,
+        targetOpId: 'op-4',
+      }),
+    /op-6/,
+  );
+
+  // Undo op-6 (Beta tune) -> now BOTH conflicting ops are undone, so undoing op-4 MUST succeed!
+  state = applyOperation(state, {
+    opId: 'op-8',
+    kind: 'undo',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    targetOpId: 'op-6',
+  }).state;
+
+  state = applyOperation(state, {
+    opId: 'op-9',
+    kind: 'undo',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    targetOpId: 'op-4',
+  }).state;
+  assert.equal(state.entries.length, 1);
+  assert.equal(state.entries[0].term, 'Alpha');
+  assert.equal(state.entries[0].definition, 'First rehearsal slot.');
+
+  // Remove and undo remove
+  state = applyOperation(state, {
+    opId: 'op-10',
+    kind: 'remove',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    term: 'Alpha',
+  }).state;
+  assert.equal(state.entries.length, 0);
+
+  state = applyOperation(state, {
+    opId: 'op-11',
+    kind: 'undo',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    expectedRevision: state.revision,
+    targetOpId: 'op-10',
+  }).state;
+  assert.equal(state.entries.length, 1);
+  assert.equal(state.entries[0].term, 'Alpha');
+});
+
+// ---------------------------------------------------------------------------
+// 6. Actor, caller-id, and evidenceText boundaries (including P3 notes N1 & N2)
+// ---------------------------------------------------------------------------
+test('6. actor, actorId, and evidenceText boundaries (including kind mismatch & non-persistence)', () => {
+  let state = emptyState({ lastUpdated: '2026-10-15' });
+  const secretMarkerInEvidence = 'EVIDENCE-SENTINEL-MUST-NOT-PERSIST';
+  const inlineEvidence = `Note ${secretMarkerInEvidence}: We run Q2Q (Cue-to-Cue rehearsal) tonight.`;
+
+  // Agent active capture WITHOUT evidenceText refused
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-no-ev',
+        kind: 'capture',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-a',
+        term: 'Q2Q',
+        definition: 'Cue-to-Cue rehearsal',
+        category: 'acronyms',
+        status: 'active',
+        source: 'first_use_flag',
+      }),
+    /evidenceText/i,
+  );
+
+  // Agent active capture with mismatched source vs candidate.kind (N1: explicit_index claim with inline-only evidence) refused
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-kind-mismatch',
+        kind: 'capture',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-a',
+        term: 'Q2Q',
+        definition: 'Cue-to-Cue rehearsal',
+        category: 'acronyms',
+        status: 'active',
+        source: 'explicit_index',
+        evidenceText: inlineEvidence,
+      }),
+    /does not match/i,
+  );
+
+  // Agent active capture WITH matching evidenceText succeeds and NEVER persists evidenceText (N2)
+  const capActive = applyOperation(state, {
+    opId: 'op-ev-ok',
+    kind: 'capture',
+    now: NOW,
+    actor: 'agent',
+    actorId: 'agent-a',
+    term: 'Q2Q',
+    definition: 'Cue-to-Cue rehearsal',
+    category: 'acronyms',
+    status: 'active',
+    source: 'first_use_flag',
+    evidenceText: inlineEvidence,
+  });
+  state = capActive.state;
+  assert.ok(!capActive.markdown.includes(secretMarkerInEvidence));
+  assert.ok(!JSON.stringify(state).includes(secretMarkerInEvidence));
+
+  // Agent active capture for slash_si refused
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-si-active',
+        kind: 'capture',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-a',
+        term: 'FOH',
+        definition: 'Front of House sound booth.',
+        category: 'acronyms',
+        status: 'active',
+        source: 'slash_si',
+      }),
+    /tentative status/i,
+  );
+
+  // Agent tentative capture for slash_si succeeds
+  state = applyOperation(state, {
+    opId: 'op-si-tent',
+    kind: 'capture',
+    now: NOW,
+    actor: 'agent',
+    actorId: 'agent-a',
+    term: 'FOH',
+    definition: 'Front of House sound booth.',
+    category: 'acronyms',
+    status: 'tentative',
+    source: 'slash_si',
+  }).state;
+
+  // Agent cannot promote tentative -> active
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-agent-promote',
+        kind: 'tune',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-a',
+        expectedRevision: state.revision,
+        term: 'FOH',
+        status: 'active',
+      }),
+    /Only the person may promote/i,
+  );
+
+  // Agent cannot remove
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-agent-rm',
+        kind: 'remove',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-a',
+        expectedRevision: state.revision,
+        term: 'FOH',
+      }),
+    /Only the person may remove/i,
+  );
+
+  // Second agent (agent-b) CANNOT undo agent-a's tentative capture
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-agent-b-undo',
+        kind: 'undo',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-b',
+        expectedRevision: state.revision,
+        targetOpId: 'op-si-tent',
+      }),
+    /own unconfirmed tentative capture/i,
+  );
+
+  // Agent-a CAN undo its own tentative capture
+  state = applyOperation(state, {
+    opId: 'op-agent-a-undo',
+    kind: 'undo',
+    now: NOW,
+    actor: 'agent',
+    actorId: 'agent-a',
+    expectedRevision: state.revision,
+    targetOpId: 'op-si-tent',
+  }).state;
+  assert.equal(state.entries.length, 1);
+
+  // Agent cannot undo a person capture
+  state = applyOperation(state, {
+    opId: 'op-person-cap',
+    kind: 'capture',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    term: 'SL',
+    definition: 'Stage Left.',
+    category: 'acronyms',
+    status: 'active',
+    source: 'manual',
+  }).state;
+  assert.throws(
+    () =>
+      applyOperation(state, {
+        opId: 'op-agent-undo-person',
+        kind: 'undo',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'agent-a',
+        expectedRevision: state.revision,
+        targetOpId: 'op-person-cap',
+      }),
+    /own unconfirmed tentative capture/i,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 7. Secret refusal on parse, capture, and tune (never echoing secret text)
+// ---------------------------------------------------------------------------
+test('7. secret refusal on capture and tune without echoing secret value', () => {
+  let state = emptyState({ lastUpdated: '2026-10-15' });
+  state = applyOperation(state, {
+    opId: 'op-1',
+    kind: 'capture',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+    term: 'SafeTerm',
+    definition: 'Safe definition.',
+    category: 'conventions',
+    status: 'active',
+    source: 'manual',
+  }).state;
+
+  const syntheticSecrets = [
+    ['sk', 'dummy12345678'].join('-'),
+    ['ghp', 'dummy12345678'].join('_'),
+    `-----BEGIN ${'PRIVATE KEY'}-----`,
+    `Bearer ${'dummyTokenValue999'}`,
+    `password=${'NotARealPass123'}`,
+  ];
+
+  for (let i = 0; i < syntheticSecrets.length; i++) {
+    const val = syntheticSecrets[i];
+    assert.throws(
+      () =>
+        applyOperation(state, {
+          opId: `op-sec-cap-${i}`,
+          kind: 'capture',
+          now: NOW,
+          actor: 'person',
+          actorId: 'person',
+          term: `Bad${i}`,
+          definition: `Contains ${val}`,
+          category: 'conventions',
+          status: 'active',
+          source: 'manual',
+        }),
+      (err) => {
+        assert.equal(err.message, SECRET_REFUSAL);
+        assert.ok(!err.message.includes(val));
+        return true;
+      },
+    );
+
+    assert.throws(
+      () =>
+        applyOperation(state, {
+          opId: `op-sec-tune-${i}`,
+          kind: 'tune',
+          now: NOW,
+          actor: 'person',
+          actorId: 'person',
+          expectedRevision: state.revision,
+          term: 'SafeTerm',
+          definition: `Updated with ${val}`,
+        }),
+      (err) => {
+        assert.equal(err.message, SECRET_REFUSAL);
+        assert.ok(!err.message.includes(val));
+        return true;
+      },
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Startup digest
+// ---------------------------------------------------------------------------
+test('8. startup digest framing header, maxChars bound, tentative filtering & prefix, exact omitted count', () => {
+  // Empty glossary
+  const empty = emptyState({ lastUpdated: '2026-10-15' });
+  const dEmpty = buildStartupDigest(empty, { maxChars: 200 });
+  assert.ok(dEmpty.startsWith(DIGEST_HEADER));
+  assert.ok(dEmpty.length <= 200);
+  assert.match(dEmpty, /No terms in Syntactic Index yet/);
+
+  // Tentative-only glossary
+  const tentOnly = applyOperation(empty, {
+    opId: 'op-t1',
+    kind: 'capture',
+    now: NOW,
+    actor: 'agent',
+    actorId: 'agent-a',
+    term: 'FOH',
+    definition: 'Front of House audio console.',
+    category: 'acronyms',
+    status: 'tentative',
+    source: 'slash_si',
+  }).state;
+
+  const dDefault = buildStartupDigest(tentOnly, { maxChars: 200 });
+  assert.match(dDefault, /No terms in Syntactic Index yet/);
+
+  const dIncTent = buildStartupDigest(tentOnly, { maxChars: 250, includeTentative: true });
+  assert.ok(dIncTent.startsWith(DIGEST_HEADER));
+  assert.ok(dIncTent.includes(`- FOH: ${TENTATIVE_PREFIX}Front of House audio console.`));
+  assert.ok(!dIncTent.includes('No terms in Syntactic Index yet'));
+
+  // Overflow truncation without cutting mid-sentence
+  const { state: sample } = parseSyntacticIndex(FIXTURE_MD);
+  const dShort = buildStartupDigest(sample, { maxChars: 250 });
+  assert.ok(dShort.startsWith(DIGEST_HEADER));
+  assert.ok(dShort.length <= 250);
+  const entryLines = dShort
+    .split('\n')
+    .filter((l) => l.startsWith('- '));
+  const omittedMatch = dShort.match(/\((\d+) more terms? in Syntactic Index: look up to inspect\)/);
+  assert.ok(omittedMatch, 'Expected omitted count footer');
+  assert.equal(entryLines.length + Number(omittedMatch[1]), sample.entries.length);
+  // Every included entry line is complete (ends with a period in our fixture).
+  for (const l of entryLines) {
+    assert.ok(l.endsWith('.'), `Entry line was truncated mid-sentence: ${l}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. packages/clarity handoff
+// ---------------------------------------------------------------------------
+test('9. fromClarityPreferredTerm maps preferred_wording -> term, excludes provenance, enforces 120-char/secret limits', () => {
+  const rec = makeClarityRecord();
+  const payload = fromClarityPreferredTerm(rec);
+  assert.deepEqual(payload, {
+    kind: 'capture',
+    term: 'release step',
+    definition: 'Preferred term or spelling (use instead of "deployment pipeline").',
+    category: 'conventions',
+    status: 'active',
+    source: 'clarity_preferred_term',
+  });
+  // Verify forbidden metadata is completely absent
+  const serialized = JSON.stringify(payload);
+  for (const forbidden of [
+    'communication-preference-sample-001',
+    'msg-secret-999',
+    'sess-42',
+    'owner-private-id',
+    'source_refs',
+    'provenance',
+    'audit',
+  ]) {
+    assert.ok(!serialized.includes(forbidden), `Forbidden field leaked: ${forbidden}`);
+  }
+
+  // Applies cleanly as actor: person, refused as actor: agent (N3)
+  const applied = applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+    ...payload,
+    opId: 'op-clarity-1',
+    now: NOW,
+    actor: 'person',
+    actorId: 'person',
+  });
+  assert.equal(applied.state.entries[0].term, 'release step');
+
+  assert.throws(
+    () =>
+      applyOperation(emptyState({ lastUpdated: '2026-10-15' }), {
+        ...payload,
+        opId: 'op-clarity-agent',
+        now: NOW,
+        actor: 'agent',
+        actorId: 'steward',
+      }),
+    /tentative status/i,
+  );
+
+  // Refusals: undone, non-terminology, non-direct-action, missing preferred_wording, oversized (>120 chars)
+  assert.throws(
+    () => fromClarityPreferredTerm(makeClarityRecord({ status: 'undone', preference: { active: false } })),
+    /Only active Clarity preferences/i,
+  );
+  assert.throws(
+    () => fromClarityPreferredTerm(makeClarityRecord({ preference: { category: 'explanation_structure' } })),
+    /Only terminology Clarity preferences/i,
+  );
+  assert.throws(
+    () => fromClarityPreferredTerm(makeClarityRecord({ approval: { direct_user_action: false } })),
+    /direct user approval/i,
+  );
+  assert.throws(
+    () => fromClarityPreferredTerm(makeClarityRecord({ preference: { preferred_wording: null } })),
+    /missing preferred_wording/i,
+  );
+  assert.throws(
+    () => fromClarityPreferredTerm(makeClarityRecord({ preference: { preferred_wording: 'x'.repeat(121) } })),
+    /120-character limit/i,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 10. Sample driver, locking, race-free stale reclaim, and crash/race guards
+// ---------------------------------------------------------------------------
+test('10. sample driver guards, 0600 permissions, two-writer stale-lock reclaim race, and interrupted remove recovery', () => {
+  const base = makeTempDir();
+  try {
+    // Folder without SAMPLE-ONLY refused
+    const unmarked = join(base, 'unmarked');
+    mkdirSync(unmarked);
+    assert.throws(
+      () => runSampleCommand(['--dir', unmarked, 'lookup', '--query', 'Q2Q']),
+      /not a sample Syntactic Index folder/i,
+    );
+
+    // Folder containing .git refused
+    const gitDir = join(base, 'has-git');
+    mkdirSync(join(gitDir, '.git'), { recursive: true });
+    assert.throws(() => runSampleCommand(['--dir', gitDir, 'init']), /Refused folder containing \.git/i);
+
+    // Valid init creates 0600 files
+    const sampleDir = join(base, 'sample');
+    mkdirSync(sampleDir);
+    runSampleCommand(['--dir', sampleDir, 'init', '--now', NOW]);
+    assert.equal(lstatSync(join(sampleDir, INDEX_FILE)).mode & 0o777, 0o600);
+    assert.equal(lstatSync(join(sampleDir, LOG_FILE)).mode & 0o777, 0o600);
+    assert.equal(lstatSync(join(sampleDir, MARKER_FILE)).mode & 0o777, 0o600);
+
+    // Mode preservation on replace (0640 stays 0640)
+    chmodSync(join(sampleDir, INDEX_FILE), 0o640);
+    runSampleCommand([
+      '--dir', sampleDir, 'capture', '--term', 'Q2Q', '--definition', 'Cue-to-Cue rehearsal',
+      '--category', 'acronyms', '--source', 'first_use_flag', '--now', NOW,
+    ]);
+    assert.equal(lstatSync(join(sampleDir, INDEX_FILE)).mode & 0o777, 0o640);
+
+    // Verify evidenceText stays out of .si-log.jsonl and SYNTACTIC_INDEX.md (N2)
+    const evSentinel = 'DRIVER-EVIDENCE-SENTINEL';
+    runSampleCommand([
+      '--dir', sampleDir, 'capture', '--actor', 'agent', '--actor-id', 'agent-a',
+      '--term', 'SR', '--definition', 'Stage Right', '--category', 'acronyms',
+      '--status', 'active', '--source', 'first_use_flag',
+      '--evidence', `Line ${evSentinel}: SR (Stage Right) cue.`, '--now', NOW,
+    ]);
+    assert.ok(!readFileSync(join(sampleDir, LOG_FILE), 'utf8').includes(evSentinel));
+    assert.ok(!readFileSync(join(sampleDir, INDEX_FILE), 'utf8').includes(evSentinel));
+
+    // Live lock contention refused
+    const liveRelease = acquireSampleLock(sampleDir, NOW);
+    try {
+      assert.throws(
+        () =>
+          runSampleCommand([
+            '--dir', sampleDir, 'capture', '--term', 'SL', '--definition', 'Stage Left',
+            '--category', 'acronyms', '--now', NOW,
+          ]),
+        /Another Syntactic Index save is running/i,
+      );
+    } finally {
+      liveRelease();
+    }
+
+    // Malformed lock refused as busy and reported by check (NEVER auto-deleted)
+    writeFileSync(join(sampleDir, LOCK_FILE), '', { mode: 0o600 });
+    assert.throws(() => acquireSampleLock(sampleDir, NOW), /lock file is unreadable or busy/i);
+    assert.throws(() => runSampleCommand(['--dir', sampleDir, 'check']), /\.si\.lock file is malformed/i);
+    assert.ok(existsSync(join(sampleDir, LOCK_FILE)));
+    rmSync(join(sampleDir, LOCK_FILE));
+
+    // Dead-PID stale lock: two writers observe the EXACT SAME stale .si.lock concurrently.
+    // Winner reclaims first while Loser is paused right after reading the stale lock;
+    // when Loser resumes and acquires .si.lock.reclaim, it detects the changed (dev, ino)
+    // and live PID, refuses as busy, and NEVER deletes Winner's live .si.lock.
+    const deadPid = 99999999;
+    writeFileSync(
+      join(sampleDir, LOCK_FILE),
+      `${JSON.stringify({ pid: deadPid, token: 'dead-tok', at: NOW })}\n`,
+      { mode: 0o600 },
+    );
+    let winnerRelease = null;
+    try {
+      assert.throws(
+        () =>
+          acquireSampleLock(sampleDir, NOW, {
+            token: 'loser-token',
+            onAfterInspectStale() {
+              winnerRelease = acquireSampleLock(sampleDir, NOW, { token: 'winner-token' });
+            },
+          }),
+        /replaced the lock/i,
+      );
+      assert.ok(typeof winnerRelease === 'function');
+      const lockContent = JSON.parse(readFileSync(join(sampleDir, LOCK_FILE), 'utf8'));
+      assert.equal(lockContent.token, 'winner-token');
+      assert.ok(!existsSync(join(sampleDir, RECLAIM_LOCK_FILE)));
+    } finally {
+      winnerRelease?.();
+    }
+
+    // Simulate active .si.lock.reclaim blocking a second reclaimer without touching .si.lock
+    writeFileSync(
+      join(sampleDir, LOCK_FILE),
+      `${JSON.stringify({ pid: deadPid, token: 'dead-tok-2', at: NOW })}\n`,
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(sampleDir, RECLAIM_LOCK_FILE),
+      `${JSON.stringify({ pid: process.pid, token: 'active-reclaim', at: NOW })}\n`,
+      { mode: 0o600 },
+    );
+    assert.throws(() => acquireSampleLock(sampleDir, NOW), /already recovering/i);
+    assert.ok(existsSync(join(sampleDir, LOCK_FILE)));
+    rmSync(join(sampleDir, RECLAIM_LOCK_FILE));
+    rmSync(join(sampleDir, LOCK_FILE));
+
+    // Out-of-band file edit detected by check and refused before mutation
+    const originalMd = readFileSync(join(sampleDir, INDEX_FILE), 'utf8');
+    writeFileSync(join(sampleDir, INDEX_FILE), originalMd.replace('Stage Right', 'Stage Left Edited'));
+    assert.throws(
+      () => runSampleCommand(['--dir', sampleDir, 'check']),
+      /file does not match its log/i,
+    );
+    writeFileSync(join(sampleDir, INDEX_FILE), originalMd);
+    assert.match(runSampleCommand(['--dir', sampleDir, 'check']), /match/);
+
+    // Interrupted `remove` between log write and glossary rename:
+    // log retains full `before` snapshot and `check` reports the unfinished write cleanly.
+    assert.throws(
+      () =>
+        runSampleCommand(['--dir', sampleDir, 'remove', '--term', 'Q2Q', '--now', NOW], {
+          afterLogWrite() {
+            throw new Error('simulated crash between log and glossary rename');
+          },
+        }),
+      /simulated crash/,
+    );
+    assert.throws(
+      () => runSampleCommand(['--dir', sampleDir, 'check']),
+      /last Syntactic Index change did not finish cleanly\. The previous entry state is saved in the log/i,
+    );
+    const logLines = readFileSync(join(sampleDir, LOG_FILE), 'utf8').trim().split('\n');
+    const lastOp = JSON.parse(logLines[logLines.length - 1]);
+    assert.equal(lastOp.kind, 'remove');
+    assert.equal(lastOp.before.term, 'Q2Q');
+    assert.equal(lastOp.before.definition, 'Cue-to-Cue rehearsal');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. Isolation check on src/index.mjs
+// ---------------------------------------------------------------------------
+test('11. src/index.mjs isolation: no fs, network, child_process, Date.now(), or new Date()', () => {
+  const source = readFileSync(join(HERE, '..', 'src', 'index.mjs'), 'utf8');
+  assert.doesNotMatch(source, /\bfrom\s+['"](?:node:)?(?:fs|http|https|net|tls|dns|dgram|child_process|worker_threads)['"]/);
+  assert.doesNotMatch(source, /\bfetch\s*\(/);
+  assert.doesNotMatch(source, /\bDate\.now\s*\(/);
+  assert.doesNotMatch(source, /\bnew\s+Date\s*\(/);
+  assert.equal(CATEGORIES.length, 6);
+  assert.equal(normalizeTerm('  Caf\u00e9  Bar '), normalizeTerm('cafe\u0301 bar'));
+});
+
+// ---------------------------------------------------------------------------
+// Owner trial end-to-end scripted walk (every step in docs/plans/syntactic-index-engine.md)
+// ---------------------------------------------------------------------------
+test('Owner trial scripted walk on isolated invented folder', () => {
+  const dir = makeTempDir('si-trial-');
+  try {
+    assert.match(runSampleCommand(['--dir', dir, 'init', '--now', NOW]), /Initialized/);
+    assert.match(
+      runSampleCommand(['--dir', dir, 'lookup', '--query', 'Q2Q']),
+      /No terms in the Syntactic Index yet/,
+    );
+    assert.match(
+      runSampleCommand(['--dir', dir, 'detect', '--text', 'We run Q2Q (Cue-to-Cue rehearsal) tonight']),
+      /\[first_use_flag\] Q2Q: Cue-to-Cue rehearsal/,
+    );
+    assert.match(
+      runSampleCommand(['--dir', dir, 'detect', '--text', 'We rehearse tonight (after the show)']),
+      /No first-use flags detected/,
+    );
+    runSampleCommand([
+      '--dir', dir, 'capture', '--term', 'Q2Q', '--definition', 'Cue-to-Cue rehearsal',
+      '--category', 'acronyms', '--source', 'first_use_flag', '--now', NOW,
+    ]);
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', dir, 'capture', '--term', 'q2q', '--definition', 'Dup',
+          '--category', 'acronyms', '--now', NOW,
+        ]),
+      /already in the Syntactic Index/i,
+    );
+    runSampleCommand([
+      '--dir', dir, 'capture', '--actor', 'agent', '--actor-id', 'agent-a',
+      '--term', 'FOH', '--definition', 'Front of House booth.', '--category', 'acronyms',
+      '--status', 'tentative', '--source', 'slash_si', '--now', NOW,
+    ]);
+    assert.ok(readFileSync(join(dir, INDEX_FILE), 'utf8').includes('[tentative] Front of House booth.'));
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', dir, 'undo', '--actor', 'agent', '--actor-id', 'agent-b',
+          '--target', 'op-2', '--now', NOW,
+        ]),
+      /own unconfirmed tentative capture/i,
+    );
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', dir, 'tune', '--actor', 'agent', '--actor-id', 'agent-a',
+          '--term', 'FOH', '--status', 'active', '--now', NOW,
+        ]),
+      /Only the person may promote/i,
+    );
+    runSampleCommand([
+      '--dir', dir, 'tune', '--term', 'FOH', '--status', 'active',
+      '--definition', 'Front of House sound and light booth.', '--now', NOW,
+    ]);
+    const dummySecret = ['sk', 'trial00001234'].join('-');
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', dir, 'capture', '--term', 'BadKey', '--definition', dummySecret,
+          '--category', 'conventions', '--now', NOW,
+        ]),
+      (err) => err.message === SECRET_REFUSAL && !err.message.includes(dummySecret),
+    );
+    const digestOut = runSampleCommand(['--dir', dir, 'digest', '--max-chars', '250']);
+    assert.ok(digestOut.startsWith(DIGEST_HEADER.trimEnd()));
+    assert.ok(digestOut.length <= 250);
+    assert.match(runSampleCommand(['--dir', dir, 'check']), /match/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
