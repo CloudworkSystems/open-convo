@@ -305,6 +305,14 @@ public enum FencedSeatbeltCompiler {
         ".config/muse", ".config/muse-fence", ".local/share/muse",
     ]
 
+    /// Canonical read-only runtime folders under `<home>` that `tools/fence/profile.mjs`
+    /// may include in `runtime_dirs` when present on disk. Any helper-supplied `runtimeDirs`
+    /// entry outside this allowlist AND outside Swift's resolved tool runtime roots is refused.
+    public static let canonicalRuntimeHomeDirs: [String] = [
+        ".nvm", ".volta", ".bun", ".asdf", ".local/bin", ".local/share/claude",
+        ".npm-global", "Library/pnpm", ".deno",
+    ]
+
     /// Escapes a path as a Seatbelt string literal.
     public static func sbString(_ value: String) -> String {
         let escaped = value
@@ -372,7 +380,13 @@ public enum FencedSeatbeltCompiler {
         guard profile.fenceVersion == 1 else {
             throw FencedSeatbeltError.unsupportedFenceVersion(profile.fenceVersion)
         }
-        guard !profile.jobId.isEmpty, profile.jobId.utf8.count <= 128,
+        guard !profile.jobId.isEmpty, profile.jobId.utf8.count <= 80,
+              !profile.jobId.hasPrefix(".staging-"),
+              profile.jobId != "__proto__", profile.jobId != "constructor", profile.jobId != "prototype",
+              let firstScalar = profile.jobId.unicodeScalars.first,
+              ((firstScalar.value >= 0x30 && firstScalar.value <= 0x39)
+                  || (firstScalar.value >= 0x41 && firstScalar.value <= 0x5A)
+                  || (firstScalar.value >= 0x61 && firstScalar.value <= 0x7A)),
               profile.jobId.unicodeScalars.allSatisfy({ s in
                   let v = s.value
                   return (v >= 0x30 && v <= 0x39)
@@ -465,6 +479,11 @@ public enum FencedSeatbeltCompiler {
             if !normalizedProtectedSet.contains(expectedRaw) && !normalizedProtectedSet.contains(expectedCan) {
                 throw FencedSeatbeltError.missingProtectedEntries
             }
+        }
+
+        // Reject overlap between runtimeDirs and workDir (Contract v3: runtimeDirs must sit outside workDir and protectedDirs)
+        for rDir in canonicalRuntimeDirs where FencedPathCanonicalizer.pathsOverlap(rDir, canonicalWorkDir) {
+            throw FencedSeatbeltError.protectedDirOverlap(rDir)
         }
 
         // Reject overlap between ANY granted path and ANY protectedDir (canonicalized)

@@ -998,3 +998,189 @@ public extension EngineHelperFenceProfile {
         )
     }
 }
+
+/// Concrete production `FencedAgentHelperBridging` adapter backed by `EngineHelperConnection`
+/// (`--contract 3`), bridging `FencedAgentLauncher` and `FencedSnapshotPruneScheduler`
+/// directly to the live `engine-helper` process over private stdio.
+public final class EngineHelperConnectionFenceBridge: FencedAgentHelperBridging, Sendable {
+    private let connection: EngineHelperConnection
+
+    public init(connection: EngineHelperConnection) {
+        self.connection = connection
+    }
+
+    public func claimDecision(decisionId: String, actionId: String, digest: String) async throws -> String {
+        let reply = try await connection.runFence { client in
+            try await client.claimDecision(decisionId: decisionId, actionId: actionId, digest: digest)
+        }
+        return reply.claimId
+    }
+
+    public func finishDecision(decisionId: String, claimId: String, outcome: String) async throws {
+        let mapped = EngineHelperDecisionCompletionOutcome(rawValue: outcome) ?? .unknown
+        _ = try await connection.runFence { client in
+            try await client.finishDecision(decisionId: decisionId, claimId: claimId, outcome: mapped)
+        }
+    }
+
+    public func createSnapshot(jobId: String, workDir: String) async throws {
+        _ = try await connection.runFence { client in
+            try await client.createSnapshot(jobId: jobId, workDir: workDir)
+        }
+    }
+
+    public func finishSnapshot(jobId: String, status: String) async throws {
+        let mapped: EngineHelperSnapshotCompletionStatus = (status == "completed") ? .completed : .interrupted
+        _ = try await connection.runFence { client in
+            try await client.finishSnapshot(jobId: jobId, status: mapped)
+        }
+    }
+
+    public func listActiveSnapshotJobIds() async throws -> [String] {
+        var activeIds: [String] = []
+        var cursor: String? = nil
+        var pages = 0
+        repeat {
+            let page = try await connection.runFence { [cursor] client in
+                try await client.listSnapshots(limit: 200, afterCursor: cursor)
+            }
+            for snap in page.snapshots where snap.status == "active" {
+                activeIds.append(snap.jobId)
+            }
+            cursor = page.truncated ? page.nextCursor : nil
+            pages += 1
+        } while cursor != nil && pages < 50
+        return activeIds
+    }
+
+    public func pruneSnapshots(retentionDays: Int) async throws -> Int {
+        let reply = try await connection.runFence { client in
+            try await client.pruneSnapshots(retentionDays: retentionDays)
+        }
+        return reply.removedCount
+    }
+
+    public func planProfile(jobId: String,
+                            workDir: String,
+                            readOnly: [String],
+                            tool: String,
+                            toolHome: String?,
+                            network: String,
+                            proxyPorts: [Int],
+                            denySubprocessExec: Bool,
+                            allowedExecBinary: String?,
+                            runtimeDirs: [String]) async throws -> FencedSeatbeltProfile {
+        let netMode = EngineHelperFenceNetworkMode(rawValue: network) ?? .none
+        let reply = try await connection.runFence { client in
+            try await client.planFenceProfile(
+                jobId: jobId,
+                workDir: workDir,
+                readOnly: readOnly.isEmpty ? nil : readOnly,
+                tool: tool,
+                toolHome: toolHome,
+                network: netMode,
+                proxyPorts: proxyPorts.isEmpty ? nil : proxyPorts,
+                denySubprocessExec: denySubprocessExec,
+                allowedExecBinary: allowedExecBinary
+            )
+        }
+        return reply.profile.toSeatbeltProfile()
+    }
+}
+
+/// Lifecycle maintenance wrapper in `EngineHelperClient` so `EngineHelperAppWiring` can run
+/// startup crash recovery, 24-hour 30-day snapshot pruning, production `FencedAgentLauncher`
+/// creation, and screen-lock / quit teardown without linking `ParticipantProcess` directly.
+public actor EngineHelperFenceMaintenance {
+    private let bridge: EngineHelperConnectionFenceBridge
+    private let scheduler: FencedSnapshotPruneScheduler
+    private let supervisorPath: String?
+    private let home: String
+    private var activeLauncher: FencedAgentLauncher?
+    private var lockObserver: NSObjectProtocol?
+
+    public init(connection: EngineHelperConnection,
+                supervisorPath: String? = nil,
+                retentionDays: Int = FencedSnapshotPruneScheduler.defaultRetentionDays,
+                interval: Duration = FencedSnapshotPruneScheduler.defaultInterval,
+                home: String = NSHomeDirectory()) {
+        let bridge = EngineHelperConnectionFenceBridge(connection: connection)
+        self.bridge = bridge
+        self.scheduler = FencedSnapshotPruneScheduler(helper: bridge, retentionDays: retentionDays, interval: interval)
+        self.supervisorPath = supervisorPath
+        self.home = home
+    }
+
+    public nonisolated var helperBridge: EngineHelperConnectionFenceBridge { bridge }
+
+    /// Creates and retains a production `FencedAgentLauncher` wired to this helper bridge,
+    /// `SupervisedFencedAgentSpawner`, the pinned `expectedFenceCode`, all required store paths,
+    /// and macOS sleep teardown (`startSleepObserver()`).
+    public func makeFencedLauncher(hostApprovals: ProviderHostApprovalStore,
+                                   meteredSpend: MeteredRouteSpendConfirmationOwner,
+                                   workspaceCenter: NotificationCenter,
+                                   expectedFenceCode: String?,
+                                   requiredProtectedStorePaths: [String],
+                                   allowUnfilteredNetwork: Bool = false) async -> FencedAgentLauncher? {
+        guard let supervisorPath else { return nil }
+        if let previous = activeLauncher {
+            await previous.stopSleepObserver()
+        }
+        let spawner = SupervisedFencedAgentSpawner(supervisorPath: supervisorPath)
+        let launcher = FencedAgentLauncher(
+            helper: bridge,
+            spawner: spawner,
+            hostApprovals: hostApprovals,
+            meteredSpend: meteredSpend,
+            workspaceCenter: workspaceCenter,
+            allowUnfilteredNetwork: allowUnfilteredNetwork,
+            home: home,
+            expectedFenceCode: expectedFenceCode,
+            requiredProtectedStorePaths: requiredProtectedStorePaths
+        )
+        await launcher.startSleepObserver()
+        activeLauncher = launcher
+        return launcher
+    }
+
+    /// Tears down any active fenced launch on macOS sleep/lock.
+    public func handleSystemSleep() async {
+        await activeLauncher?.handleSystemSleep()
+    }
+
+    /// Marks any dead `"active"` snapshots as `"interrupted"`, starts the startup + 24h prune loop,
+    /// and observes macOS screen lock to tear down any active fenced workers.
+    @discardableResult
+    public func startMaintenance() async -> Int {
+        if lockObserver == nil {
+            lockObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                Task { await self.handleSystemSleep() }
+            }
+        }
+        var recovered = 0
+        if let activeIds = try? await bridge.listActiveSnapshotJobIds() {
+            for jobId in activeIds {
+                if (try? await bridge.finishSnapshot(jobId: jobId, status: "interrupted")) != nil {
+                    recovered += 1
+                }
+            }
+        }
+        await scheduler.start()
+        return recovered
+    }
+
+    public func stopMaintenance() async {
+        if let observer = lockObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            lockObserver = nil
+        }
+        await activeLauncher?.stopSleepObserver()
+        await activeLauncher?.handleSystemSleep()
+        await scheduler.stop()
+    }
+}

@@ -41,13 +41,71 @@ public final class EngineJoin {
 
     /// The window's status line and the Runs screen's jobs.
     public let controls: EngineHelperDeskControls
+    /// Concrete Contract v3 helper bridge for `FencedAgentLauncher` (Test only).
+    public let fenceBridge: EngineHelperConnectionFenceBridge
+    /// Startup crash-recovery & 24-hour 30-day APFS snapshot prune lifecycle (Test only).
+    public let fenceMaintenance: EngineHelperFenceMaintenance
     private let connection: EngineHelperConnection
+    private let hasFenceSettings: @Sendable () -> Bool
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
 
-    init(connection: EngineHelperConnection, log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
+    init(connection: EngineHelperConnection,
+         supervisorPath: String? = nil,
+         hasFenceSettings: @escaping @Sendable () -> Bool = { false },
+         log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
         self.connection = connection
+        self.hasFenceSettings = hasFenceSettings
         self.log = log
         controls = EngineHelperDeskControls(connection: connection)
+        let maintenance = EngineHelperFenceMaintenance(connection: connection, supervisorPath: supervisorPath)
+        fenceMaintenance = maintenance
+        fenceBridge = maintenance.helperBridge
+    }
+
+    /// Returns all configured app/helper store paths (including SQLite WAL/SHM and approval journal)
+    /// that MUST appear in `protectedDirs` before compiling any fenced worker's SBPL (Requirement #7 / F1).
+    public nonisolated static func requiredProtectedStorePaths(for settings: EngineHelperSettings) -> [String] {
+        var paths: [String] = []
+        let logbook = settings.logbookPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !logbook.isEmpty {
+            paths.append(contentsOf: [logbook, "\(logbook)-wal", "\(logbook)-shm"])
+        }
+        if let memory = settings.memory {
+            let vault = memory.vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !vault.isEmpty { paths.append(vault) }
+            let memDb = memory.memoryDbPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !memDb.isEmpty {
+                paths.append(contentsOf: [memDb, "\(memDb)-wal", "\(memDb)-shm"])
+            }
+        }
+        if let fence = settings.fence {
+            let decDir = fence.decisionsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decDir.isEmpty { paths.append(decDir) }
+            let decStore = fence.decisionsStorePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decStore.isEmpty {
+                paths.append(contentsOf: [decStore, "\(decStore).journal.json"])
+            }
+            let snapsDir = fence.snapshotsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snapsDir.isEmpty { paths.append(snapsDir) }
+        }
+        return paths
+    }
+
+    /// Derives the pinned engine repo's `tools/fence` folder from `EngineHelperScript`
+    /// (`<repo>/tca/bridge/dist/helper/main.js` or `<repo>/tca/bridge/src/helper/main.ts`).
+    public nonisolated static func expectedFenceCode(for helperPath: String) -> String? {
+        let trimmed = helperPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        let url = URL(fileURLWithPath: trimmed).standardizedFileURL
+        // .../<repo>/tca/bridge/{dist|src}/helper/main.{js|ts} -> 5 parent hops to <repo>
+        let repoRoot = url
+            .deletingLastPathComponent() // helper
+            .deletingLastPathComponent() // dist or src
+            .deletingLastPathComponent() // bridge
+            .deletingLastPathComponent() // tca
+            .deletingLastPathComponent() // <repo>
+        guard repoRoot.path != "/" else { return nil }
+        return repoRoot.appendingPathComponent("tools/fence").standardizedFileURL.path
     }
 
     /// Whether the join is on for `identity`: the test copy only.
@@ -101,32 +159,48 @@ public final class EngineJoin {
             return nil
         }
         let box = DefaultsBox(defaults)
+        let supervisorPath = EngineHelperPlaces.supervisorPath(besides: executable)
         let connection = EngineHelperConnection(currentSettings: { EngineJoin.settings(from: box.defaults) },
-                                                supervisorPath: EngineHelperPlaces.supervisorPath(besides: executable),
+                                                supervisorPath: supervisorPath,
                                                 workParent: parent)
         log("engine.wiring.on", "")
-        return EngineJoin(connection: connection, log: log)
+        return EngineJoin(connection: connection,
+                          supervisorPath: supervisorPath,
+                          hasFenceSettings: { EngineJoin.settings(from: box.defaults).fence != nil },
+                          log: log)
     }
 
     /// The one start made without the owner asking, at launch. Returns at
-    /// once; the status line follows the result.
+    /// once; the status line follows the result. When Contract v3 fence mode is
+    /// running, automatically runs crash recovery for any dead active snapshots
+    /// and starts the startup + 24-hour 30-day snapshot prune scheduler.
     public func start() {
         let controls = self.controls
+        let maintenance = self.fenceMaintenance
+        let hasFenceSettings = self.hasFenceSettings
         let log = self.log
         Task {
             await controls.start()
             log("engine.start", "state=\(Self.logName(controls.state))")
+            if case .running = controls.state, hasFenceSettings() {
+                let recovered = await maintenance.startMaintenance()
+                if recovered > 0 {
+                    log("engine.fence.recovered", "count=\(recovered)")
+                }
+            }
         }
     }
 
-    /// The app's quit: says goodbye to the helper and waits, at most
-    /// `seconds`, for it to be gone. If it isn't by then, or the app is
-    /// killed instead of quitting, the supervisor ends it within seconds of
-    /// the app's exit (the kill proof).
+    /// The app's quit: stops the snapshot prune scheduler, says goodbye to the
+    /// helper and waits, at most `seconds`, for it to be gone. If it isn't by
+    /// then, or the app is killed instead of quitting, the supervisor ends it
+    /// within seconds of the app's exit (the kill proof).
     public nonisolated func sayGoodbyeAtQuit(waitingUpTo seconds: Double = 3) {
         let done = DispatchSemaphore(value: 0)
         let connection = self.connection
+        let maintenance = self.fenceMaintenance
         Task.detached {
+            await maintenance.stopMaintenance()
             await connection.stop()
             done.signal()
         }

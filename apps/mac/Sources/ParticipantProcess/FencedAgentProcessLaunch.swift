@@ -530,6 +530,10 @@ public enum FencedAgentLaunchError: Error, Equatable, Sendable {
     case spawnFailed(String)
     /// Requirement #6: Worker process group did not clear before lock release.
     case processGroupUncleared(jobId: String)
+    /// F5: Production `SupervisedFencedAgentSpawner` never runs unfenced jobs; refuse BEFORE claiming approval.
+    case unfencedSpawnerUnsupported
+    /// F3: A read-only job (`writable: false`) must place its project in `readOnly` outside scratch `workDir`.
+    case readOnlyJobRequiresDisjointReadOnlyFolder
 }
 
 public struct FencedAgentSpawnSpec: Equatable, Sendable {
@@ -580,7 +584,15 @@ public protocol FencedAgentRunningHandle: AnyObject, Sendable {
 }
 
 public protocol FencedAgentSpawning: Sendable {
+    /// True ONLY for simulated trial/test spawners capable of executing a simulated-only unfenced job.
+    /// Production `SupervisedFencedAgentSpawner` returns `false` so unfenced runs are rejected
+    /// BEFORE consuming any single-use approval claim.
+    var supportsSimulatedUnfencedOverride: Bool { get }
     func spawn(_ spec: FencedAgentSpawnSpec) async throws -> any FencedAgentRunningHandle
+}
+
+public extension FencedAgentSpawning {
+    var supportsSimulatedUnfencedOverride: Bool { false }
 }
 
 /// Concrete production `FencedAgentSpawning` backed by `ParticipantProcessSpawner`
@@ -655,7 +667,8 @@ public protocol FencedAgentHelperBridging: Sendable {
                      network: String,
                      proxyPorts: [Int],
                      denySubprocessExec: Bool,
-                     allowedExecBinary: String?) async throws -> FencedSeatbeltProfile
+                     allowedExecBinary: String?,
+                     runtimeDirs: [String]) async throws -> FencedSeatbeltProfile
 }
 
 public struct FencedAgentRunOutcome: Equatable, Sendable {
@@ -687,6 +700,8 @@ public actor FencedAgentLauncher {
     private let workspaceCenter: NotificationCenter
     private let allowUnfilteredNetwork: Bool
     private let home: String
+    private let expectedFenceCode: String?
+    private let requiredProtectedStorePaths: [String]
     private let runtimeDirResolver: @Sendable (String, String) throws -> [String]
 
     /// Canonical writable folders currently locked by an active or uncleared worker.
@@ -704,6 +719,8 @@ public actor FencedAgentLauncher {
                 workspaceCenter: NotificationCenter,
                 allowUnfilteredNetwork: Bool = false,
                 home: String = NSHomeDirectory(),
+                expectedFenceCode: String? = nil,
+                requiredProtectedStorePaths: [String] = [],
                 runtimeDirResolver: @escaping @Sendable (String, String) throws -> [String] = { bin, h in
                     try FencedToolRuntimeResolver.resolveRuntimeDirectories(forBinary: bin, home: h)
                 }) {
@@ -714,6 +731,8 @@ public actor FencedAgentLauncher {
         self.workspaceCenter = workspaceCenter
         self.allowUnfilteredNetwork = allowUnfilteredNetwork
         self.home = home
+        self.expectedFenceCode = expectedFenceCode
+        self.requiredProtectedStorePaths = requiredProtectedStorePaths
         self.runtimeDirResolver = runtimeDirResolver
     }
 
@@ -768,10 +787,14 @@ public actor FencedAgentLauncher {
                     inheritedEnvironment: [String] = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }) async throws -> FencedAgentRunOutcome {
         let startSleepEpoch = sleepEpoch
 
-        // 1. Requirement #5: Real provider workers are ALWAYS refused unfenced override BEFORE spawn.
+        // 1. Requirement #5 & F5: Real provider workers are ALWAYS refused unfenced override BEFORE spawn,
+        //    and unsupported spawners are refused BEFORE consuming any single-use decision claim.
         if request.unfencedOverride != nil {
             if case .realProvider(let providerId) = request.workerKind {
                 throw FencedAgentLaunchError.realProviderUnfencedOverrideRefused(providerId: providerId)
+            }
+            guard spawner.supportsSimulatedUnfencedOverride else {
+                throw FencedAgentLaunchError.unfencedSpawnerUnsupported
             }
         }
 
@@ -808,17 +831,29 @@ public actor FencedAgentLauncher {
         }
 
         // 5. Exclusive writable-folder isolation (blocks concurrent writers AND uncleared-group locks).
+        //    Because canonical Seatbelt SBPL always grants `file-write*` to `workDir`, EVERY launch
+        //    locks AND snapshots `workDir`. For `writable == false`, the target project must sit in
+        //    `readOnly` strictly disjoint from scratch `workDir` (F3).
         guard let canonicalWork = FencedPathCanonicalizer.resolveCanonical(request.workDir) else {
             throw FencedAgentLaunchError.invalidRequestPath(request.workDir)
         }
-        if request.writable {
-            for (_, existingWork) in lockedWorkDirs where FencedPathCanonicalizer.pathsOverlap(canonicalWork, existingWork) {
-                throw FencedAgentLaunchError.workspaceBusy(request.workDir)
+        if !request.writable {
+            guard !request.readOnly.isEmpty else {
+                throw FencedAgentLaunchError.readOnlyJobRequiresDisjointReadOnlyFolder
             }
-            lockedWorkDirs[request.jobId] = canonicalWork
+            for ro in request.readOnly {
+                guard let canonicalRO = FencedPathCanonicalizer.resolveCanonical(ro),
+                      !FencedPathCanonicalizer.pathsOverlap(canonicalWork, canonicalRO) else {
+                    throw FencedAgentLaunchError.readOnlyJobRequiresDisjointReadOnlyFolder
+                }
+            }
         }
+        for (_, existingWork) in lockedWorkDirs where FencedPathCanonicalizer.pathsOverlap(canonicalWork, existingWork) {
+            throw FencedAgentLaunchError.workspaceBusy(request.workDir)
+        }
+        lockedWorkDirs[request.jobId] = canonicalWork
 
-        var releaseLockOnExit = request.writable
+        var releaseLockOnExit = true
         defer {
             if releaseLockOnExit {
                 lockedWorkDirs.removeValue(forKey: request.jobId)
@@ -842,16 +877,14 @@ public actor FencedAgentLauncher {
             }
         }
 
-        // 7. Mandatory pre-launch APFS snapshot creation before any writable launch.
-        if request.writable {
-            do {
-                try await helper.createSnapshot(jobId: request.jobId, workDir: request.workDir)
-            } catch {
-                if let claimed = claimedOverride {
-                    try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
-                }
-                throw FencedAgentLaunchError.snapshotCreateFailed(String(describing: error))
+        // 7. Mandatory pre-launch APFS snapshot creation before EVERY launch whose `workDir` is writable in Seatbelt (F3).
+        do {
+            try await helper.createSnapshot(jobId: request.jobId, workDir: request.workDir)
+        } catch {
+            if let claimed = claimedOverride {
+                try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
             }
+            throw FencedAgentLaunchError.snapshotCreateFailed(String(describing: error))
         }
 
         // 8. Plan, cross-check against request, and compile/verify canonical Seatbelt SBPL.
@@ -873,30 +906,37 @@ public actor FencedAgentLauncher {
                     network: request.network,
                     proxyPorts: request.proxyPorts,
                     denySubprocessExec: request.denySubprocessExec,
-                    allowedExecBinary: request.allowedExecBinary
+                    allowedExecBinary: request.allowedExecBinary,
+                    runtimeDirs: resolvedToolRuntimeDirs
                 )
             } catch {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 throw FencedAgentLaunchError.profilePlanFailed(String(describing: error))
             }
 
-            // Cross-check every security-critical field of the helper's reply against `request`
-            // so a tampered or buggy helper reply can NEVER downgrade the fence.
+            // Cross-check every security-critical field of the helper's reply against `request`,
+            // `expectedFenceCode`, `requiredProtectedStorePaths`, and `resolvedToolRuntimeDirs` (F1 + F2),
+            // and ensure trusted resolved runtime roots reach the compiled SBPL.
+            let compiledProfile: FencedSeatbeltProfile
             do {
-                try verifyPlannedProfile(plannedProfile, matches: request, resolvedRuntimeDirs: resolvedToolRuntimeDirs)
+                compiledProfile = try verifyAndFinalizePlannedProfile(
+                    plannedProfile,
+                    matches: request,
+                    resolvedRuntimeDirs: resolvedToolRuntimeDirs
+                )
             } catch let mismatch as FencedAgentLaunchError {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 throw mismatch
             }
 
             let sbpl: String
             do {
-                sbpl = try FencedSeatbeltCompiler.compile(plannedProfile, allowUnfilteredNetwork: allowUnfilteredNetwork)
+                sbpl = try FencedSeatbeltCompiler.compile(compiledProfile, allowUnfilteredNetwork: allowUnfilteredNetwork)
             } catch let sbplErr as FencedSeatbeltError {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 throw FencedAgentLaunchError.sbplValidationFailed(sbplErr)
             } catch {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 throw FencedAgentLaunchError.profilePlanFailed(String(describing: error))
             }
 
@@ -907,7 +947,7 @@ public actor FencedAgentLauncher {
                 proxyPort: request.proxyPorts.first,
                 realHome: home
             ) else {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 throw FencedAgentLaunchError.environmentBuildFailed
             }
 
@@ -917,7 +957,7 @@ public actor FencedAgentLauncher {
                 workerArguments: request.workerArguments
             )
             guard FencedAgentCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: args, realHome: home) else {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 throw FencedAgentLaunchError.commandLinePinFailed
             }
 
@@ -940,7 +980,7 @@ public actor FencedAgentLauncher {
                 proxyPort: request.proxyPorts.first,
                 realHome: home
             ) else {
-                if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+                try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
                 if let claimed = claimedOverride {
                     try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
                 }
@@ -960,7 +1000,7 @@ public actor FencedAgentLauncher {
 
         // 9. Spawn supervised worker (with sleepEpoch race check).
         if sleepEpoch != startSleepEpoch {
-            if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+            try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
             if let claimed = claimedOverride {
                 try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
             }
@@ -977,7 +1017,7 @@ public actor FencedAgentLauncher {
         do {
             handle = try await spawner.spawn(spec)
         } catch {
-            if request.writable { try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted") }
+            try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
             if let claimed = claimedOverride {
                 try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
             }
@@ -1008,12 +1048,10 @@ public actor FencedAgentLauncher {
         let decisionOutcome = (exit.cleanExit && !interruptedBySleep) ? "done" : "failed"
 
         var snapshotFinishError: Error?
-        if request.writable {
-            do {
-                try await helper.finishSnapshot(jobId: request.jobId, status: finalSnapshotStatus)
-            } catch {
-                snapshotFinishError = error
-            }
+        do {
+            try await helper.finishSnapshot(jobId: request.jobId, status: finalSnapshotStatus)
+        } catch {
+            snapshotFinishError = error
         }
         if let claimed = claimedOverride {
             try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: decisionOutcome)
@@ -1054,9 +1092,9 @@ public actor FencedAgentLauncher {
         }
     }
 
-    private func verifyPlannedProfile(_ planned: FencedSeatbeltProfile,
-                                      matches request: FencedAgentJobRequest,
-                                      resolvedRuntimeDirs: [String]) throws {
+    private func verifyAndFinalizePlannedProfile(_ planned: FencedSeatbeltProfile,
+                                                 matches request: FencedAgentJobRequest,
+                                                 resolvedRuntimeDirs: [String]) throws -> FencedSeatbeltProfile {
         func norm(_ path: String) -> String {
             FencedPathCanonicalizer.normalize(FencedPathCanonicalizer.resolveCanonical(path) ?? path)
         }
@@ -1101,19 +1139,87 @@ public actor FencedAgentLauncher {
                 throw FencedAgentLaunchError.profileMismatch("toolDirs")
             }
         }
-        // Refuse any helper-supplied fenceCode or runtimeDirs overlapping real ~/.tca.
+
+        // F1: Verify `fenceCode` matches the pinned helper's own `tools/fence` when configured, and never overlaps ~/.tca.
         if FencedPathCanonicalizer.overlapsRealTca(planned.fenceCode, home: home) {
             throw FencedAgentLaunchError.profileMismatch("fenceCode")
         }
-        for dir in planned.runtimeDirs where FencedPathCanonicalizer.overlapsRealTca(dir, home: home) {
-            throw FencedAgentLaunchError.profileMismatch("runtimeDirs")
+        if let expectedFenceCode, norm(planned.fenceCode) != norm(expectedFenceCode) {
+            throw FencedAgentLaunchError.profileMismatch("fenceCode")
         }
-        for dir in resolvedRuntimeDirs {
-            guard !FencedPathCanonicalizer.isBroadRoot(dir, home: home),
-                  !FencedPathCanonicalizer.overlapsRealTca(dir, home: home) else {
-                throw FencedAgentLaunchError.toolRuntimeResolutionFailed(dir)
+
+        // F1: Verify EVERY required app/helper store path is covered by `planned.protectedDirs`
+        //     (decisions dir/store/journal, trace.db + WAL/SHM, memory.db + WAL/SHM, vault, snapshotsDir).
+        let canonicalProtectedDirs = planned.protectedDirs.compactMap { FencedPathCanonicalizer.resolveCanonical($0) }
+        for reqStore in requiredProtectedStorePaths {
+            guard let canonicalReq = FencedPathCanonicalizer.resolveCanonical(reqStore) else {
+                throw FencedAgentLaunchError.profileMismatch("protectedDirs")
+            }
+            let covered = canonicalProtectedDirs.contains { FencedPathCanonicalizer.isSameOrInside(canonicalReq, directory: $0) }
+            guard covered else {
+                throw FencedAgentLaunchError.profileMismatch("protectedDirs")
             }
         }
+
+        // F1 + F2: Validate resolved tool runtime dirs and refuse ANY helper-invented untrusted runtimeDir
+        //          or any runtimeDir overlapping workDir, protectedDirs, broad roots, or ~/.tca.
+        //          Trusted helper runtime dirs are strictly limited to resolved tool runtime roots
+        //          plus the canonical `RUNTIME_HOME_DIRS` under `home` (never e.g. `~/Documents`).
+        let canonicalWorkDir = FencedPathCanonicalizer.resolveCanonical(planned.workDir) ?? planned.workDir
+        var trustedRuntimeNorms = Set<String>()
+        for rel in FencedSeatbeltCompiler.canonicalRuntimeHomeDirs {
+            let candidate = "\(home)/\(rel)"
+            if let canonicalCandidate = FencedPathCanonicalizer.resolveCanonical(candidate),
+               !FencedPathCanonicalizer.isBroadRoot(canonicalCandidate, home: home),
+               !FencedPathCanonicalizer.overlapsRealTca(canonicalCandidate, home: home),
+               !FencedPathCanonicalizer.pathsOverlap(canonicalCandidate, canonicalWorkDir),
+               !canonicalProtectedDirs.contains(where: { FencedPathCanonicalizer.pathsOverlap(canonicalCandidate, $0) }) {
+                trustedRuntimeNorms.insert(FencedPathCanonicalizer.normalize(canonicalCandidate))
+            }
+        }
+        var mergedRuntimeDirs: [String] = []
+        var seenMergedNorms = Set<String>()
+        for dir in resolvedRuntimeDirs {
+            guard let canonicalDir = FencedPathCanonicalizer.resolveCanonical(dir),
+                  !FencedPathCanonicalizer.isBroadRoot(dir, home: home),
+                  !FencedPathCanonicalizer.isBroadRoot(canonicalDir, home: home),
+                  !FencedPathCanonicalizer.overlapsRealTca(dir, home: home),
+                  !FencedPathCanonicalizer.overlapsRealTca(canonicalDir, home: home),
+                  !FencedPathCanonicalizer.pathsOverlap(canonicalDir, canonicalWorkDir),
+                  !canonicalProtectedDirs.contains(where: { FencedPathCanonicalizer.pathsOverlap(canonicalDir, $0) }) else {
+                throw FencedAgentLaunchError.toolRuntimeResolutionFailed(dir)
+            }
+            let n = FencedPathCanonicalizer.normalize(canonicalDir)
+            trustedRuntimeNorms.insert(n)
+            if seenMergedNorms.insert(n).inserted {
+                mergedRuntimeDirs.append(canonicalDir)
+            }
+        }
+        for dir in planned.runtimeDirs {
+            guard let canonicalDir = FencedPathCanonicalizer.resolveCanonical(dir),
+                  !FencedPathCanonicalizer.isBroadRoot(dir, home: home),
+                  !FencedPathCanonicalizer.isBroadRoot(canonicalDir, home: home),
+                  !FencedPathCanonicalizer.overlapsRealTca(dir, home: home),
+                  !FencedPathCanonicalizer.overlapsRealTca(canonicalDir, home: home),
+                  !FencedPathCanonicalizer.pathsOverlap(canonicalDir, canonicalWorkDir),
+                  !canonicalProtectedDirs.contains(where: { FencedPathCanonicalizer.pathsOverlap(canonicalDir, $0) }) else {
+                throw FencedAgentLaunchError.profileMismatch("runtimeDirs")
+            }
+            let n = FencedPathCanonicalizer.normalize(canonicalDir)
+            // Every helper-returned runtimeDir must belong to the trusted allowlist (resolved tool
+            // runtime dirs or canonical RUNTIME_HOME_DIRS) so a buggy/tampered helper reply can NEVER
+            // widen read access to e.g. ~/Documents!
+            guard trustedRuntimeNorms.contains(n) else {
+                throw FencedAgentLaunchError.profileMismatch("runtimeDirs")
+            }
+            if seenMergedNorms.insert(n).inserted {
+                mergedRuntimeDirs.append(canonicalDir)
+            }
+        }
+
+        var finalized = planned
+        finalized.runtimeDirs = mergedRuntimeDirs
+        return finalized
     }
 }
 

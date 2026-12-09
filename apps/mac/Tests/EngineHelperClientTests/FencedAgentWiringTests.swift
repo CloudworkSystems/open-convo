@@ -100,16 +100,21 @@ private final class RecordingFencedHandle: FencedAgentRunningHandle, @unchecked 
 /// without ever executing an external process.
 private final class RecordingFencedSpawner: FencedAgentSpawning, @unchecked Sendable {
     private let lock = NSLock()
+    let supportsSimulatedUnfencedOverride: Bool
     private(set) var recordedSpecs: [FencedAgentSpawnSpec] = []
     private let spawnHook: (@Sendable (FencedAgentSpawnSpec) async -> RecordingFencedHandle)
 
-    init(handleFactory: @escaping @Sendable (FencedAgentSpawnSpec) -> RecordingFencedHandle = { _ in
+    init(supportsSimulatedUnfencedOverride: Bool = true,
+         handleFactory: @escaping @Sendable (FencedAgentSpawnSpec) -> RecordingFencedHandle = { _ in
         RecordingFencedHandle(immediateExit: FencedAgentRunExit(cleanExit: true, groupCleared: true))
     }) {
+        self.supportsSimulatedUnfencedOverride = supportsSimulatedUnfencedOverride
         self.spawnHook = { spec in handleFactory(spec) }
     }
 
-    init(asyncSpawnHook: @escaping @Sendable (FencedAgentSpawnSpec) async -> RecordingFencedHandle) {
+    init(supportsSimulatedUnfencedOverride: Bool = true,
+         asyncSpawnHook: @escaping @Sendable (FencedAgentSpawnSpec) async -> RecordingFencedHandle) {
+        self.supportsSimulatedUnfencedOverride = supportsSimulatedUnfencedOverride
         self.spawnHook = asyncSpawnHook
     }
 
@@ -134,6 +139,8 @@ private final class FakeFencedHelperBridge: FencedAgentHelperBridging, @unchecke
     private(set) var claimedDecisions: [String] = []
     private(set) var finishedDecisions: [(decisionId: String, outcome: String)] = []
     private(set) var pruneCalls: [Int] = []
+
+    private(set) var recordedPlanRuntimeDirs: [[String]] = []
 
     init(profile: FencedSeatbeltProfile) {
         self.profileToReturn = profile
@@ -176,7 +183,9 @@ private final class FakeFencedHelperBridge: FencedAgentHelperBridging, @unchecke
                      network: String,
                      proxyPorts: [Int],
                      denySubprocessExec: Bool,
-                     allowedExecBinary: String?) async throws -> FencedSeatbeltProfile {
+                     allowedExecBinary: String?,
+                     runtimeDirs: [String]) async throws -> FencedSeatbeltProfile {
+        lock.withLock { recordedPlanRuntimeDirs.append(runtimeDirs) }
         var copy = profileToReturn
         copy.jobId = jobId
         copy.workDir = workDir
@@ -184,6 +193,7 @@ private final class FakeFencedHelperBridge: FencedAgentHelperBridging, @unchecke
         copy.tool = tool
         copy.toolHome = toolHome
         if toolHome == nil { copy.toolDirs = [] }
+        copy.runtimeDirs = runtimeDirs
         copy.network = network
         copy.proxyPorts = proxyPorts
         copy.denySubprocessExec = denySubprocessExec
@@ -752,5 +762,168 @@ struct FencedAgentWiringTests {
         #expect(await scheduler.totalRemoved == 2)
         #expect(raceHelper.pruneCalls == [30])
         await scheduler.stop()
+    }
+
+    @Test("F1/F2/F3/F5 regressions: store protectedDirs + expectedFenceCode + untrusted runtimeDirs refused, resolved Cellar runtime reaches compiled SBPL, writable:false still snapshots/locks, and unsupported spawner never burns override claim")
+    func pr364ReviewFindingsRegressions() async throws {
+        let root = try makeTempDir(prefix: "pr2b-f1-f5-")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let workDir = root.appendingPathComponent("scratch-work", isDirectory: true)
+        let projectRO = root.appendingPathComponent("project-ro", isDirectory: true)
+        let expectedFence = root.appendingPathComponent("repo/tools/fence", isDirectory: true)
+        let wrongFence = root.appendingPathComponent("other/fence", isDirectory: true)
+        let cellarRoot = root.appendingPathComponent("homebrew/Cellar/invented-cli/1.0.0", isDirectory: true)
+        let cellarBinDir = cellarRoot.appendingPathComponent("bin", isDirectory: true)
+        let decisionsDir = root.appendingPathComponent("stores/decisions", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("stores/vault", isDirectory: true)
+        let snapshotsDir = root.appendingPathComponent("stores/snapshots", isDirectory: true)
+        let hostStoreFile = root.appendingPathComponent("host-approvals.json")
+        for dir in [fakeHome, workDir, projectRO, expectedFence, wrongFence, cellarBinDir, decisionsDir, vaultDir, snapshotsDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let cellarBinary = cellarBinDir.appendingPathComponent("worker")
+        try Data("#!/bin/sh\n".utf8).write(to: cellarBinary)
+
+        var baseProfile = SBPLVectors.parseProfile(SBPLVectors.cases[1]["profile"] as! [String: Any])
+        baseProfile.home = fakeHome.path
+        baseProfile.workDir = workDir.path
+        baseProfile.readOnly = [projectRO.path]
+        baseProfile.fenceCode = expectedFence.path
+        baseProfile.toolHome = nil
+        baseProfile.toolDirs = []
+        baseProfile.protectedDirs = (FencedSeatbeltCompiler.mandatoryProtectedHomeSubdirs + FencedSeatbeltCompiler.allToolHomeSubdirs)
+            .map { fakeHome.appendingPathComponent($0).path }
+            + [decisionsDir.path, vaultDir.path, snapshotsDir.path]
+
+        let hostStore = ProviderHostApprovalStore(fileURL: hostStoreFile)
+        let spendOwner = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+
+        // F1a: Tampered helper adding untrusted ~/Documents to runtimeDirs MUST be refused with zero spawns
+        let docsDir = fakeHome.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        let helperUntrustedRT = FakeFencedHelperBridge(profile: baseProfile)
+        helperUntrustedRT.tamperPlannedProfile = { p in p.runtimeDirs = [docsDir.path] }
+        let spawnerF1 = RecordingFencedSpawner()
+        let launcherF1 = FencedAgentLauncher(
+            helper: helperUntrustedRT, spawner: spawnerF1, hostApprovals: hostStore,
+            meteredSpend: spendOwner, workspaceCenter: NotificationCenter(), home: fakeHome.path,
+            expectedFenceCode: expectedFence.path,
+            requiredProtectedStorePaths: [decisionsDir.path, vaultDir.path, snapshotsDir.path],
+            runtimeDirResolver: { _, _ in [cellarRoot.path] }
+        )
+        do {
+            _ = try await launcherF1.run(FencedAgentJobRequest(
+                jobId: "job-untrusted-rt", workerKind: .simulatedTestWorker, workerBinary: cellarBinary.path,
+                workDir: workDir.path, readOnly: [projectRO.path], network: "proxy", proxyPorts: [18080]
+            ))
+            Issue.record("expected untrusted runtimeDirs refusal")
+        } catch let err as FencedAgentLaunchError {
+            #expect(err == .profileMismatch("runtimeDirs"))
+        }
+        #expect(spawnerF1.spawnCount == 0)
+
+        // F1b: Wrong fenceCode MUST be refused with zero spawns
+        let helperWrongFence = FakeFencedHelperBridge(profile: baseProfile)
+        helperWrongFence.tamperPlannedProfile = { p in p.fenceCode = wrongFence.path }
+        let launcherWrongFence = FencedAgentLauncher(
+            helper: helperWrongFence, spawner: spawnerF1, hostApprovals: hostStore,
+            meteredSpend: spendOwner, workspaceCenter: NotificationCenter(), home: fakeHome.path,
+            expectedFenceCode: expectedFence.path,
+            requiredProtectedStorePaths: [decisionsDir.path, vaultDir.path, snapshotsDir.path],
+            runtimeDirResolver: { _, _ in [cellarRoot.path] }
+        )
+        do {
+            _ = try await launcherWrongFence.run(FencedAgentJobRequest(
+                jobId: "job-wrong-fence", workerKind: .simulatedTestWorker, workerBinary: cellarBinary.path,
+                workDir: workDir.path, readOnly: [projectRO.path], network: "proxy", proxyPorts: [18080]
+            ))
+            Issue.record("expected wrong fenceCode refusal")
+        } catch let err as FencedAgentLaunchError {
+            #expect(err == .profileMismatch("fenceCode"))
+        }
+        #expect(spawnerF1.spawnCount == 0)
+
+        // F1c: Missing required helper store (vaultDir) from protectedDirs MUST be refused with zero spawns
+        let helperMissingStore = FakeFencedHelperBridge(profile: baseProfile)
+        helperMissingStore.tamperPlannedProfile = { p in p.protectedDirs.removeAll { $0 == vaultDir.path } }
+        let launcherMissingStore = FencedAgentLauncher(
+            helper: helperMissingStore, spawner: spawnerF1, hostApprovals: hostStore,
+            meteredSpend: spendOwner, workspaceCenter: NotificationCenter(), home: fakeHome.path,
+            expectedFenceCode: expectedFence.path,
+            requiredProtectedStorePaths: [decisionsDir.path, vaultDir.path, snapshotsDir.path],
+            runtimeDirResolver: { _, _ in [cellarRoot.path] }
+        )
+        do {
+            _ = try await launcherMissingStore.run(FencedAgentJobRequest(
+                jobId: "job-missing-store", workerKind: .simulatedTestWorker, workerBinary: cellarBinary.path,
+                workDir: workDir.path, readOnly: [projectRO.path], network: "proxy", proxyPorts: [18080]
+            ))
+            Issue.record("expected missing protectedDirs store refusal")
+        } catch let err as FencedAgentLaunchError {
+            #expect(err == .profileMismatch("protectedDirs"))
+        }
+        #expect(spawnerF1.spawnCount == 0)
+
+        // F2 + F3: Resolved Cellar runtime root reaches compiled SBPL, AND writable:false STILL creates snapshot + locks workDir!
+        let helperGood = FakeFencedHelperBridge(profile: baseProfile)
+        let spawnerGood = RecordingFencedSpawner()
+        let launcherGood = FencedAgentLauncher(
+            helper: helperGood, spawner: spawnerGood, hostApprovals: hostStore,
+            meteredSpend: spendOwner, workspaceCenter: NotificationCenter(), home: fakeHome.path,
+            expectedFenceCode: expectedFence.path,
+            requiredProtectedStorePaths: [decisionsDir.path, vaultDir.path, snapshotsDir.path],
+            runtimeDirResolver: { _, _ in [cellarRoot.path] }
+        )
+        // writable: false without a disjoint readOnly folder is refused
+        do {
+            _ = try await launcherGood.run(FencedAgentJobRequest(
+                jobId: "job-ro-bad", workerKind: .simulatedTestWorker, workerBinary: cellarBinary.path,
+                workDir: workDir.path, readOnly: [], network: "proxy", proxyPorts: [18080], writable: false
+            ))
+            Issue.record("expected readOnlyJobRequiresDisjointReadOnlyFolder")
+        } catch let err as FencedAgentLaunchError {
+            #expect(err == .readOnlyJobRequiresDisjointReadOnlyFolder)
+        }
+        // writable: false with disjoint readOnly succeeds, snapshots workDir, AND includes resolved Cellar root in compiled SBPL!
+        let roOutcome = try await launcherGood.run(FencedAgentJobRequest(
+            jobId: "job-ro-good", workerKind: .simulatedTestWorker, workerBinary: cellarBinary.path,
+            workDir: workDir.path, readOnly: [projectRO.path], network: "proxy", proxyPorts: [18080], writable: false
+        ))
+        #expect(roOutcome.snapshotStatus == "completed")
+        #expect(helperGood.createdSnapshots == ["job-ro-good"])
+        #expect(helperGood.recordedPlanRuntimeDirs == [[cellarRoot.path]])
+        let compiledSBPL = try #require(spawnerGood.recordedSpecs.first?.compiledSBPL)
+        let canonicalCellar = try #require(FencedPathCanonicalizer.resolveCanonical(cellarRoot.path))
+        #expect(compiledSBPL.contains("(subpath \"\(canonicalCellar)\")"), "resolved Cellar runtime must appear in compiled SBPL")
+
+        // F5: Production-style spawner (`supportsSimulatedUnfencedOverride == false`) refuses BEFORE claiming single-use approval!
+        let helperNoClaim = FakeFencedHelperBridge(profile: baseProfile)
+        let prodLikeSpawner = RecordingFencedSpawner(supportsSimulatedUnfencedOverride: false)
+        let launcherF5 = FencedAgentLauncher(
+            helper: helperNoClaim, spawner: prodLikeSpawner, hostApprovals: hostStore,
+            meteredSpend: spendOwner, workspaceCenter: NotificationCenter(), home: fakeHome.path,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        do {
+            _ = try await launcherF5.run(FencedAgentJobRequest(
+                jobId: "job-sim-unfenced",
+                workerKind: .simulatedTestWorker,
+                workerBinary: cellarBinary.path,
+                workDir: workDir.path,
+                network: "none",
+                unfencedOverride: FencedAgentUnfencedOverrideApproval(
+                    decisionId: "dec-sim-1",
+                    actionId: "fence.unfenced-override:job-sim-unfenced",
+                    digest: String(repeating: "a", count: 64)
+                )
+            ))
+            Issue.record("expected unfencedSpawnerUnsupported")
+        } catch let err as FencedAgentLaunchError {
+            #expect(err == .unfencedSpawnerUnsupported)
+        }
+        #expect(helperNoClaim.claimedDecisions.isEmpty, "unsupported spawner must NEVER consume the owner's single-use claim")
+        #expect(prodLikeSpawner.spawnCount == 0)
     }
 }

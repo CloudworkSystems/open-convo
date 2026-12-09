@@ -34,5 +34,25 @@ struct EngineJoinFenceTests {
         #expect(!EngineJoin.turnsOn(for: .release))
         #expect(EngineJoin.turnsOn(for: .test))
         #expect(EngineJoin.logName(.fenceSettingsRefused("refused")) == "fence-settings-refused")
+
+        // F1 + F4: requiredProtectedStorePaths covers all helper stores & WAL/SHM/journal sidecars,
+        // and expectedFenceCode derives `<repo>/tools/fence` from EngineHelperScript.
+        let required = Set(EngineJoin.requiredProtectedStorePaths(for: parsed))
+        for expected in [
+            "/tmp/invented/trace.db",
+            "/tmp/invented/trace.db-wal",
+            "/tmp/invented/trace.db-shm",
+            "/tmp/invented/vault",
+            "/tmp/invented/memory.db",
+            "/tmp/invented/memory.db-wal",
+            "/tmp/invented/memory.db-shm",
+            "/tmp/invented/decisions",
+            "/tmp/invented/decisions-state/head.json",
+            "/tmp/invented/decisions-state/head.json.journal.json",
+            "/tmp/invented/snapshots",
+        ] {
+            #expect(required.contains(expected), "missing required protected store \(expected)")
+        }
+        #expect(EngineJoin.expectedFenceCode(for: "/opt/invented/CONVO-CORE/tca/bridge/dist/helper/main.js") == "/opt/invented/CONVO-CORE/tools/fence")
     }
 }
