@@ -1088,47 +1088,135 @@ public final class EngineHelperConnectionFenceBridge: FencedAgentHelperBridging,
     }
 }
 
+public extension EngineHelperSettings {
+    /// Returns all configured app/helper store paths (including SQLite WAL/SHM and approval journal)
+    /// that MUST appear in `protectedDirs` before compiling any fenced worker's SBPL (Requirement #7 / F1).
+    var requiredProtectedStorePaths: [String] {
+        var paths: [String] = []
+        let logbook = logbookPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !logbook.isEmpty {
+            paths.append(contentsOf: [logbook, "\(logbook)-wal", "\(logbook)-shm"])
+        }
+        if let memory {
+            let vault = memory.vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !vault.isEmpty { paths.append(vault) }
+            let memDb = memory.memoryDbPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !memDb.isEmpty {
+                paths.append(contentsOf: [memDb, "\(memDb)-wal", "\(memDb)-shm"])
+            }
+        }
+        if let fence {
+            let decDir = fence.decisionsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decDir.isEmpty { paths.append(decDir) }
+            let decStore = fence.decisionsStorePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decStore.isEmpty {
+                paths.append(contentsOf: [decStore, "\(decStore).journal.json"])
+            }
+            let snapsDir = fence.snapshotsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !snapsDir.isEmpty { paths.append(snapsDir) }
+        }
+        return paths
+    }
+
+    /// Derives the pinned engine repo's `tools/fence` folder from `helperPath`
+    /// (`<repo>/tca/bridge/dist/helper/main.js` or `<repo>/tca/bridge/src/helper/main.ts`).
+    var expectedFenceCode: String? {
+        Self.expectedFenceCode(for: helperPath)
+    }
+
+    static func expectedFenceCode(for helperPath: String) -> String? {
+        let trimmed = helperPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        let url = URL(fileURLWithPath: trimmed).standardizedFileURL
+        // .../<repo>/tca/bridge/{dist|src}/helper/main.{js|ts} -> 5 parent hops to <repo>
+        let repoRoot = url
+            .deletingLastPathComponent() // helper
+            .deletingLastPathComponent() // dist or src
+            .deletingLastPathComponent() // bridge
+            .deletingLastPathComponent() // tca
+            .deletingLastPathComponent() // <repo>
+        guard repoRoot.path != "/" else { return nil }
+        return repoRoot.appendingPathComponent("tools/fence").standardizedFileURL.path
+    }
+}
+
 /// Lifecycle maintenance wrapper in `EngineHelperClient` so `EngineHelperAppWiring` can run
-/// startup crash recovery, 24-hour 30-day snapshot pruning, production `FencedAgentLauncher`
-/// creation, and screen-lock / quit teardown without linking `ParticipantProcess` directly.
+/// dead-PID-verified startup crash recovery, 24-hour 30-day snapshot pruning, singleton production
+/// `FencedAgentLauncher` creation (auto-deriving `expectedFenceCode` and `requiredProtectedStorePaths`),
+/// and screen-lock / quit teardown without linking `ParticipantProcess` directly.
 public actor EngineHelperFenceMaintenance {
-    private let bridge: EngineHelperConnectionFenceBridge
+    private let helper: any FencedAgentHelperBridging
+    private let connectionBridge: EngineHelperConnectionFenceBridge?
     private let scheduler: FencedSnapshotPruneScheduler
+    private let currentSettings: @Sendable () -> EngineHelperSettings
     private let supervisorPath: String?
+    private let processRegistry: FencedWorkerProcessRegistry?
     private let home: String
     private var activeLauncher: FencedAgentLauncher?
     private var lockObserver: NSObjectProtocol?
 
     public init(connection: EngineHelperConnection,
+                currentSettings: @escaping @Sendable () -> EngineHelperSettings = {
+                    EngineHelperSettings(nodePath: "", helperPath: "", logbookPath: "")
+                },
                 supervisorPath: String? = nil,
+                processRegistryDirectory: URL? = nil,
                 retentionDays: Int = FencedSnapshotPruneScheduler.defaultRetentionDays,
                 interval: Duration = FencedSnapshotPruneScheduler.defaultInterval,
                 home: String = NSHomeDirectory()) {
         let bridge = EngineHelperConnectionFenceBridge(connection: connection)
-        self.bridge = bridge
+        self.helper = bridge
+        self.connectionBridge = bridge
         self.scheduler = FencedSnapshotPruneScheduler(helper: bridge, retentionDays: retentionDays, interval: interval)
+        self.currentSettings = currentSettings
         self.supervisorPath = supervisorPath
+        self.processRegistry = processRegistryDirectory.map { FencedWorkerProcessRegistry(directoryURL: $0) }
         self.home = home
     }
 
-    public nonisolated var helperBridge: EngineHelperConnectionFenceBridge { bridge }
+    /// Test seam accepting any `FencedAgentHelperBridging` so crash-recovery PID checks,
+    /// prune lifecycle, and factory auto-derivation are proven directly in unit tests.
+    public init(helper: any FencedAgentHelperBridging,
+                currentSettings: @escaping @Sendable () -> EngineHelperSettings,
+                supervisorPath: String? = nil,
+                processRegistry: FencedWorkerProcessRegistry? = nil,
+                retentionDays: Int = FencedSnapshotPruneScheduler.defaultRetentionDays,
+                interval: Duration = FencedSnapshotPruneScheduler.defaultInterval,
+                home: String = NSHomeDirectory()) {
+        self.helper = helper
+        self.connectionBridge = helper as? EngineHelperConnectionFenceBridge
+        self.scheduler = FencedSnapshotPruneScheduler(helper: helper, retentionDays: retentionDays, interval: interval)
+        self.currentSettings = currentSettings
+        self.supervisorPath = supervisorPath
+        self.processRegistry = processRegistry
+        self.home = home
+    }
 
-    /// Creates and retains a production `FencedAgentLauncher` wired to this helper bridge,
-    /// `SupervisedFencedAgentSpawner`, the pinned `expectedFenceCode`, all required store paths,
-    /// and macOS sleep teardown (`startSleepObserver()`).
+    public nonisolated var helperBridge: EngineHelperConnectionFenceBridge? { connectionBridge }
+
+    /// Returns the session's singleton `FencedAgentLauncher` (preserving existing folder locks,
+    /// active workers, and teardown ownership on subsequent calls) and automatically derives
+    /// `expectedFenceCode` and `requiredProtectedStorePaths` from `currentSettings()`.
+    /// Fails closed (returns `nil`) if fence settings, supervisor path, or expected fence code are missing.
     public func makeFencedLauncher(hostApprovals: ProviderHostApprovalStore,
                                    meteredSpend: MeteredRouteSpendConfirmationOwner,
                                    workspaceCenter: NotificationCenter,
-                                   expectedFenceCode: String?,
-                                   requiredProtectedStorePaths: [String],
                                    allowUnfilteredNetwork: Bool = false) async -> FencedAgentLauncher? {
-        guard let supervisorPath else { return nil }
-        if let previous = activeLauncher {
-            await previous.stopSleepObserver()
+        if let existing = activeLauncher {
+            return existing
         }
-        let spawner = SupervisedFencedAgentSpawner(supervisorPath: supervisorPath)
+        guard let supervisorPath else { return nil }
+        let settings = currentSettings()
+        guard settings.fence != nil,
+              let expectedFenceCode = settings.expectedFenceCode else {
+            return nil
+        }
+        let requiredStores = settings.requiredProtectedStorePaths
+        guard !requiredStores.isEmpty else { return nil }
+
+        let spawner = SupervisedFencedAgentSpawner(supervisorPath: supervisorPath, home: home)
         let launcher = FencedAgentLauncher(
-            helper: bridge,
+            helper: helper,
             spawner: spawner,
             hostApprovals: hostApprovals,
             meteredSpend: meteredSpend,
@@ -1136,7 +1224,8 @@ public actor EngineHelperFenceMaintenance {
             allowUnfilteredNetwork: allowUnfilteredNetwork,
             home: home,
             expectedFenceCode: expectedFenceCode,
-            requiredProtectedStorePaths: requiredProtectedStorePaths
+            requiredProtectedStorePaths: requiredStores,
+            processRegistry: processRegistry
         )
         await launcher.startSleepObserver()
         activeLauncher = launcher
@@ -1148,7 +1237,8 @@ public actor EngineHelperFenceMaintenance {
         await activeLauncher?.handleSystemSleep()
     }
 
-    /// Marks any dead `"active"` snapshots as `"interrupted"`, starts the startup + 24h prune loop,
+    /// Verifies each `"active"` snapshot's worker process & process group are actually dead
+    /// before marking it `"interrupted"`, starts the startup + 24h prune loop (idempotently),
     /// and observes macOS screen lock to tear down any active fenced workers.
     @discardableResult
     public func startMaintenance() async -> Int {
@@ -1162,15 +1252,31 @@ public actor EngineHelperFenceMaintenance {
                 Task { await self.handleSystemSleep() }
             }
         }
+        let recovered = await recoverDeadActiveSnapshots()
+        await scheduler.start()
+        return recovered
+    }
+
+    /// Marks an `"active"` snapshot `"interrupted"` ONLY when both the in-process launcher and
+    /// the on-disk `FencedWorkerProcessRegistry` confirm the worker PID / process group is dead.
+    @discardableResult
+    public func recoverDeadActiveSnapshots() async -> Int {
         var recovered = 0
-        if let activeIds = try? await bridge.listActiveSnapshotJobIds() {
-            for jobId in activeIds {
-                if (try? await bridge.finishSnapshot(jobId: jobId, status: "interrupted")) != nil {
-                    recovered += 1
-                }
+        guard let activeIds = try? await helper.listActiveSnapshotJobIds() else {
+            return 0
+        }
+        for jobId in activeIds {
+            if let launcher = activeLauncher, await launcher.isWorkspaceLocked(forJobId: jobId) {
+                continue
+            }
+            if let registry = processRegistry, registry.isJobStillAlive(jobId) {
+                continue
+            }
+            if (try? await helper.finishSnapshot(jobId: jobId, status: "interrupted")) != nil {
+                processRegistry?.clear(jobId: jobId)
+                recovered += 1
             }
         }
-        await scheduler.start()
         return recovered
     }
 

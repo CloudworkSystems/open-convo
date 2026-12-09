@@ -55,4 +55,29 @@ struct EngineJoinFenceTests {
         }
         #expect(EngineJoin.expectedFenceCode(for: "/opt/invented/CONVO-CORE/tca/bridge/dist/helper/main.js") == "/opt/invented/CONVO-CORE/tools/fence")
     }
+
+    @Test("Round 2 P2 regression: EngineJoin wires controls.onRunning so Retry triggers fence maintenance")
+    @MainActor
+    func engineJoinWiresOnRunningForRetry() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("engine-join-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "EngineJoinRetryTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let connection = EngineHelperConnection(
+            currentSettings: { EngineJoin.settings(from: defaults) },
+            supervisorPath: "/opt/invented/ParticipantSupervisor",
+            workParent: root
+        )
+        let join = EngineJoin(connection: connection,
+                              currentSettings: { EngineJoin.settings(from: defaults) },
+                              supervisorPath: "/opt/invented/ParticipantSupervisor",
+                              workParent: root,
+                              log: { _, _ in })
+        #expect(join.controls.onRunning != nil, "EngineJoin must hook controls.onRunning so Retry triggers fence maintenance")
+    }
 }

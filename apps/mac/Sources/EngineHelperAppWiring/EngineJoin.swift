@@ -46,66 +46,58 @@ public final class EngineJoin {
     /// Startup crash-recovery & 24-hour 30-day APFS snapshot prune lifecycle (Test only).
     public let fenceMaintenance: EngineHelperFenceMaintenance
     private let connection: EngineHelperConnection
-    private let hasFenceSettings: @Sendable () -> Bool
+    private let currentSettings: @Sendable () -> EngineHelperSettings
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
 
     init(connection: EngineHelperConnection,
+         currentSettings: @escaping @Sendable () -> EngineHelperSettings = {
+             EngineHelperSettings(nodePath: "", helperPath: "", logbookPath: "")
+         },
          supervisorPath: String? = nil,
-         hasFenceSettings: @escaping @Sendable () -> Bool = { false },
+         workParent: URL? = nil,
          log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
         self.connection = connection
-        self.hasFenceSettings = hasFenceSettings
+        self.currentSettings = currentSettings
         self.log = log
         controls = EngineHelperDeskControls(connection: connection)
-        let maintenance = EngineHelperFenceMaintenance(connection: connection, supervisorPath: supervisorPath)
+        let registryDir = workParent?.appendingPathComponent("fenced-pids", isDirectory: true)
+        let maintenance = EngineHelperFenceMaintenance(
+            connection: connection,
+            currentSettings: currentSettings,
+            supervisorPath: supervisorPath,
+            processRegistryDirectory: registryDir
+        )
         fenceMaintenance = maintenance
-        fenceBridge = maintenance.helperBridge
+        fenceBridge = maintenance.helperBridge ?? EngineHelperConnectionFenceBridge(connection: connection)
+        // Fire dead-PID crash recovery, 30-day prune loop, and screen-lock teardown whenever the
+        // helper reaches `.running` — whether from launch `start()` OR a later owner `retry()`!
+        controls.onRunning = { [weak self] in
+            self?.startFenceMaintenanceIfConfigured()
+        }
+    }
+
+    private func startFenceMaintenanceIfConfigured() {
+        guard currentSettings().fence != nil else { return }
+        let maintenance = self.fenceMaintenance
+        let log = self.log
+        Task {
+            let recovered = await maintenance.startMaintenance()
+            if recovered > 0 {
+                log("engine.fence.recovered", "count=\(recovered)")
+            }
+        }
     }
 
     /// Returns all configured app/helper store paths (including SQLite WAL/SHM and approval journal)
     /// that MUST appear in `protectedDirs` before compiling any fenced worker's SBPL (Requirement #7 / F1).
     public nonisolated static func requiredProtectedStorePaths(for settings: EngineHelperSettings) -> [String] {
-        var paths: [String] = []
-        let logbook = settings.logbookPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !logbook.isEmpty {
-            paths.append(contentsOf: [logbook, "\(logbook)-wal", "\(logbook)-shm"])
-        }
-        if let memory = settings.memory {
-            let vault = memory.vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !vault.isEmpty { paths.append(vault) }
-            let memDb = memory.memoryDbPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !memDb.isEmpty {
-                paths.append(contentsOf: [memDb, "\(memDb)-wal", "\(memDb)-shm"])
-            }
-        }
-        if let fence = settings.fence {
-            let decDir = fence.decisionsDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !decDir.isEmpty { paths.append(decDir) }
-            let decStore = fence.decisionsStorePath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !decStore.isEmpty {
-                paths.append(contentsOf: [decStore, "\(decStore).journal.json"])
-            }
-            let snapsDir = fence.snapshotsDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !snapsDir.isEmpty { paths.append(snapsDir) }
-        }
-        return paths
+        settings.requiredProtectedStorePaths
     }
 
     /// Derives the pinned engine repo's `tools/fence` folder from `EngineHelperScript`
     /// (`<repo>/tca/bridge/dist/helper/main.js` or `<repo>/tca/bridge/src/helper/main.ts`).
     public nonisolated static func expectedFenceCode(for helperPath: String) -> String? {
-        let trimmed = helperPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("/") else { return nil }
-        let url = URL(fileURLWithPath: trimmed).standardizedFileURL
-        // .../<repo>/tca/bridge/{dist|src}/helper/main.{js|ts} -> 5 parent hops to <repo>
-        let repoRoot = url
-            .deletingLastPathComponent() // helper
-            .deletingLastPathComponent() // dist or src
-            .deletingLastPathComponent() // bridge
-            .deletingLastPathComponent() // tca
-            .deletingLastPathComponent() // <repo>
-        guard repoRoot.path != "/" else { return nil }
-        return repoRoot.appendingPathComponent("tools/fence").standardizedFileURL.path
+        EngineHelperSettings.expectedFenceCode(for: helperPath)
     }
 
     /// Whether the join is on for `identity`: the test copy only.
@@ -159,35 +151,29 @@ public final class EngineJoin {
             return nil
         }
         let box = DefaultsBox(defaults)
+        let readSettings: @Sendable () -> EngineHelperSettings = { EngineJoin.settings(from: box.defaults) }
         let supervisorPath = EngineHelperPlaces.supervisorPath(besides: executable)
-        let connection = EngineHelperConnection(currentSettings: { EngineJoin.settings(from: box.defaults) },
+        let connection = EngineHelperConnection(currentSettings: readSettings,
                                                 supervisorPath: supervisorPath,
                                                 workParent: parent)
         log("engine.wiring.on", "")
         return EngineJoin(connection: connection,
+                          currentSettings: readSettings,
                           supervisorPath: supervisorPath,
-                          hasFenceSettings: { EngineJoin.settings(from: box.defaults).fence != nil },
+                          workParent: parent,
                           log: log)
     }
 
     /// The one start made without the owner asking, at launch. Returns at
     /// once; the status line follows the result. When Contract v3 fence mode is
-    /// running, automatically runs crash recovery for any dead active snapshots
-    /// and starts the startup + 24-hour 30-day snapshot prune scheduler.
+    /// running (either here or after a later `controls.retry()`), `controls.onRunning`
+    /// automatically runs dead-PID crash recovery and starts the 30-day prune scheduler.
     public func start() {
         let controls = self.controls
-        let maintenance = self.fenceMaintenance
-        let hasFenceSettings = self.hasFenceSettings
         let log = self.log
         Task {
             await controls.start()
             log("engine.start", "state=\(Self.logName(controls.state))")
-            if case .running = controls.state, hasFenceSettings() {
-                let recovered = await maintenance.startMaintenance()
-                if recovered > 0 {
-                    log("engine.fence.recovered", "count=\(recovered)")
-                }
-            }
         }
     }
 

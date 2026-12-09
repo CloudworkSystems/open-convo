@@ -926,4 +926,231 @@ struct FencedAgentWiringTests {
         #expect(helperNoClaim.claimedDecisions.isEmpty, "unsupported spawner must NEVER consume the owner's single-use claim")
         #expect(prodLikeSpawner.spawnCount == 0)
     }
+
+    @Test("Round 2 P1/P2/P3 regressions: dead-PID crash recovery refuses live/corrupt markers, maintenance auto-derives fenceCode & stores, and singleton launcher preserves active jobs")
+    func round2MaintenanceAndProcessRegistryRegressions() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let pidDir = root.appendingPathComponent("fenced-pids", isDirectory: true)
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let hostStoreFile = root.appendingPathComponent("host-approvals.json")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        // Track live PIDs via injectable closure so we deterministically prove live vs dead PID handling.
+        let alivePids = NSLock()
+        var currentAlive: Set<pid_t> = [42001]
+        let registry = FencedWorkerProcessRegistry(
+            directoryURL: pidDir,
+            isPidAlive: { pid in
+                alivePids.lock()
+                defer { alivePids.unlock() }
+                return currentAlive.contains(pid)
+            },
+            groupMembers: { _ in [] }
+        )
+        registry.record(jobId: "job-still-live", supervisorPid: 42001)
+        registry.record(jobId: "job-dead-crash", supervisorPid: 42002)
+        // Corrupt .pid file MUST fail closed (treated as alive, never unblocking Undo!)
+        let corruptPid = pidDir.appendingPathComponent("job-corrupt.pid")
+        try Data("{corrupt".utf8).write(to: corruptPid)
+
+        var baseProfile = FencedSeatbeltProfile(
+            fenceVersion: 1,
+            jobId: "job-x",
+            home: root.path,
+            workDir: workDir.path,
+            readOnly: [],
+            fenceCode: "/opt/invented/repo/tools/fence",
+            tool: "none",
+            toolHome: nil,
+            toolDirs: [],
+            runtimeDirs: [],
+            protectedNames: FencedSeatbeltCompiler.mandatoryProtectedNames,
+            protectedDirs: [],
+            network: "none",
+            proxyPorts: [],
+            denySubprocessExec: false,
+            allowedExecBinary: nil
+        )
+        let fakeHelper = FakeFencedHelperBridge(profile: baseProfile)
+        fakeHelper.activeJobIds = ["job-still-live", "job-dead-crash", "job-corrupt"]
+
+        let fullSettings = EngineHelperSettings(
+            nodePath: "/opt/invented/bin/node",
+            helperPath: "/opt/invented/repo/tca/bridge/dist/helper/main.js",
+            logbookPath: root.appendingPathComponent("trace.db").path,
+            memory: EngineHelperMemorySettings(
+                vaultDir: root.appendingPathComponent("vault").path,
+                memoryDbPath: root.appendingPathComponent("memory.db").path
+            ),
+            fence: EngineHelperFenceSettings(
+                decisionsDir: root.appendingPathComponent("decisions").path,
+                decisionsStorePath: root.appendingPathComponent("store/ledger.json").path,
+                snapshotsDir: root.appendingPathComponent("snapshots").path
+            )
+        )
+
+        let maintenance = EngineHelperFenceMaintenance(
+            helper: fakeHelper,
+            currentSettings: { fullSettings },
+            supervisorPath: "/opt/invented/bin/ParticipantSupervisor",
+            processRegistry: registry,
+            interval: .seconds(3600),
+            home: root.path
+        )
+
+        // P1: startMaintenance MUST recover ONLY `job-dead-crash`, leaving `job-still-live` and `job-corrupt` untouched!
+        let recovered1 = await maintenance.startMaintenance()
+        #expect(recovered1 == 1)
+        #expect(fakeHelper.finishedSnapshots.count == 1)
+        #expect(fakeHelper.finishedSnapshots.first?.jobId == "job-dead-crash")
+        #expect(fakeHelper.finishedSnapshots.first?.status == "interrupted")
+        #expect(fakeHelper.pruneCalls == [30])
+        #expect(FileManager.default.fileExists(atPath: pidDir.appendingPathComponent("job-still-live.pid").path))
+        #expect(!FileManager.default.fileExists(atPath: pidDir.appendingPathComponent("job-dead-crash.pid").path))
+
+        // Once PID 42001 exits, a subsequent recovery pass marks `job-still-live` interrupted cleanly.
+        alivePids.lock()
+        currentAlive.remove(42001)
+        alivePids.unlock()
+        fakeHelper.activeJobIds = ["job-still-live", "job-corrupt"]
+        let recovered2 = await maintenance.recoverDeadActiveSnapshots()
+        #expect(recovered2 == 1)
+        #expect(fakeHelper.finishedSnapshots.last?.jobId == "job-still-live")
+
+        // P3 #1 & #2: makeFencedLauncher auto-derives expectedFenceCode + requiredProtectedStorePaths
+        //             AND returns the exact same singleton launcher instance on repeated calls!
+        let hostStore = ProviderHostApprovalStore(fileURL: hostStoreFile)
+        let spendOwner = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+        let launcher1 = await maintenance.makeFencedLauncher(
+            hostApprovals: hostStore,
+            meteredSpend: spendOwner,
+            workspaceCenter: NotificationCenter()
+        )
+        let launcher2 = await maintenance.makeFencedLauncher(
+            hostApprovals: hostStore,
+            meteredSpend: spendOwner,
+            workspaceCenter: NotificationCenter()
+        )
+        #expect(launcher1 != nil)
+        #expect(launcher1 === launcher2, "second makeFencedLauncher call must return singleton launcher so active jobs/locks are never orphaned")
+
+        // P3 #1 fail-closed: without fence settings, makeFencedLauncher returns nil!
+        let noFenceSettings = EngineHelperSettings(
+            nodePath: "/opt/invented/bin/node",
+            helperPath: "/opt/invented/repo/tca/bridge/dist/helper/main.js",
+            logbookPath: root.appendingPathComponent("trace.db").path
+        )
+        let noFenceMaint = EngineHelperFenceMaintenance(
+            helper: fakeHelper,
+            currentSettings: { noFenceSettings },
+            supervisorPath: "/opt/invented/bin/ParticipantSupervisor",
+            home: root.path
+        )
+        let nilLauncher = await noFenceMaint.makeFencedLauncher(
+            hostApprovals: hostStore,
+            meteredSpend: spendOwner,
+            workspaceCenter: NotificationCenter()
+        )
+        #expect(nilLauncher == nil)
+
+        await maintenance.stopMaintenance()
+        await noFenceMaint.stopMaintenance()
+    }
+
+    @Test("Codex P2 regression: #!/usr/bin/env node CLI resolves narrow interpreter Cellar runtime + narrow PATH through supervisor sanitizer")
+    func shebangInterpreterResolutionAndNarrowPathSanitization() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let expectedFence = root.appendingPathComponent("tools/fence", isDirectory: true)
+        let nodeCellarRoot = root.appendingPathComponent("brew/Cellar/node/22.14.0", isDirectory: true)
+        let nodeCellarBin = nodeCellarRoot.appendingPathComponent("bin", isDirectory: true)
+        let nodeExec = nodeCellarBin.appendingPathComponent("node")
+        let brewBin = root.appendingPathComponent("brew/bin", isDirectory: true)
+        let nodeLink = brewBin.appendingPathComponent("node")
+        let cliCellarRoot = root.appendingPathComponent("brew/Cellar/fakecli/1.0.0", isDirectory: true)
+        let cliBin = cliCellarRoot.appendingPathComponent("bin", isDirectory: true)
+        let cliExec = cliBin.appendingPathComponent("fakecli")
+        let hostStoreFile = root.appendingPathComponent("host-approvals.json")
+
+        for dir in [fakeHome, workDir, expectedFence, nodeCellarBin, brewBin, cliBin] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("#!/bin/sh\necho node-ok\n".utf8).write(to: nodeExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nodeExec.path)
+        try FileManager.default.createSymbolicLink(atPath: nodeLink.path, withDestinationPath: nodeExec.path)
+        try Data("#!/usr/bin/env node\nconsole.log('hi')\n".utf8).write(to: cliExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliExec.path)
+
+        var baseProfile = FencedSeatbeltProfile(
+            fenceVersion: 1,
+            jobId: "job-interp",
+            home: fakeHome.path,
+            workDir: workDir.path,
+            readOnly: [],
+            fenceCode: expectedFence.path,
+            tool: "none",
+            toolHome: nil,
+            toolDirs: [],
+            runtimeDirs: [],
+            protectedNames: FencedSeatbeltCompiler.mandatoryProtectedNames,
+            protectedDirs: (FencedSeatbeltCompiler.mandatoryProtectedHomeSubdirs + FencedSeatbeltCompiler.allToolHomeSubdirs)
+                .map { fakeHome.appendingPathComponent($0).path },
+            network: "proxy",
+            proxyPorts: [18080],
+            denySubprocessExec: false,
+            allowedExecBinary: nil
+        )
+        let helper = FakeFencedHelperBridge(profile: baseProfile)
+        let spawner = RecordingFencedSpawner()
+        let launcher = FencedAgentLauncher(
+            helper: helper,
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: hostStoreFile),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: fakeHome.path,
+            expectedFenceCode: expectedFence.path
+        )
+
+        let outcome = try await launcher.run(
+            FencedAgentJobRequest(
+                jobId: "job-interp",
+                workerKind: .simulatedTestWorker,
+                workerBinary: cliExec.path,
+                workDir: workDir.path,
+                network: "proxy",
+                proxyPorts: [18080]
+            ),
+            inheritedEnvironment: ["PATH=\(brewBin.path):/usr/bin:/bin"]
+        )
+        #expect(outcome.snapshotStatus == "completed")
+
+        let spec = try #require(spawner.recordedSpecs.first)
+        let compiledSBPL = try #require(spec.compiledSBPL)
+        let canonicalCliRoot = try #require(FencedPathCanonicalizer.resolveCanonical(cliCellarRoot.path))
+        let canonicalNodeRoot = try #require(FencedPathCanonicalizer.resolveCanonical(nodeCellarRoot.path))
+        let canonicalNodeBin = try #require(FencedPathCanonicalizer.resolveCanonical(nodeCellarBin.path))
+
+        // Both CLI and resolved Node Cellar roots reach compiled SBPL
+        #expect(compiledSBPL.contains("(subpath \"\(canonicalCliRoot)\")"))
+        #expect(compiledSBPL.contains("(subpath \"\(canonicalNodeRoot)\")"))
+
+        // Worker PATH contains narrow Cellar node bin (never broad /opt/homebrew/bin)
+        let pathEntry = try #require(spec.environment.first(where: { $0.hasPrefix("PATH=") }))
+        #expect(pathEntry == "PATH=\(canonicalNodeBin):/usr/bin:/bin:/usr/sbin:/sbin")
+
+        // Supervisor sanitizer preserves narrow Cellar bin while stripping broad roots, workDir, '.', and ~/.tca
+        let dirtyEnv = [
+            "TMPDIR=\(workDir.path)",
+            "PATH=\(canonicalNodeBin):/opt/homebrew/bin:/usr/local/bin:\(workDir.path):.:\(fakeHome.path)/.tca/bin:/usr/bin:/bin",
+        ]
+        let sanitized = FencedAgentEnvironmentRule.sanitizeSupervisorEnvironment(dirtyEnv, realHome: fakeHome.path)
+        let sanitizedPath = try #require(sanitized.first(where: { $0.hasPrefix("PATH=") }))
+        #expect(sanitizedPath == "PATH=\(canonicalNodeBin):/usr/bin:/bin:/usr/sbin:/sbin")
+    }
 }

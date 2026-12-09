@@ -373,6 +373,28 @@ public enum FencedSeatbeltCompiler {
         return out
     }
 
+    /// Canonical job ID rule shared across profile validation and PID registry files:
+    /// 1..80 ASCII letters/digits/dot/dash/underscore, starting with an ASCII letter or digit,
+    /// never `.staging-` and never a prototype-pollution key.
+    public static func isValidJobId(_ jobId: String) -> Bool {
+        guard !jobId.isEmpty, jobId.utf8.count <= 80,
+              !jobId.hasPrefix(".staging-"),
+              jobId != "__proto__", jobId != "constructor", jobId != "prototype",
+              let firstScalar = jobId.unicodeScalars.first,
+              ((firstScalar.value >= 0x30 && firstScalar.value <= 0x39)
+                  || (firstScalar.value >= 0x41 && firstScalar.value <= 0x5A)
+                  || (firstScalar.value >= 0x61 && firstScalar.value <= 0x7A)) else {
+            return false
+        }
+        return jobId.unicodeScalars.allSatisfy { s in
+            let v = s.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2D || v == 0x5F || v == 0x2E
+        }
+    }
+
     /// Validates all profile fields before compilation.
     /// `allowUnfilteredNetwork` defaults to `false` so True Convo Test rejects `network: "on"`.
     public static func validate(_ profile: FencedSeatbeltProfile,
@@ -380,20 +402,7 @@ public enum FencedSeatbeltCompiler {
         guard profile.fenceVersion == 1 else {
             throw FencedSeatbeltError.unsupportedFenceVersion(profile.fenceVersion)
         }
-        guard !profile.jobId.isEmpty, profile.jobId.utf8.count <= 80,
-              !profile.jobId.hasPrefix(".staging-"),
-              profile.jobId != "__proto__", profile.jobId != "constructor", profile.jobId != "prototype",
-              let firstScalar = profile.jobId.unicodeScalars.first,
-              ((firstScalar.value >= 0x30 && firstScalar.value <= 0x39)
-                  || (firstScalar.value >= 0x41 && firstScalar.value <= 0x5A)
-                  || (firstScalar.value >= 0x61 && firstScalar.value <= 0x7A)),
-              profile.jobId.unicodeScalars.allSatisfy({ s in
-                  let v = s.value
-                  return (v >= 0x30 && v <= 0x39)
-                      || (v >= 0x41 && v <= 0x5A)
-                      || (v >= 0x61 && v <= 0x7A)
-                      || v == 0x2D || v == 0x5F || v == 0x2E
-              }) else {
+        guard isValidJobId(profile.jobId) else {
             throw FencedSeatbeltError.invalidJobId
         }
 
@@ -1040,13 +1049,50 @@ public enum FencedAgentEnvironmentRule {
         return FencedPathCanonicalizer.normalize(canonicalCandidate) != FencedPathCanonicalizer.normalize(canonicalRealHome)
     }
 
+    private static let defaultPathSegments: [String] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    private static let broadSharedBinDirs: Set<String> = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"]
+
+    /// Validates that `dir` is a narrow, non-system executable directory safe to prepend
+    /// to a fenced worker's `PATH` (for example `/opt/homebrew/Cellar/node/22.14.0/bin`).
+    /// Refuses broad shared roots (`/opt/homebrew/bin`, `/usr/local/bin`, `/`, `~`), `~/.tca`,
+    /// `workDir`/`TMPDIR` overlap, colons, whitespace, and non-absolute paths.
+    public static func isSafeExtraPathDir(_ dir: String,
+                                          realHome: String = NSHomeDirectory(),
+                                          disallowedOverlap: String? = nil) -> Bool {
+        guard !dir.isEmpty,
+              !dir.contains(":"),
+              !dir.utf8.contains(0),
+              dir.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }),
+              EngineHelperCommandLineRule.isValidPath(dir),
+              let canonical = FencedPathCanonicalizer.resolveCanonical(dir) else {
+            return false
+        }
+        let norm = FencedPathCanonicalizer.normalize(canonical)
+        if defaultPathSegments.contains(norm) || broadSharedBinDirs.contains(norm) {
+            return false
+        }
+        guard !FencedPathCanonicalizer.isBroadRoot(dir, home: realHome),
+              !FencedPathCanonicalizer.isBroadRoot(canonical, home: realHome),
+              !FencedPathCanonicalizer.overlapsRealTca(dir, home: realHome),
+              !FencedPathCanonicalizer.overlapsRealTca(canonical, home: realHome) else {
+            return false
+        }
+        if let disallowedOverlap,
+           let canonicalDisallowed = FencedPathCanonicalizer.resolveCanonical(disallowedOverlap),
+           FencedPathCanonicalizer.pathsOverlap(canonical, canonicalDisallowed) {
+            return false
+        }
+        return true
+    }
+
     /// Builds a sanitized fenced-worker environment from caller-supplied values.
     /// Rejects real `$HOME`, broad roots, non-loopback proxy/base URLs, dangerous env names,
-    /// or non-placeholder key values.
+    /// invalid extra PATH dirs, or non-placeholder key values.
     public static func build(inherited: [String],
                              workDir: String,
                              toolHome: String?,
                              proxyPort: Int?,
+                             extraPathDirs: [String] = [],
                              baseURLOverrides: [String: String] = [:],
                              placeholderBindings: [String: String] = [:],
                              realHome: String = NSHomeDirectory()) -> [String]? {
@@ -1055,6 +1101,19 @@ public enum FencedAgentEnvironmentRule {
               !FencedPathCanonicalizer.overlapsRealTca(workDir, home: realHome) else { return nil }
         if let toolHome, !isIsolatedHome(toolHome, realHome: realHome) { return nil }
         if let proxyPort, !(1...65535).contains(proxyPort) { return nil }
+
+        var validatedExtraPaths: [String] = []
+        var seenExtraNorms = Set<String>()
+        for rawDir in extraPathDirs {
+            guard isSafeExtraPathDir(rawDir, realHome: realHome, disallowedOverlap: workDir),
+                  let canonical = FencedPathCanonicalizer.resolveCanonical(rawDir) else {
+                return nil
+            }
+            let norm = FencedPathCanonicalizer.normalize(canonical)
+            if seenExtraNorms.insert(norm).inserted {
+                validatedExtraPaths.append(canonical)
+            }
+        }
 
         var inheritedMap: [String: String] = [:]
         for entry in inherited {
@@ -1073,7 +1132,8 @@ public enum FencedAgentEnvironmentRule {
             guard let value = inheritedMap[name], !value.isEmpty, !value.utf8.contains(0) else { continue }
             result.append("\(name)=\(value)")
         }
-        result.append("PATH=\(path)")
+        let fullPath = validatedExtraPaths.isEmpty ? path : (validatedExtraPaths + [path]).joined(separator: ":")
+        result.append("PATH=\(fullPath)")
         result.append("NO_PROXY=localhost,127.0.0.1")
         result.append("no_proxy=localhost,127.0.0.1")
 
@@ -1139,7 +1199,22 @@ public enum FencedAgentEnvironmentRule {
                 out.append("\(name)=\(value)")
             }
         }
-        out.append("PATH=\(path)")
+        var safeExtraPaths: [String] = []
+        var seenExtraNorms = Set<String>()
+        if let rawPath = values["PATH"] {
+            for segment in rawPath.split(separator: ":").map(String.init) {
+                guard isSafeExtraPathDir(segment, realHome: realHome, disallowedOverlap: values["TMPDIR"]),
+                      let canonical = FencedPathCanonicalizer.resolveCanonical(segment) else {
+                    continue
+                }
+                let norm = FencedPathCanonicalizer.normalize(canonical)
+                if seenExtraNorms.insert(norm).inserted {
+                    safeExtraPaths.append(canonical)
+                }
+            }
+        }
+        let sanitizedPath = safeExtraPaths.isEmpty ? path : (safeExtraPaths + [path]).joined(separator: ":")
+        out.append("PATH=\(sanitizedPath)")
         out.append("NO_PROXY=localhost,127.0.0.1")
         out.append("no_proxy=localhost,127.0.0.1")
 

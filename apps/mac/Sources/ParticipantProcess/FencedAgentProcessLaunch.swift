@@ -103,6 +103,118 @@ public enum FencedToolRuntimeResolver {
         return validated
     }
 
+    public struct InterpreterResolution: Equatable, Sendable {
+        public var runtimeDirs: [String]
+        public var pathDirs: [String]
+
+        public init(runtimeDirs: [String] = [], pathDirs: [String] = []) {
+            self.runtimeDirs = runtimeDirs
+            self.pathDirs = pathDirs
+        }
+    }
+
+    private static let systemBinDirs: Set<String> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+    /// Inspects a script binary's `#!` shebang (for example `#!/usr/bin/env node` on Homebrew/npm CLIs)
+    /// and resolves the narrow interpreter runtime directory (e.g. `/opt/homebrew/Cellar/node/22.x`)
+    /// plus its narrow `bin` directory so `env` can find the interpreter inside the sandbox without
+    /// reopening broad `/opt/homebrew` or `/usr/local` roots.
+    public static func resolveShebangInterpreter(forBinary binaryPath: String,
+                                                 inheritedEnvironment: [String] = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" },
+                                                 home: String = NSHomeDirectory(),
+                                                 fileManager: FileManager = .default) throws -> InterpreterResolution {
+        guard EngineHelperCommandLineRule.isValidPath(binaryPath),
+              fileManager.isExecutableFile(atPath: binaryPath) else {
+            return InterpreterResolution()
+        }
+        let canonicalHome = FencedPathCanonicalizer.resolveCanonical(home) ?? home
+        let resolvedBinary = FencedPathCanonicalizer.resolveCanonical(binaryPath) ?? binaryPath
+        guard let handle = FileHandle(forReadingAtPath: resolvedBinary) else {
+            return InterpreterResolution()
+        }
+        defer { try? handle.close() }
+        let prefixData = (try? handle.read(upToCount: 256)) ?? Data()
+        guard prefixData.count >= 3,
+              prefixData[0] == 0x23, // '#'
+              prefixData[1] == 0x21 else { // '!'
+            return InterpreterResolution()
+        }
+        let lineBytes: Data
+        if let nl = prefixData.firstIndex(of: 0x0A) {
+            lineBytes = prefixData[prefixData.startIndex..<nl]
+        } else {
+            lineBytes = prefixData
+        }
+        guard let rawLine = String(data: lineBytes, encoding: .utf8) else {
+            return InterpreterResolution()
+        }
+        let shebangBody = rawLine.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = shebangBody.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard let first = tokens.first, !first.isEmpty else {
+            return InterpreterResolution()
+        }
+
+        let locatedInterpreter: String?
+        let needsEnvPathDir: Bool
+        if first == "/usr/bin/env" || first == "/bin/env" {
+            needsEnvPathDir = true
+            var argIdx = 1
+            while argIdx < tokens.count, tokens[argIdx].hasPrefix("-") {
+                argIdx += 1
+            }
+            guard argIdx < tokens.count else { return InterpreterResolution() }
+            let interpName = tokens[argIdx]
+            // Accept only a plain executable basename (no path separators or control chars).
+            guard !interpName.isEmpty,
+                  !interpName.contains("/"),
+                  !interpName.contains("\u{0}"),
+                  interpName != ".", interpName != ".." else {
+                return InterpreterResolution()
+            }
+            var searchDirs: [String] = []
+            for entry in inheritedEnvironment {
+                if entry.hasPrefix("PATH=") {
+                    searchDirs.append(contentsOf: entry.dropFirst(5).split(separator: ":").map(String.init))
+                    break
+                }
+            }
+            for fallback in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] where !searchDirs.contains(fallback) {
+                searchDirs.append(fallback)
+            }
+            var found: String? = nil
+            for dir in searchDirs where dir.hasPrefix("/") {
+                let candidate = URL(fileURLWithPath: dir).appendingPathComponent(interpName).path
+                if fileManager.isExecutableFile(atPath: candidate) {
+                    found = candidate
+                    break
+                }
+            }
+            locatedInterpreter = found
+        } else if first.hasPrefix("/") {
+            needsEnvPathDir = false
+            locatedInterpreter = fileManager.isExecutableFile(atPath: first) ? first : nil
+        } else {
+            return InterpreterResolution()
+        }
+
+        guard let interpreterPath = locatedInterpreter,
+              let resolvedInterp = FencedPathCanonicalizer.resolveCanonical(interpreterPath) else {
+            return InterpreterResolution()
+        }
+        let interpBinDir = URL(fileURLWithPath: resolvedInterp).deletingLastPathComponent().path
+        let normBinDir = FencedPathCanonicalizer.normalize(interpBinDir)
+        if systemBinDirs.contains(normBinDir) {
+            return InterpreterResolution()
+        }
+
+        let runtimeDirs = try resolveRuntimeDirectories(forBinary: resolvedInterp, home: canonicalHome, fileManager: fileManager)
+        var pathDirs: [String] = []
+        if needsEnvPathDir, FencedAgentEnvironmentRule.isSafeExtraPathDir(interpBinDir, realHome: canonicalHome) {
+            pathDirs.append(interpBinDir)
+        }
+        return InterpreterResolution(runtimeDirs: runtimeDirs, pathDirs: pathDirs)
+    }
+
     private static func isNarrowPackageRoot(_ path: String, home: String) -> Bool {
         let norm = FencedPathCanonicalizer.normalize(path)
         guard !FencedPathCanonicalizer.isBroadRoot(path, home: home) else { return false }
@@ -579,8 +691,14 @@ public struct FencedAgentRunExit: Equatable, Sendable {
 }
 
 public protocol FencedAgentRunningHandle: AnyObject, Sendable {
+    /// Supervisor PID overseeing the worker's process group when backed by `ParticipantSupervisor`.
+    var supervisorPid: pid_t? { get }
     func waitForExit() async -> FencedAgentRunExit
     func terminateGroup() async -> Bool
+}
+
+public extension FencedAgentRunningHandle {
+    var supervisorPid: pid_t? { nil }
 }
 
 public protocol FencedAgentSpawning: Sendable {
@@ -641,6 +759,10 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
         }
     }
 
+    var supervisorPid: pid_t? {
+        spawned.supervisorProcessID
+    }
+
     func waitForExit() async -> FencedAgentRunExit {
         await exitTask.value
     }
@@ -692,6 +814,113 @@ public struct FencedAgentRunOutcome: Equatable, Sendable {
 /// strict `fence.profile.plan` cross-checking + Swift-side SBPL compilation/verification,
 /// `NSWorkspace.willSleepNotification` race-free worker teardown (`sleepEpoch`),
 /// `groupCleared`-gated finish, and crash recovery of interrupted active jobs.
+/// Private `0700` per-job PID/PGID registry so startup crash recovery can verify that a
+/// prior fenced worker's supervisor and process group are actually dead before marking an
+/// `"active"` Undo snapshot `"interrupted"` and releasing the workspace lock (Requirement #6).
+public final class FencedWorkerProcessRegistry: Sendable {
+    private struct Record: Codable {
+        var jobId: String
+        var supervisorPid: Int32
+        var workerPgid: Int32?
+    }
+
+    private let directoryURL: URL
+    private let isPidAlive: @Sendable (pid_t) -> Bool
+    private let groupMembers: @Sendable (pid_t) -> [pid_t]?
+
+    public init(directoryURL: URL,
+                isPidAlive: @escaping @Sendable (pid_t) -> Bool = { pid in
+                    guard pid > 0 else { return false }
+                    if kill(pid, 0) == 0 { return true }
+                    return errno == EPERM
+                },
+                groupMembers: @escaping @Sendable (pid_t) -> [pid_t]? = { pgid in
+                    ProcessGroupProbe.members(of: pgid)
+                }) {
+        self.directoryURL = directoryURL
+        self.isPidAlive = isPidAlive
+        self.groupMembers = groupMembers
+    }
+
+    private func ensurePrivateDirectory() -> Bool {
+        var info = stat()
+        if lstat(directoryURL.path, &info) == 0 {
+            return (info.st_mode & S_IFMT) == S_IFDIR && info.st_uid == getuid()
+        }
+        return mkdir(directoryURL.path, 0o700) == 0
+    }
+
+    private func recordURL(forJobId jobId: String) -> URL? {
+        guard FencedSeatbeltCompiler.isValidJobId(jobId) else { return nil }
+        return directoryURL.appendingPathComponent("\(jobId).pid")
+    }
+
+    public func record(jobId: String, supervisorPid: pid_t, workerPgid: pid_t? = nil) {
+        guard supervisorPid > 0, ensurePrivateDirectory(), let target = recordURL(forJobId: jobId) else { return }
+        let rec = Record(jobId: jobId, supervisorPid: supervisorPid, workerPgid: workerPgid)
+        guard let data = try? JSONEncoder().encode(rec) else { return }
+        let tmp = directoryURL.appendingPathComponent(".\(jobId).\(UUID().uuidString).tmp")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let wrote = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 { offset += n } else if n < 0, errno == EINTR { continue } else { return false }
+            }
+            return true
+        }
+        _ = close(fd)
+        guard wrote, rename(tmp.path, target.path) == 0 else {
+            _ = unlink(tmp.path)
+            return
+        }
+    }
+
+    public func clear(jobId: String) {
+        guard let target = recordURL(forJobId: jobId) else { return }
+        _ = unlink(target.path)
+    }
+
+    /// Returns `true` if the recorded supervisor PID or worker process group is still alive
+    /// (or if the marker file is a symlink/unreadable/corrupt — fail closed so crash recovery
+    /// never releases a workspace while a worker may still be writing).
+    public func isJobStillAlive(_ jobId: String) -> Bool {
+        guard let target = recordURL(forJobId: jobId) else { return true }
+        var info = stat()
+        if lstat(target.path, &info) != 0 {
+            return errno != ENOENT
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else {
+            return true
+        }
+        let fd = open(target.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return true }
+        defer { _ = close(fd) }
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = read(fd, &buf, buf.count)
+        guard n > 0, n < buf.count else { return true }
+        guard let rec = try? JSONDecoder().decode(Record.self, from: Data(buf[0..<n])),
+              rec.jobId == jobId, rec.supervisorPid > 0 else {
+            return true
+        }
+        if isPidAlive(rec.supervisorPid) {
+            return true
+        }
+        if let pgid = rec.workerPgid, pgid > 0 {
+            guard let members = groupMembers(pgid) else {
+                // Probe failure -> fail closed.
+                return true
+            }
+            if !members.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 public actor FencedAgentLauncher {
     private let helper: any FencedAgentHelperBridging
     private let spawner: any FencedAgentSpawning
@@ -702,6 +931,7 @@ public actor FencedAgentLauncher {
     private let home: String
     private let expectedFenceCode: String?
     private let requiredProtectedStorePaths: [String]
+    private let processRegistry: FencedWorkerProcessRegistry?
     private let runtimeDirResolver: @Sendable (String, String) throws -> [String]
 
     /// Canonical writable folders currently locked by an active or uncleared worker.
@@ -721,6 +951,7 @@ public actor FencedAgentLauncher {
                 home: String = NSHomeDirectory(),
                 expectedFenceCode: String? = nil,
                 requiredProtectedStorePaths: [String] = [],
+                processRegistry: FencedWorkerProcessRegistry? = nil,
                 runtimeDirResolver: @escaping @Sendable (String, String) throws -> [String] = { bin, h in
                     try FencedToolRuntimeResolver.resolveRuntimeDirectories(forBinary: bin, home: h)
                 }) {
@@ -733,6 +964,7 @@ public actor FencedAgentLauncher {
         self.home = home
         self.expectedFenceCode = expectedFenceCode
         self.requiredProtectedStorePaths = requiredProtectedStorePaths
+        self.processRegistry = processRegistry
         self.runtimeDirResolver = runtimeDirResolver
     }
 
@@ -820,11 +1052,22 @@ public actor FencedAgentLauncher {
             }
         }
 
-        // 4. Requirement #10: Resolve and validate installed tool runtime directories for fenced runs.
+        // 4. Requirement #10: Resolve and validate installed tool runtime directories (plus any
+        //    non-system `#!` shebang interpreter such as Homebrew `node`) for fenced runs.
         var resolvedToolRuntimeDirs: [String] = []
+        var resolvedInterpreterPathDirs: [String] = []
         if request.unfencedOverride == nil {
             do {
                 resolvedToolRuntimeDirs = try runtimeDirResolver(request.workerBinary, home)
+                let interp = try FencedToolRuntimeResolver.resolveShebangInterpreter(
+                    forBinary: request.workerBinary,
+                    inheritedEnvironment: inheritedEnvironment,
+                    home: home
+                )
+                for dir in interp.runtimeDirs where !resolvedToolRuntimeDirs.contains(dir) {
+                    resolvedToolRuntimeDirs.append(dir)
+                }
+                resolvedInterpreterPathDirs = interp.pathDirs
             } catch {
                 throw FencedAgentLaunchError.toolRuntimeResolutionFailed(String(describing: error))
             }
@@ -945,6 +1188,7 @@ public actor FencedAgentLauncher {
                 workDir: request.workDir,
                 toolHome: request.toolHome,
                 proxyPort: request.proxyPorts.first,
+                extraPathDirs: resolvedInterpreterPathDirs,
                 realHome: home
             ) else {
                 try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
@@ -978,6 +1222,7 @@ public actor FencedAgentLauncher {
                 workDir: request.workDir,
                 toolHome: request.toolHome,
                 proxyPort: request.proxyPorts.first,
+                extraPathDirs: resolvedInterpreterPathDirs,
                 realHome: home
             ) else {
                 try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
@@ -1024,6 +1269,9 @@ public actor FencedAgentLauncher {
             throw FencedAgentLaunchError.spawnFailed(String(describing: error))
         }
         activeHandles[request.jobId] = handle
+        if let supPid = handle.supervisorPid {
+            processRegistry?.record(jobId: request.jobId, supervisorPid: supPid)
+        }
 
         // Close actor-reentrancy gap: if macOS sleep arrived while `spawner.spawn` was suspended,
         // terminate the freshly spawned group immediately and mark it sleep-interrupted.
@@ -1043,6 +1291,7 @@ public actor FencedAgentLauncher {
             }
             throw FencedAgentLaunchError.processGroupUncleared(jobId: request.jobId)
         }
+        processRegistry?.clear(jobId: request.jobId)
 
         let finalSnapshotStatus = (exit.cleanExit && !interruptedBySleep) ? "completed" : "interrupted"
         let decisionOutcome = (exit.cleanExit && !interruptedBySleep) ? "done" : "failed"

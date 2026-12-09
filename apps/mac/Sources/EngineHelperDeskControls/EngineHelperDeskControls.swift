@@ -14,6 +14,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
     public private(set) var state: DeskEngineState = .notStarted
     public private(set) var isRetrying = false
     public var onChange: (@MainActor () -> Void)?
+    /// Invoked whenever the helper transitions into `.running` (initial start or Retry).
+    public var onRunning: (@MainActor () -> Void)?
 
     private let connection: EngineHelperConnection
     private var watching: Task<Void, Never>?
@@ -50,9 +52,19 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         onChange?()
         let status = await connection.start()
         let expected = await connection.expectedContractVersion
+        let newState = Self.state(status, expectedVersion: expected)
+        let transitionedToRunning: Bool
+        if case .running = newState, state != newState {
+            transitionedToRunning = true
+        } else {
+            transitionedToRunning = false
+        }
         isRetrying = false
-        state = Self.state(status, expectedVersion: expected)
+        state = newState
         onChange?()
+        if transitionedToRunning {
+            onRunning?()
+        }
     }
 
     /// Quit and window close: says goodbye and leaves no process behind.
@@ -382,6 +394,9 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         guard new != state else { return }
         state = new
         onChange?()
+        if case .running = new {
+            onRunning?()
+        }
     }
 
     nonisolated static func memorySettingsRefusal(_ reason: EngineHelperMemorySettingsRefusal) -> DeskEngineMemorySettingsRefusal? {
