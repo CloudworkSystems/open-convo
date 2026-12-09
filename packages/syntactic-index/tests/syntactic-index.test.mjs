@@ -1937,6 +1937,10 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   );
   assert.equal(divAfterPre.length, 1);
   assert.equal(divAfterPre[0].term, 'SR');
+  assert.deepEqual(
+    detectFirstUseFlags('<details>\n<pre>\nFirst cue\n\nSecond cue\n</pre>\n~~~text\nSR (Stage Right)\n~~~\n</details>'),
+    [],
+  );
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');

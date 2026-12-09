@@ -913,6 +913,7 @@ function maskCodeAndUrls(text) {
         lines[i] = scanHtmlLineTail(cleared, endPos);
         lineIsHtmlBlock[i] = inHtmlType6;
       } else {
+        if (isBlankFrom(line, cur)) inHtmlType6 = false;
         lines[i] = ' '.repeat(line.length);
       }
       lineBlockIds[i] = ++currentBlockId;
