@@ -173,14 +173,32 @@ Hard bounds (checked before every mutation and on parse):
          never an ordinary lowercase or title-case dictionary word
          (`tonight`, `Monday`).
        - `<expansion>` must be 2 to 12 words (at least 5 characters, not
-         purely numeric) and must not begin with a non-definitional aside or
+         purely numeric), must not begin with a non-definitional aside or
          preposition (`see`, `e.g.`, `i.e.`, `for example`, `optional`,
          `default`, `at`, `in`, `on`, `after`, `before`, `since`, `until`,
          `during`, `about`, `with`, `without`, `if`, `when`, `or`, `and`,
-         `not`). This accepts phonetic and alphanumeric shorthands like
-         `Q2Q (Cue-to-Cue rehearsal)` and `SR (Stage Right)` while rejecting
-         ordinary prose asides. Ordinary lowercase terms and multi-word
-         phrases use the explicit `index:` form instead.
+         `not`), **and** must have a positive lexical or phonetic link to
+         `<TERM>`:
+         - Tokenize `<expansion>` into lowercase alphanumeric words (splitting
+           on spaces and hyphens, e.g. `Cue-to-Cue rehearsal` ->
+           `["cue", "to", "cue", "rehearsal"]`).
+         - For an all-caps acronym/code, every stripped alphanumeric character
+           of `<TERM>` must match an in-order subsequence of the expansion's
+           words where a letter matches a word's initial letter or a known
+           phonetic letter name (`q` -> `cue`/`queue`, `c` -> `see`/`sea`,
+           `u` -> `you`, `r` -> `are`, `b` -> `be`/`bee`, `x` -> `cross`/`ex`)
+           and a digit matches the digit or its English word (`0`->`zero`
+           through `9`->`nine`, with `2`->`to`/`two`/`too`, `4`->`for`/`four`).
+           For example `Q2Q (Cue-to-Cue rehearsal)` (`q`=`cue`, `2`=`to`,
+           `q`=`cue`) and `SR (Stage Right)` (`s`=`stage`, `r`=`right`) match,
+           while `We visited NASA (my favorite stop)` fails and is rejected.
+         - For a mixed-case/digit shorthand token (such as `StageOp` or
+           `v2Run`), split on camelCase and digit boundaries and require every
+           sub-token to match a prefix (or digit-word equivalent) of the
+           expansion's words in order (for example `StageOp (Stage Operator)`
+           matches, while `StageOp (my favorite stop)` is rejected).
+         - Ordinary lowercase terms and multi-word phrases use the explicit
+           `index:` form instead.
    - Returns an empty array when nothing qualifies; never guesses across
      sentence boundaries.
 5. **`applyOperation(state, operation)`**
@@ -275,13 +293,29 @@ Verbs: `init`, `lookup`, `detect`, `capture`, `tune`, `remove`, `undo`,
   so runs are deterministic and never depend on the host clock.
 - Serializes mutating runs with an exclusive lock file (`.si.lock`, mode
   `0600`, created atomically with `O_CREAT | O_EXCL` / `wx` containing
-  `{"pid": <pid>, "at": "<now>"}` and removed in `finally`). If `.si.lock`
-  already exists, the driver inspects its recorded `pid`: if that process is
-  no longer running (`process.kill(pid, 0)` fails with `ESRCH`) or the lock
-  file is malformed, the driver safely reclaims the stale lock (unlink plus
-  one atomic `wx` retry) so a prior crash never permanently blocks future
-  saves. If a live process holds the lock (or wins the reclaim race), the
-  driver refuses immediately with a plain busy message.
+  `{"pid": <pid>, "token": "<uuid>", "at": "<now>"}`; on release in
+  `finally`, the owner verifies its `token` still matches before unlinking).
+  If `.si.lock` already exists, the driver checks its recorded `pid` and
+  `(dev, ino)` via `lstat`: if a live process holds it, the driver refuses
+  immediately with a plain busy message. If the recorded `pid` is no longer
+  running (`process.kill(pid, 0)` fails with `ESRCH`) or the lock file is
+  malformed, the driver reclaims it **without** risking deletion of a winning
+  writer's live lock by first acquiring a short-lived atomic reclaim guard
+  (`.si.lock.reclaim`, `O_CREAT | O_EXCL` / `wx`, mode `0600`, containing
+  `{"pid": <pid>, "token": "<uuid>"}`):
+  - If `.si.lock.reclaim` already exists (another process is reclaiming), the
+    driver refuses immediately as busy without touching `.si.lock` (if
+    `.si.lock.reclaim` itself belongs to a dead PID, `check` reports it and
+    tells the owner to remove `.si.lock.reclaim` after confirming no writer
+    is running).
+  - While exclusively holding `.si.lock.reclaim`, the driver re-checks
+    `lstat(".si.lock")` and contents to confirm `(dev, ino)` and the dead PID
+    are still identical to the snapshot it inspected; only then does it
+    unlink the stale `.si.lock`, atomically create its own `.si.lock` (`wx`),
+    and unlink `.si.lock.reclaim` in `finally`. If `.si.lock` changed
+    meanwhile (another writer already replaced it), the driver leaves the
+    winning writer's `.si.lock` untouched, releases `.si.lock.reclaim`, and
+    refuses as busy.
 - Commits mutations in write-ahead order inside the lock: writes the updated
   `.si-log.jsonl` (carrying the full `before` and `after` snapshots) via
   temporary file + atomic rename **first**, then writes `SYNTACTIC_INDEX.md`
@@ -344,10 +378,12 @@ in `tests/fixtures/`):
    `matches`; `includeTentative: false` hides tentative entries.
 4. **First-use flag detection:** captures `index: Q2Q, Cue-to-Cue rehearsal`,
    `Index: SR - Stage Right`, and inline `Q2Q (Cue-to-Cue rehearsal)` /
-   `SR (Stage Right)`; skips ordinary parenthetical prose (`"We rehearse
-   tonight (after the show)"`, `"Let's meet Monday (at noon)"`,
-   `"We visited NASA (in Houston)"`), code blocks, URLs, numeric years
-   `(2026)`, and filler parentheticals `(optional)` / `(see above)`.
+   `SR (Stage Right)` / `StageOp (Stage Operator)`; skips ordinary
+   parenthetical prose (`"We rehearse tonight (after the show)"`,
+   `"Let's meet Monday (at noon)"`, `"We visited NASA (in Houston)"`,
+   `"We visited NASA (my favorite stop)"`, `"StageOp (my favorite stop)"`),
+   code blocks, URLs, numeric years `(2026)`, and filler parentheticals
+   `(optional)` / `(see above)`.
 5. **Capture, tune, remove, and undo:** duplicate capture is refused; `tune`
    updates definition/category, renames terms, and promotes
    `tentative -> active`; stale `expectedRevision` is refused; `undo`
@@ -374,11 +410,14 @@ in `tests/fixtures/`):
    undone or non-terminology records.
 10. **Sample driver, locking, and crash/race guards:** refuses a folder
     without `SAMPLE-ONLY` and refuses a folder with `.git`; creates `0600`
-    files; refuses live concurrent `.si.lock` contention while automatically
-    reclaiming a stale `.si.lock` left behind by a dead PID; refuses
-    out-of-band file edits; tests interrupting a `remove` between log write
-    and glossary rename and confirms `check` reports the unfinished change
-    while the log retains the full `before` snapshot for recovery.
+    files; refuses live concurrent `.si.lock` contention; automatically
+    reclaims a stale `.si.lock` left behind by a dead PID; tests **two
+    concurrent saves starting from the same stale `.si.lock`** and confirms
+    exactly one wins while the loser never deletes the winner's live lock;
+    refuses out-of-band file edits; tests interrupting a `remove` between
+    log write and glossary rename and confirms `check` reports the
+    unfinished change while the log retains the full `before` snapshot for
+    recovery.
 11. **Isolation check:** a test inspects `src/index.mjs` source to verify it
     imports no `fs`, network, or `child_process` module and does not call
     `Date.now()` or `new Date()`.
