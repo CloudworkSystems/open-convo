@@ -735,9 +735,11 @@ function maskCodeAndUrls(text) {
           if (startInfo.endRe) activeHtmlEnd = startInfo.endRe;
           return lineOut;
         }
-        // Structural Type 6 tag (e.g. `<div>` or `<p>`): stay in Type 6 and keep scanning past its `>`
-        // for any nested `<pre>` / `<code>` / `<!--` on the same line.
-        inHtmlType6 = true;
+        // Structural Type 6 tag (e.g. `<div>` or `<p>`): a closing tag mid-line after `</pre>`
+        // (like `</pre></details>`) does not start a new Type 6 HTML block.
+        if (!trimmed.startsWith('</') || tagPos === startPos && startPos === 0) {
+          inHtmlType6 = true;
+        }
         const gt = trimmed.indexOf('>');
         if (gt === -1) return lineOut;
         pos = tagPos + gt + 1;
