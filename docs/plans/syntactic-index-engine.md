@@ -1,0 +1,372 @@
+# Syntactic Index Engine: Schema, Lookup, First-Use Capture, And Undo (PRD)
+
+Status: Draft (December 9, 2026): proposed, not approved.
+
+Written December 9, 2026 by an Antigravity session (thread
+`261209 Syntactic Index architecture and migration`, `BOARD.json` Rank 18).
+Session name: `OC-261209-syntactic-index-engine`. Umbrella: Personal / Continuity.
+This plan specifies the bare, mechanistic core of the **Syntactic Index**
+(the owner's personal glossary of shorthand, acronyms, codenames, and
+conventions) referenced in
+[atlas-wiki-and-status-edges.md](../design-notes/atlas-wiki-and-status-edges.md)
+section 3 ("The Memory Steward Owns The Brain") as a standalone library with
+no app, no model, and no real storage.
+
+- **Builder:** an Antigravity building session from the owner's `CONVO-CORE`
+  workspace, pushing on a named branch through `packages/push-gate` as
+  `cloudwork-agents[bot]`, starting only after this plan merges on the
+  owner's quoted yes.
+- **Reviewers:** Codex reviews every push; GrokBot (using a non-Gemini model)
+  or a fresh Claude review after 60 minutes provides the independent review
+  with the risk-review checklist; the coordinator checks the result against
+  this plan.
+- **Finish line:** `packages/syntactic-index/` merges with `npm test` passing
+  in one command, Codex and the independent review clean on the latest commit,
+  the coordinator's plan check passing, and the sample owner trial passing on
+  an invented fixture folder.
+
+## Why
+
+An owner builds up shorthand, acronyms, and project names over time. Without
+one plain-code engine for parsing, looking up, capturing, and undoing entries,
+every assistant harness invents its own file format or silently overwrites
+entries, and the Desktop app cannot share the same glossary rules with local
+bridges or Memory Steward runs.
+
+The rules of a Syntactic Index are deterministic, not model judgement:
+Markdown table parsing, normalized term matching, first-use pattern detection,
+explicit-vs-tentative marking, secret refusal, and reversible `Tune`/`Undo`
+edits. Building those rules first as a standalone zero-dependency library
+lets the engine bridge, the Memory Steward, `packages/clarity`, and the
+future Desk UI all call the exact same code.
+
+## Plan Of Record
+
+1. **Now (Plan 1, this slice):** `packages/syntactic-index/`, a standalone
+   JavaScript library with a sample-only CLI driver and a pure adapter for
+   preferred terms coming from `packages/clarity`.
+2. **Next (Plan 2, separate OPEN-CONVO plan):** Desk UI — text-selection
+   popover (`Quote`, `More Details`, `Side Chat`), the read-only side-chat
+   `+ Syntactic Index` capture chip, and the Desk Syntactic Index viewer
+   under Continuity.
+3. **Downstream (outside this repo):** local engine plumbing (`tca-bridge`
+   MCP tools, startup digest delivery, and `engine-helper` operations) and
+   optional white-label glossary packs.
+
+**No real personal data goes into this slice.** All fixtures, tests, and
+sample driver runs use invented terms only (for example a community theater
+and workshop glossary). The sample driver refuses any folder without a
+`SAMPLE-ONLY` marker.
+
+## What It Does
+
+`packages/syntactic-index/`, plain Node.js ES modules (`.mjs`), Node 22 or
+later, zero dependencies. The core library (`src/index.mjs`) takes data and
+returns data. It imports no `node:fs`, no network module, and no
+`child_process`, and it never reads the system clock (`now` is passed by the
+caller).
+
+### Canonical Markdown Format And Categories
+
+The library parses and renders one human-readable UTF-8 Markdown file
+(`SYNTACTIC_INDEX.md`) containing a title (`# Syntactic Index`), a short
+intro block, a `Last updated: YYYY-MM-DD` line, and six fixed sections in
+this exact order:
+
+| Category id | Markdown heading |
+|---|---|
+| `acronyms` | `## Acronyms & Abbreviations` |
+| `proper-nouns` | `## Proper Nouns & Codenames` |
+| `agents` | `## Agents & Personas` |
+| `components` | `## Ecosystem Components` |
+| `file-paths` | `## File Paths` |
+| `conventions` | `## Conventions` |
+
+Each section holds a two-column Markdown table (`| Term | Definition |` and
+`|---|---|`), with zero or more entry rows sorted deterministically by
+UTF-16 code units of `normalizedTerm` (or preserved in insertion order when
+`sort: "preserve"` is requested; default is deterministic alphabetical sort
+by `normalizedTerm`).
+
+- **Escaping and safety:** Literal pipe characters (`|`) inside a term or
+  definition are escaped as `\|` on render and unescaped on parse. Control
+  characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`, line separator `U+2028`,
+  paragraph separator `U+2029`) are refused in terms; newlines inside a
+  definition are collapsed to a single space on capture/tune, and raw
+  control characters in `parseSyntacticIndex` are refused.
+- **Tentative visibility:** An entry with `status: "tentative"` (inferred by
+  an agent from a bare `/si` clarification rather than explicitly defined by
+  the owner) renders with the visible prefix `[tentative] ` in the Definition
+  cell so anyone reading the plain Markdown file sees at a glance that it
+  has not been confirmed yet. Parsing recognizes `[tentative] ` and restores
+  `status: "tentative"`.
+
+### State And Limits
+
+`state` is a plain JSON-serializable object:
+
+- `schemaVersion`: `1`
+- `revision`: non-negative integer incremented by 1 on every mutating
+  operation (`capture`, `tune`, `remove`, `undo`)
+- `lastUpdated`: `YYYY-MM-DD` string derived from the latest operation's
+  `now` (or the parsed file's `Last updated:` line)
+- `entries`: list of `{ term, normalizedTerm, category, definition, status, source, updatedAt }`, where:
+  - `normalizedTerm`: `term.trim().replace(/\s+/g, " ").normalize("NFC").toLowerCase()`
+  - `status`: `"active"` | `"tentative"`
+  - `source`: `"first_use_flag"` | `"explicit_index"` | `"slash_si"` | `"clarity_preferred_term"` | `"manual"`
+- `log`: ordered list of operations (`{ opId, kind, at, actor, normalizedTerm, before, after, undoneBy }`) used for `undo`
+
+Hard bounds (checked before every mutation and on parse):
+
+- `term`: 1 to 120 characters after trimming
+- `definition`: 1 to 1,000 characters after trimming
+- `entries`: at most 1,000 entries
+- Rendered Markdown file: at most 256 KiB UTF-8
+
+### Core Functions (`src/index.mjs`)
+
+1. **`parseSyntacticIndex(markdown)`**
+   - Parses a `SYNTACTIC_INDEX.md` string into `{ state }`.
+   - Refuses malformed headings (missing required sections or unknown `## `
+     sections), malformed table rows, empty term/definition cells, control
+     characters, duplicate `normalizedTerm` entries across any sections, or
+     files exceeding 256 KiB. Every refusal names the offending line or term
+     in one plain sentence.
+2. **`renderSyntacticIndex(state)`**
+   - Validates `state` and produces deterministic UTF-8 Markdown.
+   - Round-trip invariant: `renderSyntacticIndex(parseSyntacticIndex(md).state)`
+     produces byte-identical Markdown for any rendered index.
+3. **`lookupTerm(state, query, options?)`**
+   - Normalizes `query` the same way as `normalizedTerm`.
+   - Returns `{ status: "found" | "not_found", exact, matches }`, where
+     `matches` are ordered deterministically: exact `normalizedTerm` match
+     first, then prefix matches on `normalizedTerm`, then substring matches
+     on `normalizedTerm` or `definition`, each bucket sorted by UTF-16 code
+     units of `normalizedTerm`.
+   - Default `limit`: 10 (capped at 50). `includeTentative` defaults to
+     `true` and preserves each match's `status` field so callers always
+     distinguish `active` from `tentative`.
+4. **`detectFirstUseFlags(text)`**
+   - Pure deterministic scanner for user-authored messages that returns
+     ordered candidate captures `{ kind, term, definition, rawSpan }`:
+     - **Explicit dictation-friendly form (`explicit_index`):** A line or
+       message starting with `index:` (case-insensitive, optional leading
+       whitespace), followed by `<term>, <definition>` or `<term> - <definition>`
+       or `<term> — <definition>` (split on the first delimiter).
+     - **Inline parenthetical form (`first_use_flag`):** `<TERM> (<expansion>)`
+       outside inline/fenced code blocks and URLs, where `<TERM>` is 2 to 16
+       characters of letters/digits/hyphens containing at least two letters
+       (such as an all-caps acronym `Q2Q` or mixed-case token `StageOp`) and
+       `<expansion>` is 2 to 12 words (at least 5 characters, not purely
+       numeric, not a stop-phrase like `see above`, `for example`, `optional`,
+       `default`, `e.g.`, `i.e.`).
+   - Returns an empty array when nothing qualifies; never guesses across
+     sentence boundaries.
+5. **`applyOperation(state, operation)`**
+   - Pure state transition returning `{ state, markdown, receipt }`. Does not
+     mutate the input `state`.
+   - Every operation requires `{ opId, kind, now, actor }` (`actor`:
+     `"person"` | `"agent"`), where `opId` is a non-empty string unique in
+     `state.log` (an identical duplicate `opId` is refused) and `now` is a
+     valid ISO-8601 timestamp string.
+   - **Secret refusal rule (applies to `capture` and `tune`):** Refuses any
+     term or definition matching high-confidence credential/secret patterns
+     (PEM private key headers, `sk-` / `ghp_` / `gho_` / `github_pat_` /
+     `xoxb-` / `AKIA` tokens, `Bearer ` tokens, or `password=`/`api_key=`
+     assignments) with the plain refusal
+     `"Looks like a secret or key. Refused to keep secrets out of the Syntactic Index."`
+     without echoing the rejected value.
+   - **Vocabulary is never permission:** An entry's text never grants tool,
+     file, network, or cloud permission. The package README states this in
+     its opening lines.
+   - Operations:
+     - **`capture`**: Adds a new entry (`term`, `definition`, `category`,
+       `status`, `source`). If `normalizedTerm` already exists, refuses with
+       `"That term is already in the Syntactic Index. Use tune to update it."`
+       An `agent` actor may capture `status: "active"` only when
+       `source` is `"first_use_flag"` or `"explicit_index"` (an explicit
+       owner-authored flag); for `"slash_si"` inferred by an agent without
+       an explicit owner definition, `status` must be `"tentative"` (active
+       is refused for agent-inferred `/si`).
+     - **`tune`**: Updates an existing entry's `definition`, `category`,
+       display `term` (only if the new `normalizedTerm` does not collide with
+       another entry), or promotes `status: "tentative"` to `"active"`.
+       Requires `expectedRevision === state.revision` (otherwise refuses with
+       `"The Syntactic Index changed since you loaded it. Reload and try again."`).
+       Only `actor: "person"` may promote `tentative` to `active` or change
+       an `active` entry's meaning.
+     - **`remove`**: Removes an existing entry by `term` (`actor: "person"`
+       only, requires `expectedRevision === state.revision`), recording the
+       full `before` entry in `log` so `undo` can restore it.
+     - **`undo`**: Reverses one earlier `opId` (`capture`, `tune`, or
+       `remove`). Refuses if `opId` is unknown, already undone, or superseded
+       by a later non-undone operation on the same `normalizedTerm` (naming
+       the later `opId`). Requires `expectedRevision === state.revision`.
+       An `agent` may undo only its own unconfirmed `tentative` capture; all
+       other undos require `actor: "person"`.
+6. **`buildStartupDigest(state, options?)`**
+   - Renders a compact, deterministic plain-text vocabulary summary within
+     `maxChars` (default `1200`, minimum `200`, maximum `4000`).
+   - Includes `status: "active"` entries only by default (`includeTentative: false`),
+     ordered by category order then `normalizedTerm`.
+   - Never truncates an entry mid-sentence; entries that do not fit are left
+     out whole and counted in a reserved trailing line
+     `"(N more terms in Syntactic Index: look up to inspect)"`.
+   - When no active entries exist, returns a short empty notice within
+     `maxChars`.
+7. **`fromClarityPreferredTerm(preferenceRecord, options?)`**
+   - Pure handoff adapter aligning with `packages/clarity` without importing
+     it at runtime.
+   - Accepts an `open-convo.communication-preference.v1` record whose
+     `status === "active"` and `preference.category === "terminology"` (from
+     `rememberPreferredTerm` or a terminology `rememberHowISpeak` record in
+     `packages/clarity`), validates required fields, and returns a ready-to-apply
+     `capture` operation payload (`source: "clarity_preferred_term"`,
+     `status: "active"`, `category: options.category ?? "conventions"`).
+   - Refuses inactive/undone records, non-terminology records, or records
+     missing a term or preferred wording.
+
+### The Sample Driver (`src/sample.mjs`)
+
+`node packages/syntactic-index/src/sample.mjs --dir <sample folder> <verb> [...]`
+
+Verbs: `init`, `lookup`, `detect`, `capture`, `tune`, `remove`, `undo`,
+`digest`, `check`.
+
+- Refuses any `--dir` that is this repository's root, contains `.git`, or
+  lacks a `SAMPLE-ONLY` marker (except `init`, which creates `SAMPLE-ONLY`,
+  an invented `SYNTACTIC_INDEX.md`, and `.si-log.jsonl` in an empty folder).
+- Passes `now` via `--now <iso>` (defaulting to a fixed invented timestamp)
+  so runs are deterministic and never depend on the host clock.
+- Writes `SYNTACTIC_INDEX.md` and `.si-log.jsonl` through a temporary file in
+  the same folder followed by atomic rename. New files are created mode
+  `0600`; replacing an existing file preserves its mode. Before renaming, the
+  driver re-reads the target file and refuses the write if its bytes changed
+  since the initial scan, preventing silent clobbering.
+
+## When It Goes Wrong
+
+The sample driver's output is a screen the owner sees in the trial, so it
+answers the five questions in [when-it-goes-wrong.md](when-it-goes-wrong.md):
+
+1. **No connection.** Doesn't apply: the library and driver use no network
+   and no AI model.
+2. **Interrupted.** Each write goes to a temporary file in the same folder
+   and atomically renames into place, with `.si-log.jsonl` written after
+   `SYNTACTIC_INDEX.md`. If a run stops mid-write, `check` detects any
+   mismatch between `SYNTACTIC_INDEX.md` and the latest log entry, prints
+   `"The last Syntactic Index change did not finish cleanly. No entries were
+   deleted; inspect or replay from the log."`, and exits non-zero without
+   silently overwriting the file.
+3. **Empty or first run.** Running against a folder without `SAMPLE-ONLY`
+   prints `"This folder is not a sample Syntactic Index folder. Run init in
+   an empty folder first."` Running `lookup` or `digest` on an empty index
+   prints `"No terms in the Syntactic Index yet. Add one with capture or a
+   first-use flag."`
+4. **Denied or stuck.** Refused operations (duplicate term, stale revision,
+   secret pattern, wrong actor, blocked undo, concurrent file change) exit
+   with status `1`, leave files untouched, and name the exact next step. No
+   system prompt or password dialog is involved.
+5. **The error message.** Every refusal is one plain sentence naming the
+   term, line, or rule (never a stack trace, secret value, or raw file path
+   outside `--dir`), and nothing is half-applied.
+
+## Tests (Must Pass, Run By One Command)
+
+`npm test` in `packages/syntactic-index/` using Node's built-in test runner,
+with invented fixtures only (a sample community theater and workshop glossary
+in `tests/fixtures/`):
+
+1. **Parse and deterministic round-trip:** valid 6-section Markdown parses
+   cleanly and re-renders byte-for-byte identically; escaped pipes (`\|`)
+   survive round-trip without splitting table columns; `[tentative] ` prefix
+   round-trips `status: "tentative"`.
+2. **Parse refusals:** missing section, unknown `## ` heading, duplicate
+   normalized terms differing only by case (`Q2Q` vs `q2q`) or Unicode
+   normalization (NFC vs NFD), control characters, and >256 KiB input are
+   each refused cleanly.
+3. **Lookup ranking:** exact match wins over prefix match, which wins over
+   substring match; unmatched query returns `status: "not_found"` with empty
+   `matches`; `includeTentative: false` hides tentative entries.
+4. **First-use flag detection:** captures `index: Q2Q, Cue-to-Cue rehearsal`,
+   `Index: SR - Stage Right`, and inline `Q2Q (Cue-to-Cue rehearsal)`; skips
+   code blocks, URLs, numeric years `(2026)`, and filler parentheticals
+   `(optional)` / `(see above)`.
+5. **Capture, tune, remove, and undo:** duplicate capture is refused; `tune`
+   updates definition/category and promotes `tentative -> active`; stale
+   `expectedRevision` is refused; `undo` reverses `capture`, `tune`, and
+   `remove`; `undo` of an operation superseded by a later `tune` on the same
+   term is refused naming the later `opId`.
+6. **Actor boundaries:** an `agent` actor can capture `first_use_flag` or
+   `explicit_index`, and `tentative` `/si`, but is refused for `active`
+   agent-inferred `/si`, `remove`, promoting `tentative -> active`, or
+   undoing a `person` operation.
+7. **Secret refusal:** high-confidence secrets (`sk-...`, `ghp_...`,
+   `BEGIN PRIVATE KEY`, `Bearer ...`, `password=...`) are refused on both
+   `capture` and `tune` without echoing the secret text.
+8. **Startup digest:** stays strictly within `maxChars`, omits tentative
+   entries by default, never cuts an entry mid-sentence, and reports the
+   exact omitted count.
+9. **`packages/clarity` handoff:** `fromClarityPreferredTerm` converts a
+   valid active terminology preference into a `capture` payload and refuses
+   undone or non-terminology records.
+10. **Sample driver and crash/race guards:** refuses a folder without
+    `SAMPLE-ONLY` and refuses a folder with `.git`; creates `0600` files;
+    detects an external edit between scan and write; `check` reports a
+    simulated torn log/file mismatch as promised in "When It Goes Wrong".
+11. **Isolation check:** a test inspects `src/index.mjs` source to verify it
+    imports no `fs`, network, or `child_process` module and does not call
+    `Date.now()` or `new Date()`.
+
+**Owner trial checks** (run on a temporary invented folder via `sample.mjs`):
+run `init`; run `lookup` on an empty index and see the empty-state message;
+run `detect` on `"We run Q2Q (Cue-to-Cue rehearsal) tonight"` and capture it;
+try capturing `q2q` again and see the duplicate refusal; capture an inferred
+`/si` entry as `agent` and verify `[tentative] ` appears in the file; try
+promoting it as `agent` (refused) then promote and tune it as `person`; try
+capturing a synthetic token matching a secret prefix (such as a dummy `sk-`
+or `ghp_` value) and see the secret refusal without the token echoed; run `undo` on a superseded op (refused naming the
+later op) then undo the latest op; run `digest --max-chars 250` and verify
+no mid-sentence cut; run `sample.mjs` on a folder without `SAMPLE-ONLY` and
+see the refusal; simulate a log/file mismatch and run `check` to see the
+plain recovery message.
+
+## Out Of Scope For This Slice
+
+- Desk UI (`MessageActions` selection popover, `+ Syntactic Index` chip,
+  Continuity viewer) — covered by Plan 2.
+- Live `tca-bridge` MCP tools, startup `instructions` wiring, and
+  `engine-helper` Contract v4 `si.*` operations — owned by `CONVO-CORE`.
+- White-label edition default glossaries and semantic/cross-space promotion
+  — owned by `TrueConvo/features/syntactic-index/`.
+- Any real personal terms, real file paths on the owner's Mac, AI model
+  calls, or network access.
+
+## Rules For The Builder
+
+- Start code changes only after this plan merges on the owner's quoted yes.
+- Work in an isolated worktree of `OPEN-CONVO` on branch
+  `antigravity/syntactic-index-engine` and push only via `packages/push-gate`
+  as `cloudwork-agents[bot]`. Open the pull request with auto-merge off and
+  label `agent: antigravity`.
+- Touch files only under `packages/syntactic-index/` (plus `STATUS.md` if
+  updating plan status per `AGENTS.md`). Import nothing from `apps/` or
+  other packages.
+- Node 22+ ES modules (`.mjs`), `"type": "module"`, `"private": true`, zero
+  new dependencies, no license file and no `license` field.
+- Supported setups: macOS and Linux CI runners on Node 22.
+- Document any edge-case choices not named here in
+  `packages/syntactic-index/README.md` under "Edge cases", each with a test.
+
+## Review And Finish Line
+
+Codex reviews the code pull request until it gives a 👍 (or the Codex triage
+judge passes remaining P2/P3 findings after round 3,
+[codex-triage.md](codex-triage.md)). An independent reviewer (GrokBot or a
+fresh Claude review after 60 minutes) posts a clean review with the ten-item
+privacy and security checklist. The coordinator verifies the package against
+this plan and switches on auto-merge once all checks pass on the latest
+commit. Done when `npm test` passes, reviews and plan check are clean, and
+the owner trial checks pass.
+
+— Antigravity (Ed), 261209 Syntactic Index architecture and migration
