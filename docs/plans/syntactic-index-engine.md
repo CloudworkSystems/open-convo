@@ -110,11 +110,12 @@ by `normalizedTerm`).
   operation (`capture`, `tune`, `remove`, `undo`)
 - `lastUpdated`: `YYYY-MM-DD` string derived from the latest operation's
   `now` (or the parsed file's `Last updated:` line)
-- `entries`: list of `{ term, normalizedTerm, category, definition, status, source, updatedAt }`, where:
+- `entries`: list of `{ term, normalizedTerm, category, definition, status, source, updatedAt, updatedBy }`, where:
   - `normalizedTerm`: `term.trim().replace(/\s+/g, " ").normalize("NFC").toLowerCase()`
   - `status`: `"active"` | `"tentative"`
   - `source`: `"first_use_flag"` | `"explicit_index"` | `"slash_si"` | `"clarity_preferred_term"` | `"manual"`
-- `log`: ordered list of operations (`{ opId, kind, at, actor, normalizedTerm, before, after, undoneBy }`) used for `undo`
+  - `updatedBy`: non-empty caller identifier (`"person"` or a stable agent id such as `"agent-a"`)
+- `log`: ordered list of operations (`{ opId, kind, at, actor, actorId, affectedTerms, before, after, undoneBy }`) used for `undo`, where `affectedTerms` lists every `normalizedTerm` touched by the operation (both old and new `normalizedTerm` on a rename)
 
 Hard bounds (checked before every mutation and on parse):
 
@@ -130,8 +131,11 @@ Hard bounds (checked before every mutation and on parse):
    - Refuses malformed headings (missing required sections or unknown `## `
      sections), malformed table rows, empty term/definition cells, control
      characters, duplicate `normalizedTerm` entries across any sections, or
-     files exceeding 256 KiB. Every refusal names the offending line or term
-     in one plain sentence.
+     files exceeding 256 KiB. Also runs the same secret/credential refusal
+     guard as `capture` and `tune` on every parsed term and definition so a
+     hand-pasted credential cannot enter lookup results or the startup digest
+     (refusing without echoing the secret value). Every refusal names the
+     offending line or term in one plain sentence.
 2. **`renderSyntacticIndex(state)`**
    - Validates `state` and produces deterministic UTF-8 Markdown.
    - Round-trip invariant: `renderSyntacticIndex(parseSyntacticIndex(md).state)`
@@ -154,21 +158,34 @@ Hard bounds (checked before every mutation and on parse):
        whitespace), followed by `<term>, <definition>` or `<term> - <definition>`
        or `<term> — <definition>` (split on the first delimiter).
      - **Inline parenthetical form (`first_use_flag`):** `<TERM> (<expansion>)`
-       outside inline/fenced code blocks and URLs, where `<TERM>` is 2 to 16
-       characters of letters/digits/hyphens containing at least two letters
-       (such as an all-caps acronym `Q2Q` or mixed-case token `StageOp`) and
-       `<expansion>` is 2 to 12 words (at least 5 characters, not purely
-       numeric, not a stop-phrase like `see above`, `for example`, `optional`,
-       `default`, `e.g.`, `i.e.`).
+       outside inline/fenced code blocks and URLs, requiring an unmistakable
+       shorthand signal so ordinary English parentheticals (such as
+       `"We rehearse tonight (after the show)"`) never match:
+       - `<TERM>` must be either an all-caps acronym/code
+         (`^[A-Z][A-Z0-9-]{1,15}$` containing at least two uppercase letters,
+         such as `Q2Q` or `SR`) or a mixed-case/digit shorthand token
+         containing at least one internal uppercase letter or digit (such as
+         `StageOp` or `v2Run`), never an ordinary lowercase or title-case
+         dictionary word (`tonight`, `Monday`).
+       - `<expansion>` must be 2 to 12 words (at least 5 characters, not
+         purely numeric, not a stop-phrase like `see above`, `for example`,
+         `optional`, `default`, `e.g.`, `i.e.`) and, for all-caps acronyms,
+         its content words must spell out the acronym's letters in order (or
+         begin with the acronym's leading letter/digit sequence, e.g. `Q2Q`
+         -> `Cue-to-Cue` or `SR` -> `Stage Right`). Ordinary lowercase terms
+         and multi-word phrases use the explicit `index:` form instead.
    - Returns an empty array when nothing qualifies; never guesses across
      sentence boundaries.
 5. **`applyOperation(state, operation)`**
    - Pure state transition returning `{ state, markdown, receipt }`. Does not
      mutate the input `state`.
-   - Every operation requires `{ opId, kind, now, actor }` (`actor`:
-     `"person"` | `"agent"`), where `opId` is a non-empty string unique in
-     `state.log` (an identical duplicate `opId` is refused) and `now` is a
-     valid ISO-8601 timestamp string.
+   - Every operation requires `{ opId, kind, now, actor, actorId }`
+     (`actor`: `"person"` | `"agent"`), where `actorId` is `"person"` when
+     `actor === "person"` and a non-empty stable agent identifier (1 to 64
+     lowercase letters, digits, `.`, `_`, or `-`, never `"person"`) when
+     `actor === "agent"`. `opId` is a non-empty string unique in `state.log`
+     (an identical duplicate `opId` is refused) and `now` is a valid ISO-8601
+     timestamp string.
    - **Secret refusal rule (applies to `capture` and `tune`):** Refuses any
      term or definition matching high-confidence credential/secret patterns
      (PEM private key headers, `sk-` / `ghp_` / `gho_` / `github_pat_` /
@@ -200,10 +217,17 @@ Hard bounds (checked before every mutation and on parse):
        full `before` entry in `log` so `undo` can restore it.
      - **`undo`**: Reverses one earlier `opId` (`capture`, `tune`, or
        `remove`). Refuses if `opId` is unknown, already undone, or superseded
-       by a later non-undone operation on the same `normalizedTerm` (naming
-       the later `opId`). Requires `expectedRevision === state.revision`.
-       An `agent` may undo only its own unconfirmed `tentative` capture; all
-       other undos require `actor: "person"`.
+       by any later non-undone operation in `state.log` whose `affectedTerms`
+       intersects the target operation's `affectedTerms` (checking **both**
+       old and new `normalizedTerm` on a rename so neither a newer capture
+       reusing the old name nor a newer edit on the renamed term can be
+       overwritten, and naming the blocking `opId`). Also refuses if restoring
+       `before` would collide with an active entry currently under
+       `before.normalizedTerm`. Requires `expectedRevision === state.revision`.
+       An `agent` may undo only its own unconfirmed `tentative` capture
+       (`target.actor === "agent"` and `target.actorId === operation.actorId`);
+       a second agent with a different `actorId` is refused, and all other
+       undos require `actor: "person"`.
 6. **`buildStartupDigest(state, options?)`**
    - Renders a compact, deterministic plain-text vocabulary summary within
      `maxChars` (default `1200`, minimum `200`, maximum `4000`).
@@ -238,11 +262,18 @@ Verbs: `init`, `lookup`, `detect`, `capture`, `tune`, `remove`, `undo`,
   an invented `SYNTACTIC_INDEX.md`, and `.si-log.jsonl` in an empty folder).
 - Passes `now` via `--now <iso>` (defaulting to a fixed invented timestamp)
   so runs are deterministic and never depend on the host clock.
-- Writes `SYNTACTIC_INDEX.md` and `.si-log.jsonl` through a temporary file in
-  the same folder followed by atomic rename. New files are created mode
-  `0600`; replacing an existing file preserves its mode. Before renaming, the
-  driver re-reads the target file and refuses the write if its bytes changed
-  since the initial scan, preventing silent clobbering.
+- Serializes mutating runs with an exclusive lock file (`.si.lock` created
+  atomically with `O_CREAT | O_EXCL` / `wx` and removed in `finally`, refusing
+  with a plain busy message if another writer holds the lock) so two
+  competing saves can never race past the change check and overwrite each
+  other.
+- Commits mutations in write-ahead order inside the lock: writes the updated
+  `.si-log.jsonl` (carrying the full `before` and `after` snapshots) via
+  temporary file + atomic rename **first**, then writes `SYNTACTIC_INDEX.md`
+  via temporary file + atomic rename **second**. New files are created mode
+  `0600`; replacing an existing file preserves its mode. Before writing, the
+  driver verifies `SYNTACTIC_INDEX.md` matches the expected state from the
+  log and refuses if an out-of-band edit occurred.
 
 ## When It Goes Wrong
 
@@ -251,21 +282,28 @@ answers the five questions in [when-it-goes-wrong.md](when-it-goes-wrong.md):
 
 1. **No connection.** Doesn't apply: the library and driver use no network
    and no AI model.
-2. **Interrupted.** Each write goes to a temporary file in the same folder
-   and atomically renames into place, with `.si-log.jsonl` written after
-   `SYNTACTIC_INDEX.md`. If a run stops mid-write, `check` detects any
-   mismatch between `SYNTACTIC_INDEX.md` and the latest log entry, prints
-   `"The last Syntactic Index change did not finish cleanly. No entries were
-   deleted; inspect or replay from the log."`, and exits non-zero without
-   silently overwriting the file.
+2. **Interrupted.** Every mutation writes `.si-log.jsonl` (including full
+   `before` and `after` snapshots) via temp file + atomic rename **before**
+   renaming `SYNTACTIC_INDEX.md`, so the previous entry state is always
+   recoverable on disk even if a `remove` stops midway. If a run stops
+   between the log write and the glossary rename, `check` sees that
+   `.si-log.jsonl` is ahead of `SYNTACTIC_INDEX.md`, prints
+   `"The last Syntactic Index change did not finish cleanly. The previous
+   entry state is saved in the log; inspect or recover before editing."`,
+   and exits non-zero without silently overwriting either file. If
+   `SYNTACTIC_INDEX.md` was edited or truncated out of band, `check` prints
+   `"The Syntactic Index file does not match its log. Your log keeps the
+   last saved state; inspect or restore from the log before editing."` and
+   exits non-zero.
 3. **Empty or first run.** Running against a folder without `SAMPLE-ONLY`
    prints `"This folder is not a sample Syntactic Index folder. Run init in
    an empty folder first."` Running `lookup` or `digest` on an empty index
    prints `"No terms in the Syntactic Index yet. Add one with capture or a
    first-use flag."`
 4. **Denied or stuck.** Refused operations (duplicate term, stale revision,
-   secret pattern, wrong actor, blocked undo, concurrent file change) exit
-   with status `1`, leave files untouched, and name the exact next step. No
+   secret pattern, wrong actor or different `actorId`, blocked undo, active
+   `.si.lock` contention, concurrent/out-of-band file change) exit with
+   status `1`, leave files untouched, and name the exact next step. No
    system prompt or password dialog is involved.
 5. **The error message.** Every refusal is one plain sentence naming the
    term, line, or rule (never a stack trace, secret value, or raw file path
@@ -283,53 +321,69 @@ in `tests/fixtures/`):
    round-trips `status: "tentative"`.
 2. **Parse refusals:** missing section, unknown `## ` heading, duplicate
    normalized terms differing only by case (`Q2Q` vs `q2q`) or Unicode
-   normalization (NFC vs NFD), control characters, and >256 KiB input are
-   each refused cleanly.
+   normalization (NFC vs NFD), control characters, hand-pasted secrets in
+   Markdown cells (refused without echoing the secret), and >256 KiB input
+   are each refused cleanly.
 3. **Lookup ranking:** exact match wins over prefix match, which wins over
    substring match; unmatched query returns `status: "not_found"` with empty
    `matches`; `includeTentative: false` hides tentative entries.
 4. **First-use flag detection:** captures `index: Q2Q, Cue-to-Cue rehearsal`,
-   `Index: SR - Stage Right`, and inline `Q2Q (Cue-to-Cue rehearsal)`; skips
-   code blocks, URLs, numeric years `(2026)`, and filler parentheticals
-   `(optional)` / `(see above)`.
+   `Index: SR - Stage Right`, and inline `Q2Q (Cue-to-Cue rehearsal)` /
+   `SR (Stage Right)`; skips ordinary parenthetical prose (`"We rehearse
+   tonight (after the show)"`, `"Let's meet Monday (at noon)"`), code blocks,
+   URLs, numeric years `(2026)`, and filler parentheticals `(optional)` /
+   `(see above)`.
 5. **Capture, tune, remove, and undo:** duplicate capture is refused; `tune`
-   updates definition/category and promotes `tentative -> active`; stale
-   `expectedRevision` is refused; `undo` reverses `capture`, `tune`, and
-   `remove`; `undo` of an operation superseded by a later `tune` on the same
-   term is refused naming the later `opId`.
-6. **Actor boundaries:** an `agent` actor can capture `first_use_flag` or
-   `explicit_index`, and `tentative` `/si`, but is refused for `active`
-   agent-inferred `/si`, `remove`, promoting `tentative -> active`, or
-   undoing a `person` operation.
+   updates definition/category, renames terms, and promotes
+   `tentative -> active`; stale `expectedRevision` is refused; `undo`
+   reverses `capture`, `tune`, and `remove`; `undo` of a rename (`A -> B`)
+   is refused both when a later operation tunes `B` **and** when a later
+   operation captures a new `A` (naming the blocking `opId` in each case).
+6. **Actor and caller-id boundaries:** an `agent` actor can capture
+   `first_use_flag` or `explicit_index`, and `tentative` `/si`, and undo
+   only its own tentative capture (matching `actorId`), but is refused for
+   `active` agent-inferred `/si`, `remove`, promoting `tentative -> active`,
+   undoing a `person` operation, or undoing a tentative capture made by a
+   different `actorId`.
 7. **Secret refusal:** high-confidence secrets (`sk-...`, `ghp_...`,
-   `BEGIN PRIVATE KEY`, `Bearer ...`, `password=...`) are refused on both
-   `capture` and `tune` without echoing the secret text.
+   `BEGIN PRIVATE KEY`, `Bearer ...`, `password=...`) are refused on
+   `parseSyntacticIndex`, `capture`, and `tune` without echoing the secret
+   text.
 8. **Startup digest:** stays strictly within `maxChars`, omits tentative
    entries by default, never cuts an entry mid-sentence, and reports the
    exact omitted count.
 9. **`packages/clarity` handoff:** `fromClarityPreferredTerm` converts a
    valid active terminology preference into a `capture` payload and refuses
    undone or non-terminology records.
-10. **Sample driver and crash/race guards:** refuses a folder without
-    `SAMPLE-ONLY` and refuses a folder with `.git`; creates `0600` files;
-    detects an external edit between scan and write; `check` reports a
-    simulated torn log/file mismatch as promised in "When It Goes Wrong".
+10. **Sample driver, locking, and crash/race guards:** refuses a folder
+    without `SAMPLE-ONLY` and refuses a folder with `.git`; creates `0600`
+    files; serializes/refuses concurrent writers via `.si.lock`; refuses
+    out-of-band file edits; tests interrupting a `remove` between log write
+    and glossary rename and confirms `check` reports the unfinished change
+    while the log retains the full `before` snapshot for recovery.
 11. **Isolation check:** a test inspects `src/index.mjs` source to verify it
     imports no `fs`, network, or `child_process` module and does not call
     `Date.now()` or `new Date()`.
 
 **Owner trial checks** (run on a temporary invented folder via `sample.mjs`):
 run `init`; run `lookup` on an empty index and see the empty-state message;
-run `detect` on `"We run Q2Q (Cue-to-Cue rehearsal) tonight"` and capture it;
-try capturing `q2q` again and see the duplicate refusal; capture an inferred
-`/si` entry as `agent` and verify `[tentative] ` appears in the file; try
-promoting it as `agent` (refused) then promote and tune it as `person`; try
-capturing a synthetic token matching a secret prefix (such as a dummy `sk-`
-or `ghp_` value) and see the secret refusal without the token echoed; run `undo` on a superseded op (refused naming the
-later op) then undo the latest op; run `digest --max-chars 250` and verify
-no mid-sentence cut; run `sample.mjs` on a folder without `SAMPLE-ONLY` and
-see the refusal; simulate a log/file mismatch and run `check` to see the
-plain recovery message.
+run `detect` on `"We run Q2Q (Cue-to-Cue rehearsal) tonight"` (matches) and
+on `"We rehearse tonight (after the show)"` (zero matches), then capture
+`Q2Q`; try capturing `q2q` again and see the duplicate refusal; capture an
+inferred `/si` entry as `agent` (`actorId: "agent-a"`) and verify
+`[tentative] ` appears in the file; try undoing it as a second agent
+(`actorId: "agent-b"`, refused) and try promoting it as `agent` (refused),
+then promote and tune it as `person`; try capturing a synthetic token
+matching a secret prefix (such as a dummy `sk-` or `ghp_` value) and see the
+secret refusal without the token echoed; test renaming `A -> B`, adding a
+new `A`, and attempting `undo` on the rename (refused naming the new `A`
+op), then undo the latest op; run `digest --max-chars 250` and verify no
+mid-sentence cut; run `sample.mjs` on a folder without `SAMPLE-ONLY` and see
+the refusal; test concurrent-save contention (holding `.si.lock` or running
+two overlapping saves) and see the clean refusal without losing either
+change; simulate an interrupted `remove` between `.si-log.jsonl` and
+`SYNTACTIC_INDEX.md` and run `check` to see the plain recovery message with
+the previous entry preserved in the log.
 
 ## Out Of Scope For This Slice
 
