@@ -1862,6 +1862,12 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   assert.deepEqual(detectFirstUseFlags('10. > ~~~text\n    >     ~~~\n    > SR (Stage Right)\n    > ~~~'), []);
   assert.deepEqual(detectFirstUseFlags('~~~\n    ~~~\nSR (Stage Right)\n~~~'), []);
   assert.deepEqual(detectFirstUseFlags('- ```\n  SR (Stage Right)\n  ```'), []);
+  // F7a, F7b, F7c: CommonMark list continuation fence, unclosed list fence followed by new fence, tab-indented closer
+  assert.deepEqual(detectFirstUseFlags('10. Example\n\n    ~~~text\n    SR (Stage Right)\n    ~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('- ~~~\n  sample\n\n~~~\nSR (Stage Right)\n~~~'), []);
+  const tabClose = detectFirstUseFlags('- ~~~\n  sample\n\t~~~\n  SR (Stage Right)');
+  assert.equal(tabClose.length, 1);
+  assert.equal(tabClose[0].term, 'SR');
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');

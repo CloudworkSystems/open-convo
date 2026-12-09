@@ -594,83 +594,167 @@ export function lookupTerm(state, query, options = {}) {
 
 function maskCodeAndUrls(text) {
   let out = text;
-  // 1. Mask fenced code blocks (``` and ~~~, including inside Markdown blockquotes and list items
-  // like `> ~~~` or `> - ~~~`), preserving exact character offsets and newlines.
+  // 1. Mask fenced code blocks (``` and ~~~) with CommonMark 0.31.2 container-block tracking
+  // (blockquotes, ordered/unordered lists, blank lines, and 4-column tab stops), preserving
+  // exact character offsets and newlines.
   const lines = out.split('\n');
-  let activeFenceChar = null;
-  let activeFenceLen = 0;
-  let activeQuoteDepth = 0;
-  let activeContentIndent = 0;
-  const stripQuotePrefix = (line, maxDepth) => {
-    let rest = line;
-    let depth = 0;
-    while (depth < maxDepth) {
-      const m = rest.match(/^\s*>\s?/);
-      if (!m) break;
-      rest = rest.slice(m[0].length);
-      depth++;
-    }
-    return { depth, rest };
-  };
-  const stripContainerPrefixes = (line) => {
-    let rest = line;
-    let quoteDepth = 0;
-    let listIndentAfterQuote = 0;
-    let changed = true;
-    while (changed) {
-      changed = false;
-      const q = rest.match(/^\s*>\s?/);
-      if (q) {
-        rest = rest.slice(q[0].length);
-        quoteDepth++;
-        listIndentAfterQuote = 0;
-        changed = true;
-        continue;
-      }
-      const li = rest.match(/^\s*(?:[-*+]|\d{1,9}[.)])\s+/);
-      if (li) {
-        rest = rest.slice(li[0].length);
-        listIndentAfterQuote += li[0].length;
-        changed = true;
+  let containers = []; // elements: { type: 'blockquote' } | { type: 'list', indent: number }
+  let activeFence = null; // null | { char: string, len: number, depth: number }
+
+  const measureIndent = (line, cur) => {
+    let cols = cur.pending;
+    let idx = cur.idx;
+    let col = cur.col;
+    while (idx < line.length) {
+      const ch = line[idx];
+      if (ch === ' ') {
+        cols += 1;
+        col += 1;
+        idx += 1;
+      } else if (ch === '\t') {
+        const w = 4 - (col % 4);
+        cols += w;
+        col += w;
+        idx += 1;
+      } else {
+        break;
       }
     }
-    return { quoteDepth, listIndentAfterQuote, rest };
+    return { cols, nextIdx: idx, nextCol: col };
   };
+
+  const consumeCols = (line, cur, n) => {
+    let rem = n;
+    if (cur.pending > 0) {
+      const take = Math.min(cur.pending, rem);
+      cur.pending -= take;
+      rem -= take;
+    }
+    while (rem > 0 && cur.idx < line.length) {
+      const ch = line[cur.idx];
+      if (ch === ' ') {
+        cur.idx += 1;
+        cur.col += 1;
+        rem -= 1;
+      } else if (ch === '\t') {
+        const w = 4 - (cur.col % 4);
+        cur.idx += 1;
+        cur.col += w;
+        if (w <= rem) {
+          rem -= w;
+        } else {
+          cur.pending += w - rem;
+          rem = 0;
+        }
+      } else {
+        break;
+      }
+    }
+  };
+
+  const isBlankFrom = (line, cur) => measureIndent(line, cur).nextIdx === line.length;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (activeFenceChar !== null) {
-      const stripped = stripQuotePrefix(line, activeQuoteDepth);
-      if (stripped.depth < activeQuoteDepth) {
-        activeFenceChar = null;
-        activeFenceLen = 0;
-        activeQuoteDepth = 0;
-        activeContentIndent = 0;
-      } else {
-        // CommonMark: a closing code fence may be indented at most 3 spaces past the container's content column.
-        const maxCloseIndent = activeContentIndent + 3;
-        const closeRe = new RegExp(`^ {0,${maxCloseIndent}}${activeFenceChar}{${activeFenceLen},}\\s*$`);
-        lines[i] = ' '.repeat(line.length);
-        if (closeRe.test(stripped.rest)) {
-          activeFenceChar = null;
-          activeFenceLen = 0;
-          activeQuoteDepth = 0;
-          activeContentIndent = 0;
+    const cur = { idx: 0, col: 0, pending: 0 };
+
+    // Match open containers from outermost inward.
+    let matched = 0;
+    for (; matched < containers.length; matched++) {
+      const c = containers[matched];
+      const ind = measureIndent(line, cur);
+      if (c.type === 'blockquote') {
+        if (ind.cols <= 3 && ind.nextIdx < line.length && line[ind.nextIdx] === '>') {
+          cur.pending = 0;
+          cur.idx = ind.nextIdx + 1;
+          cur.col = ind.nextCol + 1;
+          // Optional single space (or 1 column of a tab) following `>`.
+          if (cur.idx < line.length && (line[cur.idx] === ' ' || line[cur.idx] === '\t')) {
+            consumeCols(line, cur, 1);
+          }
+          continue;
         }
+        break;
+      }
+      // List item container: stays open across blank lines or lines indented >= c.indent columns.
+      if (ind.nextIdx === line.length) {
+        cur.pending = 0;
+        cur.idx = line.length;
+        cur.col = ind.nextCol;
         continue;
+      }
+      if (ind.cols >= c.indent) {
+        consumeCols(line, cur, c.indent);
+        continue;
+      }
+      break;
+    }
+
+    // Close any containers that did not match on this line (and any fence opened inside them).
+    if (matched < containers.length) {
+      containers = containers.slice(0, matched);
+      if (activeFence !== null && activeFence.depth > matched) {
+        activeFence = null;
       }
     }
-    const container = stripContainerPrefixes(line);
-    // CommonMark: an opening fence may be indented at most 3 spaces inside its container.
-    const open = container.rest.match(/^( {0,3})(`{3,}|~{3,})/);
-    if (open) {
-      if (open[2][0] === '`' && container.rest.slice(open[0].length).includes('`')) {
+
+    if (activeFence !== null) {
+      const ind = measureIndent(line, cur);
+      lines[i] = ' '.repeat(line.length);
+      if (ind.cols <= 3 && ind.nextIdx < line.length) {
+        const rest = line.slice(ind.nextIdx);
+        const closeRe = new RegExp(`^${activeFence.char}{${activeFence.len},}[ \\t]*$`);
+        if (closeRe.test(rest)) {
+          activeFence = null;
+        }
+      }
+      continue;
+    }
+
+    // Open any new nested containers (blockquotes / list items) on this line.
+    while (!isBlankFrom(line, cur)) {
+      const ind = measureIndent(line, cur);
+      if (ind.cols > 3 || ind.nextIdx >= line.length) break;
+      const rest = line.slice(ind.nextIdx);
+      if (rest[0] === '>') {
+        cur.pending = 0;
+        cur.idx = ind.nextIdx + 1;
+        cur.col = ind.nextCol + 1;
+        if (cur.idx < line.length && (line[cur.idx] === ' ' || line[cur.idx] === '\t')) {
+          consumeCols(line, cur, 1);
+        }
+        containers.push({ type: 'blockquote' });
         continue;
       }
-      activeFenceChar = open[2][0];
-      activeFenceLen = open[2].length;
-      activeQuoteDepth = container.quoteDepth;
-      activeContentIndent = container.listIndentAfterQuote;
-      lines[i] = ' '.repeat(line.length);
+      const listMatch = rest.match(/^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/);
+      if (listMatch) {
+        const markerLen = listMatch[1].length;
+        const afterMarker = { idx: ind.nextIdx + markerLen, col: ind.nextCol + markerLen, pending: 0 };
+        const ws = measureIndent(line, afterMarker);
+        // CommonMark §5.2: 1..4 spaces after marker sets content column; blank or >= 5 spaces uses marker + 1.
+        const padCols = ws.nextIdx === line.length || ws.cols > 4 ? 1 : Math.max(ws.cols, 1);
+        const contentIndent = ind.cols + markerLen + padCols;
+        cur.pending = 0;
+        cur.idx = afterMarker.idx;
+        cur.col = afterMarker.col;
+        if (ws.nextIdx < line.length) {
+          consumeCols(line, cur, padCols);
+        }
+        containers.push({ type: 'list', indent: contentIndent });
+        continue;
+      }
+      break;
+    }
+
+    // Check for an opening code fence at the current container depth (0..3 leading cols).
+    const ind = measureIndent(line, cur);
+    if (ind.cols <= 3 && ind.nextIdx < line.length) {
+      const rest = line.slice(ind.nextIdx);
+      const open = rest.match(/^(`{3,}|~{3,})(.*)$/);
+      if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+        activeFence = { char: open[1][0], len: open[1].length, depth: containers.length };
+        lines[i] = ' '.repeat(line.length);
+      }
     }
   }
   out = lines.join('\n');
