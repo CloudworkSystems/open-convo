@@ -1880,6 +1880,18 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
     detectFirstUseFlags('- Type a literal ` here.\n- Use `SR (Stage Right)` as the example.'),
     [],
   );
+  // Sibling numbered item opening fence, Setext heading underline, and HTML comment before indented code
+  assert.deepEqual(
+    detectFirstUseFlags('1. Read this\n2. ~~~text\n   SR (Stage Right)\n   ~~~'),
+    [],
+  );
+  assert.deepEqual(
+    detectFirstUseFlags('1. Type ` here\n2. Use `SR (Stage Right)` as example'),
+    [],
+  );
+  assert.deepEqual(detectFirstUseFlags('Examples\n========\n    SR (Stage Right)'), []);
+  assert.deepEqual(detectFirstUseFlags('<!-- Examples -->\n    SR (Stage Right)'), []);
+  assert.deepEqual(detectFirstUseFlags('<!--\nSR (Stage Right)\n-->'), []);
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');

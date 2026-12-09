@@ -647,11 +647,23 @@ function maskCodeAndUrls(text) {
   const lineBlockIds = new Array(lines.length).fill(0);
   let containers = []; // elements: { type: 'blockquote' } | { type: 'list', indent: number }
   let activeFence = null; // null | { char: string, len: number, depth: number }
+  let activeHtmlEnd = null; // null | RegExp (for multi-line <!-- ... -->, <? ... ?>, <![CDATA[ ... ]]>)
   let inParagraph = false;
   let currentBlockId = 0;
 
   const isThematicBreak = (s) => /^(\*[ \t]*){3,}$|^(-[ \t]*){3,}$|^(_[ \t]*){3,}$/.test(s);
   const isAtxHeading = (s) => /^#{1,6}(?:[ \t]|$)/.test(s);
+  const isSetextUnderline = (s) => /^(?:=+|-+)[ \t]*$/.test(s);
+  const matchHtmlBlockStart = (s) => {
+    if (/^<!--/.test(s)) return /-->/;
+    if (/^<\?/.test(s)) return /\?>/;
+    if (/^<!\[CDATA\[/i.test(s)) return /\]\]>/;
+    if (/^<![A-Za-z]/.test(s)) return />/;
+    if (/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|search|section|style|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i.test(s)) {
+      return null; // single-line or blank-line-terminated HTML block
+    }
+    return undefined;
+  };
 
   const measureIndent = (line, cur) => {
     let cols = cur.pending;
@@ -706,17 +718,19 @@ function maskCodeAndUrls(text) {
 
   const isBlankFrom = (line, cur) => measureIndent(line, cur).nextIdx === line.length;
 
-  const canInterruptParagraph = (line, cur) => {
+  const canInterruptParagraph = (line, cur, closingList) => {
     const ind = measureIndent(line, cur);
     if (ind.nextIdx >= line.length) return true;
     if (ind.cols > 3) return false;
     const rest = line.slice(ind.nextIdx);
     if (rest[0] === '>') return true;
     if (isThematicBreak(rest) || isAtxHeading(rest)) return true;
+    if (matchHtmlBlockStart(rest) !== undefined) return true;
     const open = rest.match(/^(`{3,}|~{3,})(.*)$/);
     if (open && !(open[1][0] === '`' && open[2].includes('`'))) return true;
     const lm = rest.match(/^([-*+]|\d{1,9}[.)])(?=[ \t]|$)/);
     if (lm) {
+      if (closingList) return true;
       const afterM = { idx: ind.nextIdx + lm[1].length, col: ind.nextCol + lm[1].length, pending: 0 };
       const nonEmpty = !isBlankFrom(line, afterM);
       if (!nonEmpty) return false;
@@ -761,13 +775,15 @@ function maskCodeAndUrls(text) {
     }
 
     // CommonMark lazy continuation: an unindented prose line continuing an open paragraph
-    // keeps its enclosing containers open without starting a new block.
+    // keeps its enclosing containers open without starting a new block (never for a sibling list marker).
+    const closingList = matched < containers.length && containers[matched].type === 'list';
     if (
       matched < containers.length &&
       activeFence === null &&
+      activeHtmlEnd === null &&
       inParagraph &&
       !isBlankFrom(line, cur) &&
-      !canInterruptParagraph(line, cur)
+      !canInterruptParagraph(line, cur, closingList)
     ) {
       lineBlockIds[i] = currentBlockId;
       continue;
@@ -779,8 +795,19 @@ function maskCodeAndUrls(text) {
       if (activeFence !== null && activeFence.depth > matched) {
         activeFence = null;
       }
+      activeHtmlEnd = null;
       inParagraph = false;
       currentBlockId += 1;
+    }
+
+    if (activeHtmlEnd !== null) {
+      const rest = line.slice(cur.idx);
+      lines[i] = ' '.repeat(line.length);
+      lineBlockIds[i] = ++currentBlockId;
+      if (activeHtmlEnd.test(rest)) {
+        activeHtmlEnd = null;
+      }
+      continue;
     }
 
     if (activeFence !== null) {
@@ -876,9 +903,19 @@ function maskCodeAndUrls(text) {
         lineBlockIds[i] = ++currentBlockId;
         continue;
       }
-      if (isThematicBreak(rest) || isAtxHeading(rest)) {
+      if (isThematicBreak(rest) || isAtxHeading(rest) || (inParagraph && isSetextUnderline(rest))) {
         inParagraph = false;
         lineBlockIds[i] = ++currentBlockId;
+        continue;
+      }
+      const htmlEnd = matchHtmlBlockStart(rest);
+      if (htmlEnd !== undefined) {
+        inParagraph = false;
+        lines[i] = ' '.repeat(line.length);
+        lineBlockIds[i] = ++currentBlockId;
+        if (htmlEnd !== null && !htmlEnd.test(rest)) {
+          activeHtmlEnd = htmlEnd;
+        }
         continue;
       }
     }
