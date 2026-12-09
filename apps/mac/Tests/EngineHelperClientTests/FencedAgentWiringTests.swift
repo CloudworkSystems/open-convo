@@ -937,20 +937,44 @@ struct FencedAgentWiringTests {
         let hostStoreFile = root.appendingPathComponent("host-approvals.json")
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-        // Track live PIDs via injectable closure so we deterministically prove live vs dead PID handling.
-        let alivePids = NSLock()
-        var currentAlive: Set<pid_t> = [42001]
+        // Track live PIDs (with start times), boot time, and worker PGIDs via injectable closures so we
+        // deterministically prove live supervisor, live workerPgid (F1), PID reuse (F2), and reboot (F2).
+        let stateLock = NSLock()
+        var currentStartTimes: [pid_t: FencedWorkerProcessRegistry.ProcessStartTime] = [
+            42001: .init(sec: 1000, usec: 10),
+            42003: .init(sec: 1000, usec: 30),
+            42004: .init(sec: 1000, usec: 40),
+        ]
+        var currentBoot: Int64 = 9000
+        var liveGroups: [pid_t: [pid_t]] = [52003: [52003, 52009]]
         let registry = FencedWorkerProcessRegistry(
             directoryURL: pidDir,
-            isPidAlive: { pid in
-                alivePids.lock()
-                defer { alivePids.unlock() }
-                return currentAlive.contains(pid)
+            processStartTime: { pid in
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return currentStartTimes[pid]
             },
-            groupMembers: { _ in [] }
+            currentBootTimeSec: {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return currentBoot
+            },
+            groupMembers: { pgid in
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return liveGroups[pgid] ?? []
+            }
         )
         registry.record(jobId: "job-still-live", supervisorPid: 42001)
         registry.record(jobId: "job-dead-crash", supervisorPid: 42002)
+        // F1: Supervisor 42003 dies, but workerPgid 52003 still has live members -> MUST stay active!
+        registry.record(jobId: "job-live-pgid", supervisorPid: 42003, workerPgid: 52003)
+        // F2: Supervisor 42004's PID gets reused with a different start time -> MUST recover as dead!
+        registry.record(jobId: "job-reused-pid", supervisorPid: 42004)
+        stateLock.lock()
+        currentStartTimes.removeValue(forKey: 42003) // supervisor dead, workerPgid 52003 still alive!
+        currentStartTimes[42004] = .init(sec: 2000, usec: 99) // PID reused by unrelated process!
+        stateLock.unlock()
         // Corrupt .pid file MUST fail closed (treated as alive, never unblocking Undo!)
         let corruptPid = pidDir.appendingPathComponent("job-corrupt.pid")
         try Data("{corrupt".utf8).write(to: corruptPid)
@@ -974,7 +998,7 @@ struct FencedAgentWiringTests {
             allowedExecBinary: nil
         )
         let fakeHelper = FakeFencedHelperBridge(profile: baseProfile)
-        fakeHelper.activeJobIds = ["job-still-live", "job-dead-crash", "job-corrupt"]
+        fakeHelper.activeJobIds = ["job-still-live", "job-dead-crash", "job-live-pgid", "job-reused-pid", "job-corrupt"]
 
         let fullSettings = EngineHelperSettings(
             nodePath: "/opt/invented/bin/node",
@@ -1000,23 +1024,34 @@ struct FencedAgentWiringTests {
             home: root.path
         )
 
-        // P1: startMaintenance MUST recover ONLY `job-dead-crash`, leaving `job-still-live` and `job-corrupt` untouched!
+        // P1 + F1 + F2: startMaintenance recovers ONLY `job-dead-crash` and `job-reused-pid`,
+        // leaving `job-still-live`, `job-live-pgid` (dead supervisor, live workerPgid!), and `job-corrupt` untouched!
         let recovered1 = await maintenance.startMaintenance()
-        #expect(recovered1 == 1)
-        #expect(fakeHelper.finishedSnapshots.count == 1)
-        #expect(fakeHelper.finishedSnapshots.first?.jobId == "job-dead-crash")
-        #expect(fakeHelper.finishedSnapshots.first?.status == "interrupted")
+        #expect(recovered1 == 2)
+        let recoveredIds1 = Set(fakeHelper.finishedSnapshots.map(\.jobId))
+        #expect(recoveredIds1 == Set(["job-dead-crash", "job-reused-pid"]))
         #expect(fakeHelper.pruneCalls == [30])
         #expect(FileManager.default.fileExists(atPath: pidDir.appendingPathComponent("job-still-live.pid").path))
+        #expect(FileManager.default.fileExists(atPath: pidDir.appendingPathComponent("job-live-pgid.pid").path))
         #expect(!FileManager.default.fileExists(atPath: pidDir.appendingPathComponent("job-dead-crash.pid").path))
+        #expect(!FileManager.default.fileExists(atPath: pidDir.appendingPathComponent("job-reused-pid.pid").path))
 
-        // Once PID 42001 exits, a subsequent recovery pass marks `job-still-live` interrupted cleanly.
-        alivePids.lock()
-        currentAlive.remove(42001)
-        alivePids.unlock()
-        fakeHelper.activeJobIds = ["job-still-live", "job-corrupt"]
+        // F1: Once workerPgid 52003 clears, `job-live-pgid` recovers cleanly!
+        stateLock.lock()
+        liveGroups[52003] = []
+        stateLock.unlock()
+        fakeHelper.activeJobIds = ["job-still-live", "job-live-pgid", "job-corrupt"]
         let recovered2 = await maintenance.recoverDeadActiveSnapshots()
         #expect(recovered2 == 1)
+        #expect(fakeHelper.finishedSnapshots.last?.jobId == "job-live-pgid")
+
+        // F2: After a host reboot (`bootTimeSec` changes), `job-still-live` recovers cleanly even if PID 42001 exists!
+        stateLock.lock()
+        currentBoot = 9999
+        stateLock.unlock()
+        fakeHelper.activeJobIds = ["job-still-live", "job-corrupt"]
+        let recovered3 = await maintenance.recoverDeadActiveSnapshots()
+        #expect(recovered3 == 1)
         #expect(fakeHelper.finishedSnapshots.last?.jobId == "job-still-live")
 
         // P3 #1 & #2: makeFencedLauncher auto-derives expectedFenceCode + requiredProtectedStorePaths
@@ -1036,15 +1071,20 @@ struct FencedAgentWiringTests {
         #expect(launcher1 != nil)
         #expect(launcher1 === launcher2, "second makeFencedLauncher call must return singleton launcher so active jobs/locks are never orphaned")
 
-        // P3 #1 fail-closed: without fence settings, makeFencedLauncher returns nil!
-        let noFenceSettings = EngineHelperSettings(
+        // F6 fail-closed: incomplete fence settings (empty snapshotsDir) MUST return nil!
+        let incompleteFenceSettings = EngineHelperSettings(
             nodePath: "/opt/invented/bin/node",
             helperPath: "/opt/invented/repo/tca/bridge/dist/helper/main.js",
-            logbookPath: root.appendingPathComponent("trace.db").path
+            logbookPath: root.appendingPathComponent("trace.db").path,
+            fence: EngineHelperFenceSettings(
+                decisionsDir: root.appendingPathComponent("decisions").path,
+                decisionsStorePath: root.appendingPathComponent("store/ledger.json").path,
+                snapshotsDir: ""
+            )
         )
         let noFenceMaint = EngineHelperFenceMaintenance(
             helper: fakeHelper,
-            currentSettings: { noFenceSettings },
+            currentSettings: { incompleteFenceSettings },
             supervisorPath: "/opt/invented/bin/ParticipantSupervisor",
             home: root.path
         )
@@ -1054,6 +1094,42 @@ struct FencedAgentWiringTests {
             workspaceCenter: NotificationCenter()
         )
         #expect(nilLauncher == nil)
+
+        // Codex P1 regression: when startMaintenance skips an active job whose prior supervisor
+        // is still finishing teardown, deferred follow-up recovery automatically re-checks and
+        // recovers it once the supervisor exits — without needing a manual retry or restart!
+        let deferredHelper = FakeFencedHelperBridge(profile: baseProfile)
+        deferredHelper.activeJobIds = ["job-deferred-exit"]
+        stateLock.lock()
+        currentBoot = 9000
+        currentStartTimes[42099] = .init(sec: 3000, usec: 55)
+        stateLock.unlock()
+        registry.record(jobId: "job-deferred-exit", supervisorPid: 42099)
+        let deferredMaint = EngineHelperFenceMaintenance(
+            helper: deferredHelper,
+            currentSettings: { fullSettings },
+            supervisorPath: "/opt/invented/bin/ParticipantSupervisor",
+            processRegistry: registry,
+            interval: .seconds(3600),
+            deferredRecoveryPollInterval: .milliseconds(25),
+            deferredRecoveryMaxAttempts: 20,
+            home: root.path
+        )
+        let immediateRecovered = await deferredMaint.startMaintenance()
+        #expect(immediateRecovered == 0, "must skip while prior supervisor 42099 is still alive")
+        #expect(deferredHelper.finishedSnapshots.isEmpty)
+        // Simulate prior supervisor exiting after 40ms
+        try await Task.sleep(for: .milliseconds(40))
+        stateLock.lock()
+        currentStartTimes.removeValue(forKey: 42099)
+        stateLock.unlock()
+        // Wait for deferred recovery task to detect death and mark interrupted
+        for _ in 0..<20 where deferredHelper.finishedSnapshots.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(deferredHelper.finishedSnapshots.map(\.jobId) == ["job-deferred-exit"])
+        #expect(deferredHelper.finishedSnapshots.first?.status == "interrupted")
+        await deferredMaint.stopMaintenance()
 
         await maintenance.stopMaintenance()
         await noFenceMaint.stopMaintenance()
@@ -1152,5 +1228,50 @@ struct FencedAgentWiringTests {
         let sanitized = FencedAgentEnvironmentRule.sanitizeSupervisorEnvironment(dirtyEnv, realHome: fakeHome.path)
         let sanitizedPath = try #require(sanitized.first(where: { $0.hasPrefix("PATH=") }))
         #expect(sanitizedPath == "PATH=\(canonicalNodeBin):/usr/bin:/bin:/usr/sbin:/sbin")
+
+        // Round 3 F3 live proof: when Homebrew node is installed on this Mac, prove that
+        // Mach-O dylib resolution collects its transitive Cellar deps AND that real `node`
+        // actually starts and runs inside our compiled Seatbelt sandbox!
+        let homebrewNode = "/opt/homebrew/bin/node"
+        if FileManager.default.isExecutableFile(atPath: homebrewNode),
+           FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec") {
+            let liveRuntimeDirs = try FencedToolRuntimeResolver.resolveRuntimeDirectories(forBinary: homebrewNode, home: fakeHome.path)
+            #expect(liveRuntimeDirs.contains(where: { $0.contains("/Cellar/node/") }))
+            #expect(!liveRuntimeDirs.contains("/opt/homebrew"), "must never reopen broad /opt/homebrew")
+            let liveProfile = FencedSeatbeltProfile(
+                fenceVersion: 1,
+                jobId: "job-live-node",
+                home: fakeHome.path,
+                workDir: workDir.path,
+                readOnly: [],
+                fenceCode: expectedFence.path,
+                tool: "none",
+                toolHome: nil,
+                toolDirs: [],
+                runtimeDirs: liveRuntimeDirs,
+                protectedNames: FencedSeatbeltCompiler.mandatoryProtectedNames,
+                protectedDirs: (FencedSeatbeltCompiler.mandatoryProtectedHomeSubdirs + FencedSeatbeltCompiler.allToolHomeSubdirs)
+                    .map { fakeHome.appendingPathComponent($0).path },
+                network: "none",
+                proxyPorts: [],
+                denySubprocessExec: false,
+                allowedExecBinary: nil
+            )
+            let liveSBPL = try FencedSeatbeltCompiler.compile(liveProfile)
+            let canonicalHomebrewNode = try #require(FencedPathCanonicalizer.resolveCanonical(homebrewNode))
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            proc.arguments = ["-p", liveSBPL, canonicalHomebrewNode, "-e", "process.stdout.write('fenced-node-ok')"]
+            let pipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let errOut = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(proc.terminationStatus == 0, "Homebrew node must start cleanly inside compiled Seatbelt profile (stderr: \(errOut))")
+            #expect(out == "fenced-node-ok")
+        }
     }
 }

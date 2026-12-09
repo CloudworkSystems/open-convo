@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MachO
 import ParticipantSupervisorCore
 
 // Fenced agent launch orchestration, installed tool runtime resolver,
@@ -100,7 +101,290 @@ public enum FencedToolRuntimeResolver {
                 validated.append(resolved)
             }
         }
+        // Resolve transitive non-system Mach-O shared libraries (e.g. Homebrew node's
+        // `/opt/homebrew/opt/libuv/lib/libuv.1.dylib` -> `/opt/homebrew/Cellar/libuv/<ver>`)
+        // so dynamically linked Homebrew binaries/interpreters can load their own Cellar deps
+        // without reopening broad `/opt/homebrew` or `/usr/local` roots.
+        let linkedDirs = try resolveLinkedLibraryRuntimeDirectories(
+            forBinary: resolvedBinary,
+            home: canonicalHome,
+            fileManager: fileManager
+        )
+        for dir in linkedDirs where !validated.contains(dir) {
+            validated.append(dir)
+        }
         return validated
+    }
+
+    /// Parses Mach-O `LC_LOAD_DYLIB` / `LC_LOAD_WEAK_DYLIB` / `LC_REEXPORT_DYLIB` / `LC_LAZY_LOAD_DYLIB`
+    /// and `LC_RPATH` load commands transitively (BFS, capped at 128 images) to discover narrow
+    /// Cellar/package directories for non-system shared libraries (skipping `/usr/lib/` and `/System/`).
+    public static func resolveLinkedLibraryRuntimeDirectories(forBinary binaryPath: String,
+                                                              home: String = NSHomeDirectory(),
+                                                              fileManager: FileManager = .default) throws -> [String] {
+        let canonicalHome = FencedPathCanonicalizer.resolveCanonical(home) ?? home
+        guard let initialExec = FencedPathCanonicalizer.resolveCanonical(binaryPath) else {
+            return []
+        }
+        let execDir = URL(fileURLWithPath: initialExec).deletingLastPathComponent().path
+        var queue: [String] = [initialExec]
+        var visited = Set<String>([FencedPathCanonicalizer.normalize(initialExec)])
+        var runtimeRoots: [String] = []
+        var seenRoots = Set<String>()
+        let maxImages = 128
+
+        while !queue.isEmpty, visited.count <= maxImages {
+            let current = queue.removeFirst()
+            let loaderDir = URL(fileURLWithPath: current).deletingLastPathComponent().path
+            let (dylibRefs, rpaths) = parseMachOLoadCommands(atPath: current)
+            guard !dylibRefs.isEmpty else { continue }
+
+            for rawRef in dylibRefs {
+                if rawRef.hasPrefix("/usr/lib/") || rawRef.hasPrefix("/System/") {
+                    continue
+                }
+                let candidatePaths: [String]
+                if rawRef.hasPrefix("@rpath/") {
+                    let tail = String(rawRef.dropFirst("@rpath/".count))
+                    candidatePaths = rpaths.map { rp -> String in
+                        let expanded = expandMachOPathToken(rp, executableDir: execDir, loaderDir: loaderDir)
+                        return URL(fileURLWithPath: expanded).appendingPathComponent(tail).path
+                    }
+                } else if rawRef.hasPrefix("@loader_path/") || rawRef.hasPrefix("@executable_path/") {
+                    candidatePaths = [expandMachOPathToken(rawRef, executableDir: execDir, loaderDir: loaderDir)]
+                } else if rawRef.hasPrefix("/") {
+                    candidatePaths = [rawRef]
+                } else {
+                    continue
+                }
+
+                for candidate in candidatePaths {
+                    guard fileManager.fileExists(atPath: candidate),
+                          let resolvedLib = FencedPathCanonicalizer.resolveCanonical(candidate) else {
+                        continue
+                    }
+                    if resolvedLib.hasPrefix("/usr/lib/") || resolvedLib.hasPrefix("/System/") {
+                        break
+                    }
+                    if FencedPathCanonicalizer.overlapsRealTca(candidate, home: canonicalHome) ||
+                        FencedPathCanonicalizer.overlapsRealTca(resolvedLib, home: canonicalHome) {
+                        throw ResolutionError.refusedRealTcaPath
+                    }
+                    // Include narrow Homebrew `.../opt/<pkg>` symlink prefix when present so dyld
+                    // can resolve the symlink under Seatbelt default-deny `file-read-data`, without
+                    // ever opening broad `/opt/homebrew`, `/opt/homebrew/opt`, or `/usr/local/opt`.
+                    if let optPkgRoot = narrowOptPackagePrefix(forRawPath: candidate, home: canonicalHome) {
+                        if FencedPathCanonicalizer.overlapsRealTca(optPkgRoot, home: canonicalHome) {
+                            throw ResolutionError.refusedRealTcaPath
+                        }
+                        if !FencedPathCanonicalizer.isBroadRoot(optPkgRoot, home: canonicalHome) {
+                            let normOpt = FencedPathCanonicalizer.normalize(optPkgRoot)
+                            if seenRoots.insert(normOpt).inserted {
+                                runtimeRoots.append(optPkgRoot)
+                            }
+                        }
+                        // Also allow the linked package's own `<prefix>/etc/<pkg>` config folder
+                        // when present (e.g. `/opt/homebrew/etc/openssl@3/openssl.cnf`), never `<prefix>/etc`.
+                        if let etcPkgDir = narrowEtcPackageDirectory(forOptPrefix: optPkgRoot, home: canonicalHome, fileManager: fileManager) {
+                            let normEtc = FencedPathCanonicalizer.normalize(etcPkgDir)
+                            if seenRoots.insert(normEtc).inserted {
+                                runtimeRoots.append(etcPkgDir)
+                            }
+                        }
+                    }
+                    if let pkgRoot = narrowPackageRoot(forFile: resolvedLib, home: canonicalHome) {
+                        if FencedPathCanonicalizer.overlapsRealTca(pkgRoot, home: canonicalHome) {
+                            throw ResolutionError.refusedRealTcaPath
+                        }
+                        if !FencedPathCanonicalizer.isBroadRoot(pkgRoot, home: canonicalHome) {
+                            let normRoot = FencedPathCanonicalizer.normalize(pkgRoot)
+                            if seenRoots.insert(normRoot).inserted {
+                                runtimeRoots.append(pkgRoot)
+                            }
+                        }
+                    }
+                    let normLib = FencedPathCanonicalizer.normalize(resolvedLib)
+                    if visited.count < maxImages, visited.insert(normLib).inserted {
+                        queue.append(resolvedLib)
+                    }
+                    break
+                }
+            }
+        }
+        return runtimeRoots
+    }
+
+    private static func expandMachOPathToken(_ path: String, executableDir: String, loaderDir: String) -> String {
+        if path.hasPrefix("@loader_path") {
+            return loaderDir + String(path.dropFirst("@loader_path".count))
+        }
+        if path.hasPrefix("@executable_path") {
+            return executableDir + String(path.dropFirst("@executable_path".count))
+        }
+        return path
+    }
+
+    private static func narrowOptPackagePrefix(forRawPath rawPath: String, home: String) -> String? {
+        guard rawPath.hasPrefix("/"), rawPath.contains("/opt/") else { return nil }
+        let parts = rawPath.split(separator: "/").map(String.init)
+        guard let optIdx = parts.lastIndex(of: "opt"), optIdx > 0, parts.count > optIdx + 1 else {
+            return nil
+        }
+        // Require a prefix before `/opt/` (e.g. `/opt/homebrew/opt/<pkg>` or `/usr/local/opt/<pkg>`),
+        // never top-level `/opt/<anything>`.
+        let prefix = "/" + parts[0...(optIdx + 1)].joined(separator: "/")
+        guard !FencedPathCanonicalizer.isBroadRoot(prefix, home: home) else { return nil }
+        return prefix
+    }
+
+    private static func narrowEtcPackageDirectory(forOptPrefix optPrefix: String,
+                                                  home: String,
+                                                  fileManager: FileManager) -> String? {
+        let parts = optPrefix.split(separator: "/").map(String.init)
+        guard parts.count >= 3, parts[parts.count - 2] == "opt" else { return nil }
+        let pkgName = parts[parts.count - 1]
+        guard !pkgName.isEmpty, pkgName != ".", pkgName != ".." else { return nil }
+        let brewPrefix = "/" + parts[0..<(parts.count - 2)].joined(separator: "/")
+        let candidate = "\(brewPrefix)/etc/\(pkgName)"
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue,
+              let canonical = FencedPathCanonicalizer.resolveCanonical(candidate),
+              !FencedPathCanonicalizer.isBroadRoot(candidate, home: home),
+              !FencedPathCanonicalizer.isBroadRoot(canonical, home: home),
+              !FencedPathCanonicalizer.overlapsRealTca(candidate, home: home),
+              !FencedPathCanonicalizer.overlapsRealTca(canonical, home: home) else {
+            return nil
+        }
+        return canonical
+    }
+
+    private static func narrowPackageRoot(forFile resolvedFile: String, home: String) -> String? {
+        if resolvedFile.contains("/Cellar/") {
+            let parts = resolvedFile.split(separator: "/").map(String.init)
+            if let cellarIdx = parts.firstIndex(of: "Cellar"), parts.count > cellarIdx + 2 {
+                let pkgRoot = "/" + parts[0...(cellarIdx + 2)].joined(separator: "/")
+                if !FencedPathCanonicalizer.isBroadRoot(pkgRoot, home: home) {
+                    return pkgRoot
+                }
+            }
+        }
+        let fileURL = URL(fileURLWithPath: resolvedFile)
+        let parentDir = fileURL.deletingLastPathComponent().deletingLastPathComponent().path
+        if isNarrowPackageRoot(parentDir, home: home) {
+            return parentDir
+        }
+        let dir = fileURL.deletingLastPathComponent().path
+        if !FencedPathCanonicalizer.isBroadRoot(dir, home: home) {
+            return dir
+        }
+        return nil
+    }
+
+    /// Pure-Swift Mach-O header parser reading only the header + load commands (up to 512 KiB)
+    /// to extract linked dylib paths and `LC_RPATH` entries for the host architecture.
+    private static func parseMachOLoadCommands(atPath path: String) -> (dylibs: [String], rpaths: [String]) {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return ([], []) }
+        defer { try? fh.close() }
+        guard let initial = try? fh.read(upToCount: 512 * 1024), initial.count >= MemoryLayout<mach_header_64>.size else {
+            return ([], [])
+        }
+        func readUInt32(_ data: Data, at offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            return data.withUnsafeBytes { raw in
+                raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+            }
+        }
+
+        guard let magic = readUInt32(initial, at: 0) else { return ([], []) }
+        var sliceOffset = 0
+        var headerData = initial
+
+        if magic == FAT_MAGIC || magic == FAT_CIGAM {
+            let swap = (magic == FAT_CIGAM)
+            guard let rawCount = readUInt32(initial, at: 4) else { return ([], []) }
+            let nfat = Int(swap ? rawCount.byteSwapped : rawCount)
+            guard nfat > 0, nfat <= 16 else { return ([], []) }
+            #if arch(arm64)
+            let desiredCpu = UInt32(bitPattern: CPU_TYPE_ARM64)
+            #else
+            let desiredCpu = UInt32(bitPattern: CPU_TYPE_X86_64)
+            #endif
+            var chosenOffset: Int?
+            for idx in 0..<nfat {
+                let entryOff = 8 + idx * 20
+                guard let rawCpu = readUInt32(initial, at: entryOff),
+                      let rawSliceOff = readUInt32(initial, at: entryOff + 8) else { break }
+                let cpu = swap ? rawCpu.byteSwapped : rawCpu
+                let off = Int(swap ? rawSliceOff.byteSwapped : rawSliceOff)
+                if cpu == desiredCpu {
+                    chosenOffset = off
+                    break
+                }
+                if chosenOffset == nil { chosenOffset = off }
+            }
+            guard let off = chosenOffset, off >= 0 else { return ([], []) }
+            if off + 512 * 1024 <= initial.count {
+                sliceOffset = off
+            } else {
+                do {
+                    try fh.seek(toOffset: UInt64(off))
+                    guard let slice = try fh.read(upToCount: 512 * 1024) else { return ([], []) }
+                    headerData = slice
+                    sliceOffset = 0
+                } catch {
+                    return ([], [])
+                }
+            }
+        }
+
+        guard let sliceMagic = readUInt32(headerData, at: sliceOffset),
+              sliceMagic == MH_MAGIC_64,
+              let ncmds = readUInt32(headerData, at: sliceOffset + 16),
+              let sizeofcmds = readUInt32(headerData, at: sliceOffset + 20) else {
+            return ([], [])
+        }
+        let headerSize = MemoryLayout<mach_header_64>.size
+        let commandsEnd = min(headerData.count, sliceOffset + headerSize + Int(sizeofcmds))
+        var cursor = sliceOffset + headerSize
+        var dylibs: [String] = []
+        var rpaths: [String] = []
+
+        for _ in 0..<min(Int(ncmds), 4096) {
+            guard cursor + 8 <= commandsEnd,
+                  let cmd = readUInt32(headerData, at: cursor),
+                  let cmdsize = readUInt32(headerData, at: cursor + 4),
+                  cmdsize >= 8,
+                  cursor + Int(cmdsize) <= commandsEnd else {
+                break
+            }
+            let cmdEnd = cursor + Int(cmdsize)
+            if cmd == UInt32(LC_LOAD_DYLIB) || cmd == UInt32(LC_LOAD_WEAK_DYLIB)
+                || cmd == UInt32(LC_REEXPORT_DYLIB) || cmd == UInt32(LC_LAZY_LOAD_DYLIB) {
+                if let nameOffset = readUInt32(headerData, at: cursor + 8),
+                   Int(nameOffset) >= 12,
+                   cursor + Int(nameOffset) < cmdEnd {
+                    let strStart = cursor + Int(nameOffset)
+                    let bytes = headerData[strStart..<cmdEnd]
+                    let endIdx = bytes.firstIndex(of: 0) ?? cmdEnd
+                    if let s = String(data: headerData[strStart..<endIdx], encoding: .utf8), !s.isEmpty {
+                        dylibs.append(s)
+                    }
+                }
+            } else if cmd == UInt32(LC_RPATH) {
+                if let pathOffset = readUInt32(headerData, at: cursor + 8),
+                   Int(pathOffset) >= 12,
+                   cursor + Int(pathOffset) < cmdEnd {
+                    let strStart = cursor + Int(pathOffset)
+                    let bytes = headerData[strStart..<cmdEnd]
+                    let endIdx = bytes.firstIndex(of: 0) ?? cmdEnd
+                    if let s = String(data: headerData[strStart..<endIdx], encoding: .utf8), !s.isEmpty {
+                        rpaths.append(s)
+                    }
+                }
+            }
+            cursor = cmdEnd
+        }
+        return (dylibs, rpaths)
     }
 
     public struct InterpreterResolution: Equatable, Sendable {
@@ -693,12 +977,15 @@ public struct FencedAgentRunExit: Equatable, Sendable {
 public protocol FencedAgentRunningHandle: AnyObject, Sendable {
     /// Supervisor PID overseeing the worker's process group when backed by `ParticipantSupervisor`.
     var supervisorPid: pid_t? { get }
+    /// Invoked once the supervisor confirms the worker child has spawned in its own process group.
+    func setOnWorkerProcessGroup(_ handler: (@Sendable (pid_t) -> Void)?)
     func waitForExit() async -> FencedAgentRunExit
     func terminateGroup() async -> Bool
 }
 
 public extension FencedAgentRunningHandle {
     var supervisorPid: pid_t? { nil }
+    func setOnWorkerProcessGroup(_ handler: (@Sendable (pid_t) -> Void)?) {}
 }
 
 public protocol FencedAgentSpawning: Sendable {
@@ -737,15 +1024,22 @@ public final class SupervisedFencedAgentSpawner: FencedAgentSpawning, @unchecked
 
 private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unchecked Sendable {
     private let spawned: SpawnedParticipant
-    private let exitTask: Task<FencedAgentRunExit, Never>
+    private let lock = NSLock()
+    private var discoveredWorkerPgid: pid_t?
+    private var onWorkerPgid: (@Sendable (pid_t) -> Void)?
+    private var exitTask: Task<FencedAgentRunExit, Never>!
 
     init(spawned: SpawnedParticipant) {
         self.spawned = spawned
-        self.exitTask = Task {
+        self.exitTask = Task { [weak self] in
             var exitStatus: Int32?
             var sawCleared = false
             for await event in spawned.events {
                 switch event {
+                case .control(.spawned):
+                    if let pgid = Self.discoverWorkerProcessGroup(supervisorPid: spawned.supervisorProcessID) {
+                        self?.notifyWorkerProcessGroup(pgid)
+                    }
                 case .control(.exit(let status)):
                     exitStatus = status
                 case .control(.cleared):
@@ -761,6 +1055,43 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
 
     var supervisorPid: pid_t? {
         spawned.supervisorProcessID
+    }
+
+    func setOnWorkerProcessGroup(_ handler: (@Sendable (pid_t) -> Void)?) {
+        let alreadyFound: pid_t? = lock.withLock {
+            onWorkerPgid = handler
+            return discoveredWorkerPgid
+        }
+        if let alreadyFound, let handler {
+            handler(alreadyFound)
+        }
+    }
+
+    private func notifyWorkerProcessGroup(_ pgid: pid_t) {
+        let handler: (@Sendable (pid_t) -> Void)? = lock.withLock {
+            discoveredWorkerPgid = pgid
+            return onWorkerPgid
+        }
+        handler?(pgid)
+    }
+
+    /// Queries the kernel for `supervisorPid`'s spawned worker child PID (`proc_listchildpids`).
+    /// `ParticipantSupervisor` spawns exactly one child with `POSIX_SPAWN_SETPGROUP`, so the
+    /// child's PID is the worker process group ID (`getpgid(child) == child`).
+    private static func discoverWorkerProcessGroup(supervisorPid: pid_t) -> pid_t? {
+        guard supervisorPid > 0 else { return nil }
+        var children = [pid_t](repeating: 0, count: 16)
+        let bytes = proc_listchildpids(supervisorPid, &children, Int32(children.count * MemoryLayout<pid_t>.size))
+        guard bytes > 0 else { return nil }
+        let count = Int(bytes) / MemoryLayout<pid_t>.size
+        for idx in 0..<min(count, children.count) {
+            let child = children[idx]
+            guard child > 0 else { continue }
+            let pgid = getpgid(child)
+            if pgid > 0 { return pgid }
+            return child
+        }
+        return nil
     }
 
     func waitForExit() async -> FencedAgentRunExit {
@@ -817,28 +1148,62 @@ public struct FencedAgentRunOutcome: Equatable, Sendable {
 /// Private `0700` per-job PID/PGID registry so startup crash recovery can verify that a
 /// prior fenced worker's supervisor and process group are actually dead before marking an
 /// `"active"` Undo snapshot `"interrupted"` and releasing the workspace lock (Requirement #6).
+/// Records host `bootTimeSec` and supervisor `proc_pidinfo` start time so a reused PID before
+/// or after a reboot can never falsely keep Undo stuck `"active"`.
 public final class FencedWorkerProcessRegistry: Sendable {
+    public struct ProcessStartTime: Equatable, Codable, Sendable {
+        public var sec: UInt64
+        public var usec: UInt64
+
+        public init(sec: UInt64, usec: UInt64) {
+            self.sec = sec
+            self.usec = usec
+        }
+    }
+
     private struct Record: Codable {
         var jobId: String
         var supervisorPid: Int32
         var workerPgid: Int32?
+        var supervisorStartTime: ProcessStartTime?
+        var bootTimeSec: Int64?
     }
 
     private let directoryURL: URL
-    private let isPidAlive: @Sendable (pid_t) -> Bool
+    private let processStartTime: @Sendable (pid_t) -> ProcessStartTime?
+    private let currentBootTimeSec: @Sendable () -> Int64?
     private let groupMembers: @Sendable (pid_t) -> [pid_t]?
 
+    public static func systemProcessStartTime(pid: pid_t) -> ProcessStartTime? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected)
+        guard n == expected else { return nil }
+        return ProcessStartTime(sec: info.pbi_start_tvsec, usec: info.pbi_start_tvusec)
+    }
+
+    public static func systemBootTimeSec() -> Int64? {
+        var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+        var tv = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctl(&mib, 2, &tv, &size, nil, 0) == 0 else { return nil }
+        return Int64(tv.tv_sec)
+    }
+
     public init(directoryURL: URL,
-                isPidAlive: @escaping @Sendable (pid_t) -> Bool = { pid in
-                    guard pid > 0 else { return false }
-                    if kill(pid, 0) == 0 { return true }
-                    return errno == EPERM
+                processStartTime: @escaping @Sendable (pid_t) -> ProcessStartTime? = { pid in
+                    FencedWorkerProcessRegistry.systemProcessStartTime(pid: pid)
+                },
+                currentBootTimeSec: @escaping @Sendable () -> Int64? = {
+                    FencedWorkerProcessRegistry.systemBootTimeSec()
                 },
                 groupMembers: @escaping @Sendable (pid_t) -> [pid_t]? = { pgid in
                     ProcessGroupProbe.members(of: pgid)
                 }) {
         self.directoryURL = directoryURL
-        self.isPidAlive = isPidAlive
+        self.processStartTime = processStartTime
+        self.currentBootTimeSec = currentBootTimeSec
         self.groupMembers = groupMembers
     }
 
@@ -857,7 +1222,13 @@ public final class FencedWorkerProcessRegistry: Sendable {
 
     public func record(jobId: String, supervisorPid: pid_t, workerPgid: pid_t? = nil) {
         guard supervisorPid > 0, ensurePrivateDirectory(), let target = recordURL(forJobId: jobId) else { return }
-        let rec = Record(jobId: jobId, supervisorPid: supervisorPid, workerPgid: workerPgid)
+        let rec = Record(
+            jobId: jobId,
+            supervisorPid: supervisorPid,
+            workerPgid: workerPgid,
+            supervisorStartTime: processStartTime(supervisorPid),
+            bootTimeSec: currentBootTimeSec()
+        )
         guard let data = try? JSONEncoder().encode(rec) else { return }
         let tmp = directoryURL.appendingPathComponent(".\(jobId).\(UUID().uuidString).tmp")
         let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -883,9 +1254,10 @@ public final class FencedWorkerProcessRegistry: Sendable {
         _ = unlink(target.path)
     }
 
-    /// Returns `true` if the recorded supervisor PID or worker process group is still alive
-    /// (or if the marker file is a symlink/unreadable/corrupt — fail closed so crash recovery
-    /// never releases a workspace while a worker may still be writing).
+    /// Returns `true` if the recorded supervisor PID (matching its recorded start time and
+    /// host boot time) or recorded worker process group is still alive — or if the marker file
+    /// is a symlink/unreadable/corrupt (fail closed so crash recovery never releases a workspace
+    /// while a worker may still be writing).
     public func isJobStillAlive(_ jobId: String) -> Bool {
         guard let target = recordURL(forJobId: jobId) else { return true }
         var info = stat()
@@ -905,8 +1277,22 @@ public final class FencedWorkerProcessRegistry: Sendable {
               rec.jobId == jobId, rec.supervisorPid > 0 else {
             return true
         }
-        if isPidAlive(rec.supervisorPid) {
-            return true
+        // If the Mac rebooted since this job was recorded, neither supervisorPid nor workerPgid
+        // can possibly refer to the old job (prevents stuck "active" snapshots from PID reuse).
+        if let recordedBoot = rec.bootTimeSec,
+           let nowBoot = currentBootTimeSec(),
+           recordedBoot != nowBoot {
+            return false
+        }
+        if let liveStart = processStartTime(rec.supervisorPid) {
+            if let recordedStart = rec.supervisorStartTime {
+                if liveStart == recordedStart {
+                    return true
+                }
+                // Mismatched start time -> PID was reused by an unrelated process; supervisor is dead.
+            } else {
+                return true
+            }
         }
         if let pgid = rec.workerPgid, pgid > 0 {
             guard let members = groupMembers(pgid) else {
@@ -1195,9 +1581,10 @@ public actor FencedAgentLauncher {
                 throw FencedAgentLaunchError.environmentBuildFailed
             }
 
+            let execWorkerBinary = FencedPathCanonicalizer.resolveCanonical(request.workerBinary) ?? request.workerBinary
             let args = FencedAgentCommandLineRule.arguments(
                 sbpl: sbpl,
-                workerBinary: request.workerBinary,
+                workerBinary: execWorkerBinary,
                 workerArguments: request.workerArguments
             )
             guard FencedAgentCommandLineRule.isPinned(binary: NetworkBlockRule.toolPath, arguments: args, realHome: home) else {
@@ -1270,7 +1657,12 @@ public actor FencedAgentLauncher {
         }
         activeHandles[request.jobId] = handle
         if let supPid = handle.supervisorPid {
-            processRegistry?.record(jobId: request.jobId, supervisorPid: supPid)
+            let registry = processRegistry
+            let jobId = request.jobId
+            registry?.record(jobId: jobId, supervisorPid: supPid)
+            handle.setOnWorkerProcessGroup { workerPgid in
+                registry?.record(jobId: jobId, supervisorPid: supPid, workerPgid: workerPgid)
+            }
         }
 
         // Close actor-reentrancy gap: if macOS sleep arrived while `spawner.spawn` was suspended,
@@ -1439,8 +1831,15 @@ public actor FencedAgentLauncher {
                 throw FencedAgentLaunchError.toolRuntimeResolutionFailed(dir)
             }
             let n = FencedPathCanonicalizer.normalize(canonicalDir)
+            let rawNorm = FencedPathCanonicalizer.normalize(dir)
             trustedRuntimeNorms.insert(n)
-            if seenMergedNorms.insert(n).inserted {
+            trustedRuntimeNorms.insert(rawNorm)
+            // Preserve narrow symlink prefixes (e.g. `/opt/homebrew/opt/libuv`) alongside canonical
+            // Cellar roots so Seatbelt `file-read-data` permits dyld to resolve symlinked dylibs.
+            if seenMergedNorms.insert(rawNorm).inserted {
+                mergedRuntimeDirs.append(dir)
+            }
+            if rawNorm != n, seenMergedNorms.insert(n).inserted {
                 mergedRuntimeDirs.append(canonicalDir)
             }
         }

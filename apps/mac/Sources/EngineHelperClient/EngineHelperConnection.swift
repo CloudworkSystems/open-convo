@@ -1152,8 +1152,11 @@ public actor EngineHelperFenceMaintenance {
     private let supervisorPath: String?
     private let processRegistry: FencedWorkerProcessRegistry?
     private let home: String
+    private let deferredRecoveryPollInterval: Duration
+    private let deferredRecoveryMaxAttempts: Int
     private var activeLauncher: FencedAgentLauncher?
     private var lockObserver: NSObjectProtocol?
+    private var deferredRecoveryTask: Task<Void, Never>?
 
     public init(connection: EngineHelperConnection,
                 currentSettings: @escaping @Sendable () -> EngineHelperSettings = {
@@ -1163,6 +1166,8 @@ public actor EngineHelperFenceMaintenance {
                 processRegistryDirectory: URL? = nil,
                 retentionDays: Int = FencedSnapshotPruneScheduler.defaultRetentionDays,
                 interval: Duration = FencedSnapshotPruneScheduler.defaultInterval,
+                deferredRecoveryPollInterval: Duration = .seconds(1),
+                deferredRecoveryMaxAttempts: Int = 15,
                 home: String = NSHomeDirectory()) {
         let bridge = EngineHelperConnectionFenceBridge(connection: connection)
         self.helper = bridge
@@ -1171,17 +1176,21 @@ public actor EngineHelperFenceMaintenance {
         self.currentSettings = currentSettings
         self.supervisorPath = supervisorPath
         self.processRegistry = processRegistryDirectory.map { FencedWorkerProcessRegistry(directoryURL: $0) }
+        self.deferredRecoveryPollInterval = deferredRecoveryPollInterval
+        self.deferredRecoveryMaxAttempts = deferredRecoveryMaxAttempts
         self.home = home
     }
 
     /// Test seam accepting any `FencedAgentHelperBridging` so crash-recovery PID checks,
-    /// prune lifecycle, and factory auto-derivation are proven directly in unit tests.
+    /// deferred follow-up recovery, prune lifecycle, and factory auto-derivation are proven in unit tests.
     public init(helper: any FencedAgentHelperBridging,
                 currentSettings: @escaping @Sendable () -> EngineHelperSettings,
                 supervisorPath: String? = nil,
                 processRegistry: FencedWorkerProcessRegistry? = nil,
                 retentionDays: Int = FencedSnapshotPruneScheduler.defaultRetentionDays,
                 interval: Duration = FencedSnapshotPruneScheduler.defaultInterval,
+                deferredRecoveryPollInterval: Duration = .seconds(1),
+                deferredRecoveryMaxAttempts: Int = 15,
                 home: String = NSHomeDirectory()) {
         self.helper = helper
         self.connectionBridge = helper as? EngineHelperConnectionFenceBridge
@@ -1189,6 +1198,8 @@ public actor EngineHelperFenceMaintenance {
         self.currentSettings = currentSettings
         self.supervisorPath = supervisorPath
         self.processRegistry = processRegistry
+        self.deferredRecoveryPollInterval = deferredRecoveryPollInterval
+        self.deferredRecoveryMaxAttempts = deferredRecoveryMaxAttempts
         self.home = home
     }
 
@@ -1207,7 +1218,7 @@ public actor EngineHelperFenceMaintenance {
         }
         guard let supervisorPath else { return nil }
         let settings = currentSettings()
-        guard settings.fence != nil,
+        guard settings.validatedFenceLaunch(home: home) != nil,
               let expectedFenceCode = settings.expectedFenceCode else {
             return nil
         }
@@ -1238,8 +1249,9 @@ public actor EngineHelperFenceMaintenance {
     }
 
     /// Verifies each `"active"` snapshot's worker process & process group are actually dead
-    /// before marking it `"interrupted"`, starts the startup + 24h prune loop (idempotently),
-    /// and observes macOS screen lock to tear down any active fenced workers.
+    /// before marking it `"interrupted"`, schedules a bounded follow-up recovery pass if any
+    /// prior-session supervisor/group is still finishing teardown, starts the startup + 24h
+    /// prune loop (idempotently), and observes macOS screen lock to tear down active workers.
     @discardableResult
     public func startMaintenance() async -> Int {
         if lockObserver == nil {
@@ -1252,24 +1264,33 @@ public actor EngineHelperFenceMaintenance {
                 Task { await self.handleSystemSleep() }
             }
         }
-        let recovered = await recoverDeadActiveSnapshots()
+        let pass = await recoverDeadActiveSnapshotsDetailed()
+        if !pass.pendingExternalJobIds.isEmpty {
+            scheduleDeferredRecovery()
+        }
         await scheduler.start()
-        return recovered
+        return pass.recoveredCount
     }
 
     /// Marks an `"active"` snapshot `"interrupted"` ONLY when both the in-process launcher and
     /// the on-disk `FencedWorkerProcessRegistry` confirm the worker PID / process group is dead.
     @discardableResult
     public func recoverDeadActiveSnapshots() async -> Int {
+        await recoverDeadActiveSnapshotsDetailed().recoveredCount
+    }
+
+    private func recoverDeadActiveSnapshotsDetailed() async -> (recoveredCount: Int, pendingExternalJobIds: [String]) {
         var recovered = 0
+        var pendingExternal: [String] = []
         guard let activeIds = try? await helper.listActiveSnapshotJobIds() else {
-            return 0
+            return (0, [])
         }
         for jobId in activeIds {
             if let launcher = activeLauncher, await launcher.isWorkspaceLocked(forJobId: jobId) {
                 continue
             }
             if let registry = processRegistry, registry.isJobStillAlive(jobId) {
+                pendingExternal.append(jobId)
                 continue
             }
             if (try? await helper.finishSnapshot(jobId: jobId, status: "interrupted")) != nil {
@@ -1277,10 +1298,37 @@ public actor EngineHelperFenceMaintenance {
                 recovered += 1
             }
         }
-        return recovered
+        return (recovered, pendingExternal)
+    }
+
+    /// Bounded follow-up recovery loop so a prior-session supervisor finishing its 3–6s lifeline
+    /// teardown after a quick relaunch is automatically re-checked and recovered once dead.
+    private func scheduleDeferredRecovery() {
+        guard deferredRecoveryTask == nil, deferredRecoveryMaxAttempts > 0 else { return }
+        let pollInterval = deferredRecoveryPollInterval
+        let maxAttempts = deferredRecoveryMaxAttempts
+        deferredRecoveryTask = Task { [weak self] in
+            defer {
+                Task { [weak self] in await self?.clearDeferredRecoveryTask() }
+            }
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(for: pollInterval)
+                guard !Task.isCancelled, let self else { return }
+                let pass = await self.recoverDeadActiveSnapshotsDetailed()
+                if pass.pendingExternalJobIds.isEmpty {
+                    return
+                }
+            }
+        }
+    }
+
+    private func clearDeferredRecoveryTask() {
+        deferredRecoveryTask = nil
     }
 
     public func stopMaintenance() async {
+        deferredRecoveryTask?.cancel()
+        deferredRecoveryTask = nil
         if let observer = lockObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             lockObserver = nil
