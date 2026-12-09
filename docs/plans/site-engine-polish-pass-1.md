@@ -59,7 +59,7 @@ node packages/site-engine/src/build.mjs --facts <facts.json> --out <folder> [--d
   - `spacing` (optional):
     - `sectionGapRem`: finite number in `[1.5, 4.5]` (default `2.0`).
   - `shapes` (optional):
-    - `cardRadiusPx`: integer in `[0, 16]` (default `0` for `"editorial-column"`, `12` for `"cards"` and `"banded"`).
+    - `cardRadiusPx`: integer in `[0, 16]` (default `0` for `"editorial-column"` and `"banded"`, `12` for `"cards"`).
   - `layout` (optional):
     - `variant`: one of `"editorial-column"`, `"banded"`, `"cards"` (default `"editorial-column"`).
     - `headerAlign`: one of `"left"`, `"center"` (default `"left"`).
@@ -76,8 +76,9 @@ node packages/site-engine/src/build.mjs --facts <facts.json> --out <folder> [--d
   - Add optional `--old-design <old.md>` and `--new-design <new.md>` CLI flags and optional `{ oldDesignPath, newDesignPath }` parameter on `diffFacts(oldPath, newPath, options?)`.
   - Omitting both flags keeps `diff.mjs` and `diffFacts` 100% identical to [site-engine-diff.md](site-engine-diff.md). Omitting one side resolves that side against the built-in Ember design defaults so adding or removing a `design.md` reports exact changes.
   - Both design files run through `readDesignFile`, `validateDesign`, and `assertDesignContrast` paired with their respective facts files before any changes are listed; invalid files refuse with a `SiteEngineError` naming current or new.
-  - Output stays `schemaVersion: 1` with `changes` entries using the exact existing shape `{ area, kind, path, before, after, sentence }`. Design entries use `area: "design"`, `kind: "changed"`, `path: "design.<field>"`, resolved scalar `before`/`after` values, and sentence format `"Design <label>: <before> becomes <after>"` (for example, `"Design layout variant: editorial-column becomes cards"`).
-  - Design changes append after `siteUrl` in fixed deterministic field order: `colors.surface`, `colors.muted`, `colors.border`, `typography.stack`, `typography.baseSizeRem`, `typography.lineHeight`, `typography.measureCh`, `typography.displayMaxRem`, `typography.headingTrackingEm`, `spacing.sectionGapRem`, `shapes.cardRadiusPx`, `layout.variant`, `layout.headerAlign`, `elevation.style`, `motion.transitions`. Because design-only changes populate `changes`, they never print `"Nothing on the site changes."`.
+  - Each side resolves its effective `background`, `text`, and `accent` through the exact 6-step precedence order above (`Ember defaults -> design.md colors -> facts.brand`) and passes those resolved primary colors into `diffColors`. Any effective change to `background` (plus derived `colorScheme`), `text`, or `accent` — whether driven by `facts.brand` or `design.md` — is therefore reported in the `colors` area without duplicating `facts.brand` diffs or firing when an identical `facts.brand` shadows a `design.md` color.
+  - Output stays `schemaVersion: 1` with `changes` entries using the exact existing shape `{ area, kind, path, before, after, sentence }`. Additional design-only entries use `area: "design"`, `kind: "changed"`, `path: "design.<field>"`, resolved scalar `before`/`after` values, and sentence format `"Design <label>: <before> becomes <after>"` (for example, `"Design layout variant: editorial-column becomes cards"`).
+  - Design-area changes append after `siteUrl` in fixed deterministic field order: `colors.surface`, `colors.muted`, `colors.border`, `typography.stack`, `typography.baseSizeRem`, `typography.lineHeight`, `typography.measureCh`, `typography.displayMaxRem`, `typography.headingTrackingEm`, `spacing.sectionGapRem`, `shapes.cardRadiusPx`, `layout.variant`, `layout.headerAlign`, `elevation.style`, `motion.transitions`. Because both effective primary color changes (`area: "colors"`) and design-token changes (`area: "design"`) populate `changes`, any rendered CSS change never prints `"Nothing on the site changes."`.
 
 ### Part 2 — Deterministic Pre-Publish QA Gate (`packages/site-engine/src/qa.mjs`)
 
@@ -113,7 +114,7 @@ Export `auditSite(outPath, factsPath, options?)` returning `{ schemaVersion: 1, 
      - Every external `<a>` (`https://`) has `rel` containing both `noopener` and `noreferrer`.
      - Resolved color pairs pass WCAG AA contrast (`>= 4.5:1`) via `assertDesignContrast`, and `site.css` defines a visible `:focus-visible` rule.
   3. `themingTokens` (`P1`/`P2`):
-     - `site.css` declares `:root` custom properties (`--bg`, `--text`, `--accent`) and `color-scheme`.
+     - `site.css` declares `:root` custom properties (`--bg`, `--text`, `--accent`) and `color-scheme`, and their hex values match the resolved colors for `facts.json` plus optional `--design` (`P1` on mismatch, so running `qa.mjs` without `--design` against a custom-color build catches the drift instead of silently passing).
      - No hardcoded raw hex colors (`#rgb` / `#rrggbb`) appear outside `:root` blocks in `site.css`.
   4. `responsiveMotion` (`P1`/`P2`):
      - `<meta name="viewport">` present without `user-scalable=no` or `maximum-scale=1`.
@@ -177,7 +178,7 @@ Answering the five questions in [when-it-goes-wrong.md](when-it-goes-wrong.md) f
    - Missing `--out`, empty `--out`, symlinked `--out`, symlinked file inside `--out`, relative path escaping `--out`, and oversized (>2 MB) HTML/CSS each refuse with exit `1`, plain error text, and zero writes.
    - Mutated copies of a built site fail with exact expected severities and score deductions for: an injected CDN URL, protocol-relative `//cdn.example`, `url(...)`, `@import`, `@font-face`, extra `<link>`, `<iframe>`, inline `onclick=`, `data:` URI, a second `<script>` tag, corrupted JSON-LD, unstripped image metadata, missing `<html lang>`, skipped heading level, missing `alt`, raw un-tokenized hex color outside `:root`, missing `prefers-reduced-motion` when a transition is present, and craft-floor violations (gradient text, glow halo, accent side-stripe).
    - Running `qa.mjs` never modifies any byte or mtime in `--out`.
-8. **Design diff (`diff.mjs`):** Comparing two `design.md` files (including adding or removing `--design` against defaults, and a design-only change with identical facts) reports exact `"Design <label>: <before> becomes <after>"` sentences in fixed order, sets `area: "design"` in `--json`, never prints `"Nothing on the site changes."` when design changed, and refuses invalid design files before reporting any changes.
+8. **Design diff (`diff.mjs`):** Comparing two `design.md` files (including adding or removing `--design` against defaults, a design-only change with identical facts, two design files differing only in `colors.accent`, and two design files differing in `colors.background` / `colors.text` while `colors.surface` and `colors.muted` are explicitly pinned) reports exact resolved primary color changes (`area: "colors"`, including `colorScheme` on light/dark flips) and `"Design <label>: <before> becomes <after>"` entries (`area: "design"`) in fixed order, never prints `"Nothing on the site changes."` when generated CSS changed, confirms a `design.md` primary color shadowed by identical `facts.brand` reports no change, and refuses invalid design files before reporting any changes.
 9. **Capability contract & map check (PR 4):** `node packages/capabilities/src/check.mjs docs/skills/site-design-polish/capability.json` prints `ok` and exits `0`, `examples.md` includes a declined-edit case leaving files unchanged, and `node --test .github/scripts/tests/rules-map.test.mjs` passes.
 
 ## Out Of Scope For Pass 1
