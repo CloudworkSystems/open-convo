@@ -1156,7 +1156,8 @@ export function applyOperation(state, operation) {
       const restoredKey = target.before.normalizedTerm;
       const beforeSet = new Set(target.beforeTermsBefore ?? []);
       const afterSet = new Set(target.beforeTermsAfter ?? []);
-      // Incorporate reciprocal order constraints from earlier remove records and capture timestamps.
+      // Compute active creation index for every captured entry (handling term reuse accurately)
+      // and reciprocal constraints only from undone removes (restored pre-log entries).
       const captureIdx = new Map();
       for (let i = 0; i < next.log.length; i++) {
         const rec = next.log[i];
@@ -1168,7 +1169,7 @@ export function applyOperation(state, operation) {
             captureIdx.delete(rec.before.normalizedTerm);
             captureIdx.set(rec.after.normalizedTerm, c);
           }
-        } else if (rec.kind === 'remove' && rec.before) {
+        } else if (rec.kind === 'remove' && rec.undoneBy !== null && rec.before) {
           const other = rec.before.normalizedTerm;
           if (other !== restoredKey) {
             if (Array.isArray(rec.beforeTermsAfter) && rec.beforeTermsAfter.includes(restoredKey)) {
@@ -1193,10 +1194,15 @@ export function applyOperation(state, operation) {
         for (let i = 0; i < next.entries.length; i++) {
           const k = next.entries[i].normalizedTerm;
           const otherCap = captureIdx.get(k);
-          const isBefore =
-            beforeSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap < restoredCap);
-          const isAfter =
-            afterSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap > restoredCap);
+          let isBefore = false;
+          let isAfter = false;
+          if (restoredCap !== undefined && otherCap !== undefined) {
+            isBefore = otherCap < restoredCap;
+            isAfter = otherCap > restoredCap;
+          } else {
+            isBefore = beforeSet.has(k);
+            isAfter = afterSet.has(k);
+          }
           if (isBefore) minIdx = i + 1;
           else if (isAfter && maxIdx === next.entries.length) maxIdx = i;
         }

@@ -1493,17 +1493,59 @@ test('Regressions round 3: escaped backtick before code span, hyphenated mixed-c
     assert.match(runSampleCommand(['--dir', tmpDir, 'init', '--now', NOW]), /Initialized/);
     assert.equal(existsSync(deadTmp), false);
 
-    // F16: single-dash typo `-expected-revision 0` is refused cleanly
+    // F5: dead-PID lock temp file (.tmp-.si.lock-...) is also cleaned on init retry
+    const lockTmpDir = join(base, 'stale-lock-tmp');
+    mkdirSync(lockTmpDir);
+    const deadLockTmp = join(lockTmpDir, '.tmp-.si.lock-99999999-abcdef02');
+    writeFileSync(deadLockTmp, '{"pid":99999999}', { mode: 0o600 });
+    assert.match(runSampleCommand(['--dir', lockTmpDir, 'init', '--now', NOW]), /Initialized/);
+    assert.equal(existsSync(deadLockTmp), false);
+
+    // F16: single-dash typo `-expected-revision 0` and unquoted secret arg refused WITHOUT echoing value
     runSampleCommand([
       '--dir', tmpDir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW,
     ]);
+    const leakyArg = ['password', 'ShouldNeverEcho99'].join('=');
     assert.throws(
       () =>
         runSampleCommand([
-          '--dir', tmpDir, 'remove', '--term', 'SR', '-expected-revision', '0', '--now', NOW,
+          '--dir', tmpDir, 'remove', '--term', 'SR', '-expected-revision', '0', leakyArg, '--now', NOW,
         ]),
-      /Unexpected argument "-expected-revision"/i,
+      (err) => {
+        assert.match(err.message, /Unexpected positional argument/i);
+        assert.ok(!err.message.includes('expected-revision'));
+        assert.ok(!err.message.includes(leakyArg));
+        return true;
+      },
     );
+
+    // F14: reused term order preserved (capture A, B; remove A; capture A again => [B, A]; remove B; undo B => [B, A])
+    let reuse = emptyState({ lastUpdated: '2026-10-15' });
+    reuse = applyOperation(reuse, {
+      opId: 're-1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+      term: 'AA', definition: 'Old A.', category: 'acronyms', status: 'active', source: 'manual',
+    }).state;
+    reuse = applyOperation(reuse, {
+      opId: 're-2', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+      term: 'BB', definition: 'B.', category: 'acronyms', status: 'active', source: 'manual',
+    }).state;
+    reuse = applyOperation(reuse, {
+      opId: 're-3', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+      expectedRevision: reuse.revision, term: 'AA',
+    }).state;
+    reuse = applyOperation(reuse, {
+      opId: 're-4', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+      term: 'AA', definition: 'New A.', category: 'acronyms', status: 'active', source: 'manual',
+    }).state;
+    reuse = applyOperation(reuse, {
+      opId: 're-5', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+      expectedRevision: reuse.revision, term: 'BB',
+    }).state;
+    reuse = applyOperation(reuse, {
+      opId: 're-6', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+      expectedRevision: reuse.revision, targetOpId: 're-5',
+    }).state;
+    assert.deepEqual(reuse.entries.map((e) => e.term), ['BB', 'AA']);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

@@ -424,7 +424,7 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
               captureIdx.delete(lr.before.normalizedTerm);
               captureIdx.set(lr.after.normalizedTerm, c);
             }
-          } else if (lr.kind === 'remove' && lr.before) {
+          } else if (lr.kind === 'remove' && lr.undoneBy !== null && lr.before) {
             const other = lr.before.normalizedTerm;
             if (other !== restoredKey) {
               if (Array.isArray(lr.beforeTermsAfter) && lr.beforeTermsAfter.includes(restoredKey)) {
@@ -449,10 +449,15 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
           for (let i = 0; i < state.entries.length; i++) {
             const k = state.entries[i].normalizedTerm;
             const otherCap = captureIdx.get(k);
-            const isBefore =
-              beforeSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap < restoredCap);
-            const isAfter =
-              afterSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap > restoredCap);
+            let isBefore = false;
+            let isAfter = false;
+            if (restoredCap !== undefined && otherCap !== undefined) {
+              isBefore = otherCap < restoredCap;
+              isAfter = otherCap > restoredCap;
+            } else {
+              isBefore = beforeSet.has(k);
+              isAfter = afterSet.has(k);
+            }
             if (isBefore) minIdx = i + 1;
             else if (isAfter && maxIdx === state.entries.length) maxIdx = i;
           }
@@ -562,7 +567,7 @@ export function runSampleCommand(argv, hooks = {}) {
   }
   if (rest.length > 0) {
     throw new SyntacticIndexError(
-      `Unexpected argument "${rest[0]}". Pass options as --flag value.`,
+      'Unexpected positional argument. Pass options as --flag value and quote multi-word values.',
       'invalid-input',
     );
   }
@@ -581,7 +586,8 @@ export function runSampleCommand(argv, hooks = {}) {
   if (verb === 'init') {
     const release = acquireSampleLock(absDir, now);
     const created = [];
-    const INIT_TMP_RE = /^\.tmp-(?:SYNTACTIC_INDEX\.md|\.si-log\.jsonl|SAMPLE-ONLY)-(\d+)-[0-9a-f-]+$/i;
+    const INIT_TMP_RE =
+      /^\.tmp-(?:SYNTACTIC_INDEX\.md|\.si-log\.jsonl|SAMPLE-ONLY|\.si\.lock(?:\.reclaim)?)-(\d+)-[0-9a-f-]+$/i;
     try {
       const existing = readdirSync(absDir).filter((name) => name !== LOCK_FILE);
       if (existing.length > 0) {
