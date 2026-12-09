@@ -410,20 +410,51 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
         const idx = state.entries.findIndex((e) => e.normalizedTerm === target.after.normalizedTerm);
         if (idx !== -1) state.entries[idx] = structuredClone(target.before);
       } else if (target.kind === 'remove') {
-        let insertAt = state.entries.length;
-        if (Array.isArray(target.beforeTermsBefore) || Array.isArray(target.beforeTermsAfter)) {
-          const beforeSet = new Set(target.beforeTermsBefore ?? []);
-          const afterSet = new Set(target.beforeTermsAfter ?? []);
-          let minIdx = 0;
-          for (let i = 0; i < state.entries.length; i++) {
-            if (beforeSet.has(state.entries[i].normalizedTerm)) minIdx = i + 1;
+        const restoredKey = target.before.normalizedTerm;
+        const beforeSet = new Set(target.beforeTermsBefore ?? []);
+        const afterSet = new Set(target.beforeTermsAfter ?? []);
+        const captureIdx = new Map();
+        for (let i = 0; i < state.log.length; i++) {
+          const lr = state.log[i];
+          if (lr.kind === 'capture' && lr.undoneBy === null && lr.after) {
+            captureIdx.set(lr.after.normalizedTerm, i);
+          } else if (lr.kind === 'tune' && lr.undoneBy === null && lr.before && lr.after) {
+            if (captureIdx.has(lr.before.normalizedTerm)) {
+              const c = captureIdx.get(lr.before.normalizedTerm);
+              captureIdx.delete(lr.before.normalizedTerm);
+              captureIdx.set(lr.after.normalizedTerm, c);
+            }
+          } else if (lr.kind === 'remove' && lr.before) {
+            const other = lr.before.normalizedTerm;
+            if (other !== restoredKey) {
+              if (Array.isArray(lr.beforeTermsAfter) && lr.beforeTermsAfter.includes(restoredKey)) {
+                beforeSet.add(other);
+              }
+              if (Array.isArray(lr.beforeTermsBefore) && lr.beforeTermsBefore.includes(restoredKey)) {
+                afterSet.add(other);
+              }
+            }
           }
+        }
+        const restoredCap = captureIdx.get(restoredKey);
+        let insertAt = state.entries.length;
+        if (
+          beforeSet.size > 0 ||
+          afterSet.size > 0 ||
+          restoredCap !== undefined ||
+          Array.isArray(target.beforeTermsBefore)
+        ) {
+          let minIdx = 0;
           let maxIdx = state.entries.length;
           for (let i = 0; i < state.entries.length; i++) {
-            if (afterSet.has(state.entries[i].normalizedTerm)) {
-              maxIdx = i;
-              break;
-            }
+            const k = state.entries[i].normalizedTerm;
+            const otherCap = captureIdx.get(k);
+            const isBefore =
+              beforeSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap < restoredCap);
+            const isAfter =
+              afterSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap > restoredCap);
+            if (isBefore) minIdx = i + 1;
+            else if (isAfter && maxIdx === state.entries.length) maxIdx = i;
           }
           insertAt = Math.min(minIdx, maxIdx);
         } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
@@ -519,13 +550,19 @@ function parseCliArgs(argv) {
 }
 
 export function runSampleCommand(argv, hooks = {}) {
-  const { verb, flags } = parseCliArgs(argv);
+  const { verb, rest, flags } = parseCliArgs(argv);
   const now = typeof flags.now === 'string' ? flags.now : DEFAULT_SAMPLE_NOW;
   const jsonOut = flags.json === true;
 
   if (!verb) {
     throw new SyntacticIndexError(
       'Provide a verb: init, lookup, detect, capture, tune, remove, undo, digest, or check.',
+      'invalid-input',
+    );
+  }
+  if (rest.length > 0) {
+    throw new SyntacticIndexError(
+      `Unexpected argument "${rest[0]}". Pass options as --flag value.`,
       'invalid-input',
     );
   }
@@ -544,35 +581,60 @@ export function runSampleCommand(argv, hooks = {}) {
   if (verb === 'init') {
     const release = acquireSampleLock(absDir, now);
     const created = [];
+    const INIT_TMP_RE = /^\.tmp-(?:SYNTACTIC_INDEX\.md|\.si-log\.jsonl|SAMPLE-ONLY)-(\d+)-[0-9a-f-]+$/i;
     try {
       const existing = readdirSync(absDir).filter((name) => name !== LOCK_FILE);
       if (existing.length > 0) {
         // Allow retrying an interrupted init only when no SAMPLE-ONLY marker exists and
-        // every leftover file is an empty initial init artifact (.si-log.jsonl or 0-entry SYNTACTIC_INDEX.md).
-        const onlyInitArtifacts = existing.every((name) => name === LOG_FILE || name === INDEX_FILE);
-        let resumable = onlyInitArtifacts;
-        if (resumable && existing.includes(LOG_FILE)) {
-          try {
-            assertNotSymlink(join(absDir, LOG_FILE), LOG_FILE);
-            if (readFileSync(join(absDir, LOG_FILE), 'utf8').trim() !== '') resumable = false;
-          } catch {
-            resumable = false;
+        // every leftover file is an unmodified initial init artifact (.si-log.jsonl empty,
+        // SYNTACTIC_INDEX.md byte-identical to default empty template, or dead-PID init temp file).
+        let resumable = true;
+        const staleTmps = [];
+        for (const name of existing) {
+          if (name === LOG_FILE) {
+            try {
+              assertNotSymlink(join(absDir, LOG_FILE), LOG_FILE);
+              if (readFileSync(join(absDir, LOG_FILE), 'utf8') !== '') resumable = false;
+            } catch {
+              resumable = false;
+            }
+          } else if (name === INDEX_FILE) {
+            try {
+              assertNotSymlink(join(absDir, INDEX_FILE), INDEX_FILE);
+              const rawIdx = readFileSync(join(absDir, INDEX_FILE), 'utf8');
+              const parsed = parseSyntacticIndex(rawIdx).state;
+              const canonicalEmpty = renderSyntacticIndex(emptyState({ lastUpdated: parsed.lastUpdated }));
+              if (parsed.entries.length !== 0 || rawIdx !== canonicalEmpty) resumable = false;
+            } catch {
+              resumable = false;
+            }
+          } else {
+            const tmpMatch = name.match(INIT_TMP_RE);
+            if (!tmpMatch) {
+              resumable = false;
+            } else {
+              const tmpPid = Number(tmpMatch[1]);
+              if (probePid(tmpPid) !== 'dead') {
+                resumable = false;
+              } else {
+                staleTmps.push(join(absDir, name));
+              }
+            }
           }
-        }
-        if (resumable && existing.includes(INDEX_FILE)) {
-          try {
-            assertNotSymlink(join(absDir, INDEX_FILE), INDEX_FILE);
-            const parsed = parseSyntacticIndex(readFileSync(join(absDir, INDEX_FILE), 'utf8')).state;
-            if (parsed.entries.length !== 0) resumable = false;
-          } catch {
-            resumable = false;
-          }
+          if (!resumable) break;
         }
         if (!resumable) {
           throw new SyntacticIndexError(
             'Run init in an empty folder so existing files are never overwritten.',
             'dir-not-empty',
           );
+        }
+        for (const t of staleTmps) {
+          try {
+            unlinkSync(t);
+          } catch {
+            /* best effort */
+          }
         }
       }
       const initState = emptyState({ lastUpdated: now.slice(0, 10) });

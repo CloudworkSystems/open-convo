@@ -1417,3 +1417,94 @@ test('Regressions round 2: multi-line code span, long mixed-case, exact digest f
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('Regressions round 3: escaped backtick before code span, hyphenated mixed-case, exact 2-entry 200-char digest, same-order multi-remove undo, handwritten init guard, single-dash flag refusal', () => {
+  // F7: escaped backtick before multiline code span still masks the code span
+  assert.deepEqual(detectFirstUseFlags('Literal \\` then `\nSR (Stage Right)\n`'), []);
+
+  // F10: Assistant-Stage-Manager matches
+  const hyph = detectFirstUseFlags('Ask Assistant-Stage-Manager (Assistant Stage Manager) for cues.');
+  assert.equal(hyph.length, 1);
+  assert.equal(hyph[0].term, 'Assistant-Stage-Manager');
+
+  // F11: 2 entries + header fit in EXACTLY 200 chars -> BOTH included (zero omitted)
+  let fit2 = emptyState({ lastUpdated: '2026-10-15' });
+  const rem = 200 - DIGEST_HEADER.length;
+  const line1Len = Math.floor(rem / 2);
+  const line2Len = rem - line1Len;
+  fit2 = applyOperation(fit2, {
+    opId: 'f11-1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'AA', definition: 'X'.repeat(line1Len - '- AA: \n'.length),
+    category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  fit2 = applyOperation(fit2, {
+    opId: 'f11-2', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'BB', definition: 'Y'.repeat(line2Len - '- BB: \n'.length),
+    category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  const dFit2 = buildStartupDigest(fit2, { maxChars: 200 });
+  assert.equal(dFit2.length, 200);
+  assert.ok(dFit2.includes('- AA: '));
+  assert.ok(dFit2.includes('- BB: '));
+  assert.ok(!dFit2.includes('more term'));
+
+  // F14: A, B, C -> remove A -> remove B -> undo A -> undo B => [A, B, C]
+  let ord2 = emptyState({ lastUpdated: '2026-10-15' });
+  for (const [idx, t] of ['AA', 'BB', 'CC'].entries()) {
+    ord2 = applyOperation(ord2, {
+      opId: `c-${idx}`, kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+      term: t, definition: `Def ${t}.`, category: 'acronyms', status: 'active', source: 'manual',
+    }).state;
+  }
+  ord2 = applyOperation(ord2, {
+    opId: 'r-a', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: ord2.revision, term: 'AA',
+  }).state;
+  ord2 = applyOperation(ord2, {
+    opId: 'r-b', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: ord2.revision, term: 'BB',
+  }).state;
+  ord2 = applyOperation(ord2, {
+    opId: 'u-a', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: ord2.revision, targetOpId: 'r-a',
+  }).state;
+  ord2 = applyOperation(ord2, {
+    opId: 'u-b', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: ord2.revision, targetOpId: 'r-b',
+  }).state;
+  assert.deepEqual(ord2.entries.map((e) => e.term), ['AA', 'BB', 'CC']);
+
+  const base = makeTempDir('si-reg3-');
+  try {
+    // F5: handwritten intro on 0-entry glossary is REFUSED by init; dead-PID init temp file IS cleaned & resumed
+    const handDir = join(base, 'handwritten');
+    mkdirSync(handDir);
+    const customIntro = renderSyntacticIndex(emptyState({ lastUpdated: '2026-10-15' })).replace(
+      'An index of terms',
+      'My personal handwritten notes',
+    );
+    writeFileSync(join(handDir, INDEX_FILE), customIntro, { mode: 0o600 });
+    assert.throws(() => runSampleCommand(['--dir', handDir, 'init', '--now', NOW]), /empty folder/i);
+
+    const tmpDir = join(base, 'stale-tmp');
+    mkdirSync(tmpDir);
+    const deadTmp = join(tmpDir, '.tmp-SYNTACTIC_INDEX.md-99999999-abcdef01');
+    writeFileSync(deadTmp, 'partial', { mode: 0o600 });
+    assert.match(runSampleCommand(['--dir', tmpDir, 'init', '--now', NOW]), /Initialized/);
+    assert.equal(existsSync(deadTmp), false);
+
+    // F16: single-dash typo `-expected-revision 0` is refused cleanly
+    runSampleCommand([
+      '--dir', tmpDir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW,
+    ]);
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', tmpDir, 'remove', '--term', 'SR', '-expected-revision', '0', '--now', NOW,
+        ]),
+      /Unexpected argument "-expected-revision"/i,
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

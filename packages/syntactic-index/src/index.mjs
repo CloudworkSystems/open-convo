@@ -612,10 +612,18 @@ function maskCodeAndUrls(text) {
   out = lines.join('\n');
 
   // 2. Mask CommonMark inline code spans (1+ backticks, including multi-line spans), preserving newlines.
+  // Skip backslash-escaped literal backticks (odd number of preceding backslashes).
   let maskedCode = '';
   let i = 0;
   while (i < out.length) {
     if (out[i] === '`') {
+      let bs = 0;
+      while (i - 1 - bs >= 0 && out[i - 1 - bs] === '\\') bs++;
+      if (bs % 2 === 1) {
+        maskedCode += '`';
+        i++;
+        continue;
+      }
       let tickLen = 0;
       while (i + tickLen < out.length && out[i + tickLen] === '`') tickLen++;
       // Find matching closing run of exact length `tickLen`.
@@ -665,8 +673,13 @@ function isMixedShorthand(term) {
   if (!/^[A-Za-z][A-Za-z0-9-]{1,119}$/.test(term)) return false;
   // Reject ordinary lowercase words ("tonight") and simple Title-case words ("Monday").
   if (/^[a-z-]+$/.test(term) || /^[A-Z][a-z-]+$/.test(term)) return false;
-  // Must contain internal uppercase transition (StageOp, XMLParser, LightingSupervisor) or a digit (v2, v2Run).
-  return /[a-z][A-Z]/.test(term) || /[A-Z]{2,}[a-z]/.test(term) || /[0-9]/.test(term);
+  // Must contain internal uppercase transition (StageOp, XMLParser, Assistant-Stage-Manager) or a digit (v2, v2Run).
+  return (
+    /[a-z][A-Z]/.test(term) ||
+    /[A-Z]{2,}[a-z]/.test(term) ||
+    /[A-Za-z]-[A-Z]/.test(term) ||
+    /[0-9]/.test(term)
+  );
 }
 
 function tokenizeExpansion(expansion) {
@@ -1140,20 +1153,52 @@ export function applyOperation(state, operation) {
       if (next.entries.length >= MAX_ENTRIES) {
         refuse(`Syntactic Index has reached the ${MAX_ENTRIES}-entry limit.`, 'size-limit');
       }
-      let insertAt = next.entries.length;
-      if (Array.isArray(target.beforeTermsBefore) || Array.isArray(target.beforeTermsAfter)) {
-        const beforeSet = new Set(target.beforeTermsBefore ?? []);
-        const afterSet = new Set(target.beforeTermsAfter ?? []);
-        let minIdx = 0;
-        for (let i = 0; i < next.entries.length; i++) {
-          if (beforeSet.has(next.entries[i].normalizedTerm)) minIdx = i + 1;
+      const restoredKey = target.before.normalizedTerm;
+      const beforeSet = new Set(target.beforeTermsBefore ?? []);
+      const afterSet = new Set(target.beforeTermsAfter ?? []);
+      // Incorporate reciprocal order constraints from earlier remove records and capture timestamps.
+      const captureIdx = new Map();
+      for (let i = 0; i < next.log.length; i++) {
+        const rec = next.log[i];
+        if (rec.kind === 'capture' && rec.undoneBy === null && rec.after) {
+          captureIdx.set(rec.after.normalizedTerm, i);
+        } else if (rec.kind === 'tune' && rec.undoneBy === null && rec.before && rec.after) {
+          if (captureIdx.has(rec.before.normalizedTerm)) {
+            const c = captureIdx.get(rec.before.normalizedTerm);
+            captureIdx.delete(rec.before.normalizedTerm);
+            captureIdx.set(rec.after.normalizedTerm, c);
+          }
+        } else if (rec.kind === 'remove' && rec.before) {
+          const other = rec.before.normalizedTerm;
+          if (other !== restoredKey) {
+            if (Array.isArray(rec.beforeTermsAfter) && rec.beforeTermsAfter.includes(restoredKey)) {
+              beforeSet.add(other);
+            }
+            if (Array.isArray(rec.beforeTermsBefore) && rec.beforeTermsBefore.includes(restoredKey)) {
+              afterSet.add(other);
+            }
+          }
         }
+      }
+      const restoredCap = captureIdx.get(restoredKey);
+      let insertAt = next.entries.length;
+      if (
+        beforeSet.size > 0 ||
+        afterSet.size > 0 ||
+        restoredCap !== undefined ||
+        Array.isArray(target.beforeTermsBefore)
+      ) {
+        let minIdx = 0;
         let maxIdx = next.entries.length;
         for (let i = 0; i < next.entries.length; i++) {
-          if (afterSet.has(next.entries[i].normalizedTerm)) {
-            maxIdx = i;
-            break;
-          }
+          const k = next.entries[i].normalizedTerm;
+          const otherCap = captureIdx.get(k);
+          const isBefore =
+            beforeSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap < restoredCap);
+          const isAfter =
+            afterSet.has(k) || (restoredCap !== undefined && otherCap !== undefined && otherCap > restoredCap);
+          if (isBefore) minIdx = i + 1;
+          else if (isAfter && maxIdx === next.entries.length) maxIdx = i;
         }
         insertAt = Math.min(minIdx, maxIdx);
       } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
@@ -1222,20 +1267,25 @@ export function buildStartupDigest(state, options = {}) {
     return `- ${entry.term}: ${prefix}${entry.definition}\n`;
   });
 
+  // First check if every eligible entry fits cleanly without any omission footer.
+  const fullOut = DIGEST_HEADER + formattedLines.join('');
+  if (fullOut.length <= maxChars) {
+    return fullOut;
+  }
+
   const footer = (n) =>
     `(${n} more ${n === 1 ? 'term' : 'terms'} in Syntactic Index: look up to inspect)\n`;
 
-  // Pick the largest prefix k (0..N) that fits inside maxChars with its exact singular/plural footer.
+  // Pick the largest prefix k (0..N-1) that fits inside maxChars with its exact singular/plural footer.
   let prefixLen = DIGEST_HEADER.length;
   let bestK = 0;
-  for (let k = 0; k <= formattedLines.length; k++) {
+  for (let k = 0; k < formattedLines.length; k++) {
     if (k > 0) prefixLen += formattedLines[k - 1].length;
+    if (prefixLen > maxChars) break;
     const omitted = formattedLines.length - k;
-    const total = prefixLen + (omitted > 0 ? footer(omitted).length : 0);
+    const total = prefixLen + footer(omitted).length;
     if (total <= maxChars) {
       bestK = k;
-    } else {
-      break;
     }
   }
 
