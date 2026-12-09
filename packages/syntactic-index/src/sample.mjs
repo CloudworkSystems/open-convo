@@ -149,18 +149,18 @@ function atomicWriteFile(filePath, content, fileLabel, options = {}) {
   const dir = dirname(filePath);
   const tmpPath = join(dir, `.tmp-${fileLabel}-${process.pid}-${randomUUID()}`);
   const fd = openSync(tmpPath, 'wx', 0o600);
-  try {
-    writeFileSync(fd, content, 'utf8');
-  } finally {
-    closeSync(fd);
-  }
   let backupPath = null;
   let renamed = false;
   try {
+    try {
+      writeFileSync(fd, content, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
     if (mode !== 0o600) chmodSync(tmpPath, mode);
     if (options.expectedBefore !== undefined) {
-      // Pin the current inode via a hard link before renaming so any concurrent in-place edit
-      // landing right at renameSync is detected and atomically restored.
+      // Pin the current inode via a hard link before renaming so any concurrent edit
+      // (atomic rename or in-place write) is detected and preserved.
       backupPath = join(dir, `.tmp-backup-${fileLabel}-${process.pid}-${randomUUID()}`);
       let backupStat = null;
       try {
@@ -174,8 +174,8 @@ function atomicWriteFile(filePath, content, fileLabel, options = {}) {
       let current;
       let currentStat = null;
       try {
-        currentStat = lstatSync(filePath);
         current = readFileSync(filePath, 'utf8');
+        currentStat = lstatSync(filePath);
       } catch {
         current = null;
       }
@@ -619,6 +619,7 @@ function loadCheckedState(absDir) {
   const indexPath = join(absDir, INDEX_FILE);
   const logPath = join(absDir, LOG_FILE);
   assertNotSymlink(indexPath, INDEX_FILE);
+  assertNotSymlink(logPath, LOG_FILE);
   if (!existsSync(indexPath)) {
     throw new SyntacticIndexError(
       'SYNTACTIC_INDEX.md is missing from this sample folder. Run init in an empty folder first.',
@@ -1041,13 +1042,21 @@ export function runSampleCommand(argv, hooks = {}) {
           expectedBefore: initialMd,
         });
       } catch (err) {
-        // SYNTACTIC_INDEX.md was NOT replaced (concurrent edit, EPERM, symlink, etc.):
-        // roll back the uncommitted .si-log.jsonl record so the failed save does not leave
-        // the log ahead of the glossary.
+        // SYNTACTIC_INDEX.md was NOT replaced (concurrent edit, EPERM, ENOSPC, symlink, etc.):
+        // roll back the uncommitted .si-log.jsonl record. If rollback also fails (e.g. disk full),
+        // surface an accurate interrupted-write error rather than claiming nothing changed.
+        let rolledBack = false;
         try {
           atomicWriteFile(logPath, initialLogRaw, LOG_FILE);
+          rolledBack = true;
         } catch {
-          /* best effort */
+          rolledBack = false;
+        }
+        if (!rolledBack) {
+          throw new SyntacticIndexError(
+            'Could not finish saving SYNTACTIC_INDEX.md and could not roll back .si-log.jsonl. Run check to inspect and recover.',
+            'interrupted-write',
+          );
         }
         throw err;
       }

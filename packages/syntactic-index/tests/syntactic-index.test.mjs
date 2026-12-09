@@ -1858,6 +1858,7 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   assert.deepEqual(detectFirstUseFlags('> ~~~\n> SR (Stage Right)\n> ~~~'), []);
   assert.deepEqual(detectFirstUseFlags('>> ```\n>> Q2Q (Cue-to-Cue rehearsal)\n>> ```'), []);
   assert.deepEqual(detectFirstUseFlags('> - ~~~text\n>   SR (Stage Right)\n>   ~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('10. > ~~~text\n    > SR (Stage Right)\n    > ~~~'), []);
   assert.deepEqual(detectFirstUseFlags('- ```\n  SR (Stage Right)\n  ```'), []);
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
@@ -1944,6 +1945,18 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
     ]) {
       assert.throws(() => runSampleCommand(argv), (err) => err.code === 'symlink-refused');
     }
+    const symLogDir = join(base, 'sym-log-sample');
+    mkdirSync(symLogDir);
+    runSampleCommand(['--dir', symLogDir, 'init', '--now', NOW]);
+    rmSync(join(symLogDir, LOG_FILE));
+    symlinkSync(join(base, 'does-not-exist-log.jsonl'), join(symLogDir, LOG_FILE));
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', symLogDir, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW,
+        ]),
+      (err) => err.code === 'symlink-refused',
+    );
 
     // F11: non-concurrent failure replacing SYNTACTIC_INDEX.md (e.g. replaced by symlink after log write) rolls back log
     assert.throws(

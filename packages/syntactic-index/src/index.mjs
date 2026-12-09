@@ -604,7 +604,7 @@ function maskCodeAndUrls(text) {
     let rest = line;
     let depth = 0;
     while (depth < maxDepth) {
-      const m = rest.match(/^\s{0,3}>\s?/);
+      const m = rest.match(/^\s*>\s?/);
       if (!m) break;
       rest = rest.slice(m[0].length);
       depth++;
@@ -617,7 +617,7 @@ function maskCodeAndUrls(text) {
     let changed = true;
     while (changed) {
       changed = false;
-      const q = rest.match(/^\s{0,3}>\s?/);
+      const q = rest.match(/^\s*>\s?/);
       if (q) {
         rest = rest.slice(q[0].length);
         quoteDepth++;
