@@ -1215,6 +1215,7 @@ public actor EngineHelperFenceMaintenance {
                                    workspaceCenter: NotificationCenter,
                                    allowUnfilteredNetwork: Bool = false) async -> FencedAgentLauncher? {
         if let existing = activeLauncher {
+            await existing.startSleepObserver()
             return existing
         }
         guard let supervisorPath else { return nil }
@@ -1239,8 +1240,9 @@ public actor EngineHelperFenceMaintenance {
             requiredProtectedStorePaths: requiredStores,
             processRegistry: processRegistry
         )
-        await launcher.startSleepObserver()
+        // Publish singleton BEFORE suspending so concurrent callers share the exact same launcher.
         activeLauncher = launcher
+        await launcher.startSleepObserver()
         return launcher
     }
 
