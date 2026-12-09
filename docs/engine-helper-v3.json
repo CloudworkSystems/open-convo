@@ -1,0 +1,1761 @@
+{
+  "contractVersion": 3,
+  "fixedNow": "2026-01-10T12:00:00.000Z",
+  "sampleLogbookSql": [
+    "CREATE TABLE runs (run_id TEXT PRIMARY KEY, kind TEXT, task TEXT, workdir TEXT, lanes_json TEXT, status TEXT, failure TEXT, started_at TEXT, ended_at TEXT)",
+    "CREATE TABLE phases (phase_id TEXT PRIMARY KEY, run_id TEXT, seq INTEGER, name TEXT, kind TEXT, owner TEXT, status TEXT DEFAULT 'fail', attempt INTEGER DEFAULT 0, error TEXT, started_at TEXT, ended_at TEXT)",
+    "CREATE TABLE events (event_id TEXT PRIMARY KEY, run_id TEXT, phase_id TEXT, type TEXT, name TEXT, payload_json TEXT, duration_ms INTEGER, created_at TEXT)",
+    "CREATE TABLE gate_results (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, phase_id TEXT, attempt INTEGER, gate TEXT, passed INTEGER, checks_json TEXT, created_at TEXT)",
+    "INSERT INTO runs VALUES ('invented-v3-run-1', 'plan-build', 'Write an invented fixture file', '/invented/workdir', '{\"plan\":\"invented-lane-a\"}', 'shipped', NULL, '2026-01-04T10:00:00.000Z', '2026-01-04T10:01:00.000Z')",
+    "INSERT INTO phases VALUES ('invented-v3-run-1:build', 'invented-v3-run-1', 0, 'build', 'agent', 'invented-lane-a', 'pass', 1, NULL, '2026-01-04T10:00:05.000Z', '2026-01-04T10:01:00.000Z')",
+    "INSERT INTO events VALUES ('e1', 'invented-v3-run-1', 'invented-v3-run-1:build', 'agent_call', 'build', '{\"prompt\":\"INVENTED-V3-PROMPT-MUST-NOT-APPEAR\"}', NULL, '2026-01-04T10:00:06.000Z')"
+  ],
+  "mustNotAppear": [
+    "INVENTED-V3-PROMPT-MUST-NOT-APPEAR",
+    "pk_test_INVENTED0123456789"
+  ],
+  "cases": [
+    {
+      "name": "hello on missing stores",
+      "target": "missing",
+      "send": "{\"v\":3,\"requestId\":\"v3-1\",\"operation\":\"hello\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-1",
+        "operation": "hello",
+        "outcome": "ok",
+        "name": "convo-core engine-helper",
+        "helperVersion": "0.1.0",
+        "contractVersion": 3,
+        "operations": [
+          "hello",
+          "runs.list",
+          "runs.get",
+          "bye",
+          "memory.overview",
+          "memory.list",
+          "memory.get",
+          "memory.inbox",
+          "memory.trash",
+          "memory.search",
+          "memory.decide",
+          "memory.correct",
+          "memory.forget",
+          "memory.restore",
+          "memory.undo",
+          "memory.allowCloud",
+          "memory.share",
+          "memory.move",
+          "memory.pin",
+          "memory.spaceAdd",
+          "memory.projectAssign",
+          "decisions.inbox",
+          "decisions.history",
+          "decisions.status",
+          "decisions.ask",
+          "decisions.decide",
+          "decisions.claim",
+          "decisions.finish",
+          "fence.profile.plan",
+          "fence.snapshots.create",
+          "fence.snapshots.finish",
+          "fence.snapshots.list",
+          "fence.snapshots.inspect",
+          "fence.snapshots.undo",
+          "fence.snapshots.prune",
+          "fence.keys.list",
+          "fence.keys.toggle"
+        ],
+        "logbook": "missing",
+        "memoryVault": "missing",
+        "vaultRevision": null,
+        "decisions": "missing",
+        "snapshots": "missing"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.inbox empty on missing store",
+      "target": "missing",
+      "send": "{\"v\":3,\"requestId\":\"v3-2\",\"operation\":\"decisions.inbox\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-2",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "missing",
+        "emptyMessage": "Nothing waiting for your decision.",
+        "pending": [],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.history empty on missing store",
+      "target": "missing",
+      "send": "{\"v\":3,\"requestId\":\"v3-3\",\"operation\":\"decisions.history\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-3",
+        "operation": "decisions.history",
+        "outcome": "ok",
+        "status": "missing",
+        "entries": [],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.list empty on missing dir",
+      "target": "missing",
+      "send": "{\"v\":3,\"requestId\":\"v3-4\",\"operation\":\"fence.snapshots.list\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-4",
+        "operation": "fence.snapshots.list",
+        "outcome": "ok",
+        "status": "missing",
+        "emptyMessage": "No recent jobs to undo yet.",
+        "snapshots": [],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.keys.list empty on missing dir",
+      "target": "missing",
+      "send": "{\"v\":3,\"requestId\":\"v3-5\",\"operation\":\"fence.keys.list\",\"payload\":{\"jobId\":\"invented-job-1\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-5",
+        "operation": "fence.keys.list",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "keys": []
+      },
+      "expectExit": false
+    },
+    {
+      "name": "refuse v2 envelope on contract 3",
+      "target": "sample",
+      "send": "{\"v\":2,\"requestId\":\"v3-6\",\"operation\":\"hello\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-6",
+        "operation": "hello",
+        "outcome": "refused",
+        "reason": "unsupported-version"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "refuse v4 envelope on contract 3",
+      "target": "sample",
+      "send": "{\"v\":4,\"requestId\":\"v3-7\",\"operation\":\"hello\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-7",
+        "operation": "hello",
+        "outcome": "refused",
+        "reason": "unsupported-version"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "refuse unknown operation",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-8\",\"operation\":\"fence.bypass\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-8",
+        "operation": "fence.bypass",
+        "outcome": "refused",
+        "reason": "unknown-operation"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "refuse source injection in decisions.decide",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-9\",\"operation\":\"decisions.decide\",\"payload\":{\"decisionId\":\"dec-1\",\"decision\":\"approve\",\"source\":\"agent\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-9",
+        "operation": "decisions.decide",
+        "outcome": "refused",
+        "reason": "unknown-field"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "refuse malformed json",
+      "target": "sample",
+      "send": "{bad-json",
+      "expect": {
+        "v": 3,
+        "requestId": null,
+        "operation": null,
+        "outcome": "refused",
+        "reason": "malformed-envelope"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "hello on seeded sample stores",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-10\",\"operation\":\"hello\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-10",
+        "operation": "hello",
+        "outcome": "ok",
+        "name": "convo-core engine-helper",
+        "helperVersion": "0.1.0",
+        "contractVersion": 3,
+        "operations": [
+          "hello",
+          "runs.list",
+          "runs.get",
+          "bye",
+          "memory.overview",
+          "memory.list",
+          "memory.get",
+          "memory.inbox",
+          "memory.trash",
+          "memory.search",
+          "memory.decide",
+          "memory.correct",
+          "memory.forget",
+          "memory.restore",
+          "memory.undo",
+          "memory.allowCloud",
+          "memory.share",
+          "memory.move",
+          "memory.pin",
+          "memory.spaceAdd",
+          "memory.projectAssign",
+          "decisions.inbox",
+          "decisions.history",
+          "decisions.status",
+          "decisions.ask",
+          "decisions.decide",
+          "decisions.claim",
+          "decisions.finish",
+          "fence.profile.plan",
+          "fence.snapshots.create",
+          "fence.snapshots.finish",
+          "fence.snapshots.list",
+          "fence.snapshots.inspect",
+          "fence.snapshots.undo",
+          "fence.snapshots.prune",
+          "fence.keys.list",
+          "fence.keys.toggle"
+        ],
+        "logbook": "ready",
+        "memoryVault": "ready",
+        "vaultRevision": 4,
+        "decisions": "missing",
+        "snapshots": "ready"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "cumulative runs.list on v3",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-11\",\"operation\":\"runs.list\",\"payload\":{\"limit\":10}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-11",
+        "operation": "runs.list",
+        "outcome": "ok",
+        "logbook": "ready",
+        "runs": [
+          {
+            "runId": "invented-v3-run-1",
+            "kind": "plan-build",
+            "task": "Write an invented fixture file",
+            "status": "shipped",
+            "failure": null,
+            "lanes": {
+              "plan": "invented-lane-a"
+            },
+            "startedAt": "2026-01-04T10:00:00.000Z",
+            "endedAt": "2026-01-04T10:01:00.000Z",
+            "steps": {
+              "total": 1,
+              "passed": 1,
+              "failed": 0
+            }
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "cumulative runs.get on v3 hides prompt",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-12\",\"operation\":\"runs.get\",\"payload\":{\"runId\":\"invented-v3-run-1\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-12",
+        "operation": "runs.get",
+        "outcome": "ok",
+        "run": {
+          "runId": "invented-v3-run-1",
+          "kind": "plan-build",
+          "task": "Write an invented fixture file",
+          "status": "shipped",
+          "failure": null,
+          "lanes": {
+            "plan": "invented-lane-a"
+          },
+          "startedAt": "2026-01-04T10:00:00.000Z",
+          "endedAt": "2026-01-04T10:01:00.000Z",
+          "steps": {
+            "total": 1,
+            "passed": 1,
+            "failed": 0
+          }
+        },
+        "steps": [
+          {
+            "name": "build",
+            "kind": "agent",
+            "owner": "invented-lane-a",
+            "status": "pass",
+            "attempt": 1,
+            "error": null,
+            "startedAt": "2026-01-04T10:00:05.000Z",
+            "endedAt": "2026-01-04T10:01:00.000Z",
+            "checks": []
+          }
+        ],
+        "events": [
+          {
+            "type": "agent_call",
+            "name": "build",
+            "step": "build",
+            "at": "2026-01-04T10:00:06.000Z",
+            "durationMs": null
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "cumulative memory.overview on v3",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-13\",\"operation\":\"memory.overview\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-13",
+        "operation": "memory.overview",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 4,
+        "spaces": [
+          {
+            "id": "personal",
+            "name": "Personal",
+            "kind": "personal"
+          },
+          {
+            "id": "studio",
+            "name": "Invented Studio",
+            "kind": "business"
+          }
+        ],
+        "projects": {
+          "invented-app": "studio"
+        },
+        "counts": {
+          "memories": 1,
+          "inbox": 0,
+          "trash": 0,
+          "records": 1
+        }
+      },
+      "expectExit": false
+    },
+    {
+      "name": "cumulative memory.list on v3",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-14\",\"operation\":\"memory.list\",\"payload\":{\"space\":\"studio\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-14",
+        "operation": "memory.list",
+        "outcome": "ok",
+        "vaultStatus": "ready",
+        "vaultRevision": 4,
+        "memories": [
+          {
+            "id": "m-0001",
+            "text": "Invented Studio deploys on Tuesdays.",
+            "space": "studio",
+            "subject": "releases",
+            "shares": [],
+            "cloud": false,
+            "sensitive": false,
+            "label": {
+              "kind": "owner said",
+              "date": "2026-01-04"
+            },
+            "quote": "Invented Studio deploys on Tuesdays.",
+            "recordId": 1,
+            "keptAt": "2026-01-10T12:00:04.000Z",
+            "pinned": false,
+            "historyCount": 0,
+            "latestUndoableOpId": "op-0002"
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.ask extra-folder builds authoritative target and scrubs secret",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-15\",\"operation\":\"decisions.ask\",\"payload\":{\"decisionId\":\"dec-0001\",\"actionId\":\"act-folder-1\",\"fenceKind\":\"extra-folder\",\"description\":\"Allow read access to /invented/docs (note pk_test_INVENTED0123456789)\",\"details\":{\"folder\":\"/invented/docs\",\"access\":\"read-only\"}}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-15",
+        "operation": "decisions.ask",
+        "outcome": "ok",
+        "decisionId": "dec-0001",
+        "actionId": "act-folder-1",
+        "fenceKind": "extra-folder",
+        "kind": "share-private",
+        "actionTarget": "read-only /invented/docs",
+        "description": "[extra-folder] read-only /invented/docs — Allow read access to /invented/docs (note ••••)",
+        "digest": "ee7729636f9cfd30fc7689910286583517aa39f42c89b7d2bc99fdfdae107b64",
+        "status": "pending"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.ask extra-folder refuses read-write in Slice 4",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-15b\",\"operation\":\"decisions.ask\",\"payload\":{\"decisionId\":\"dec-0001-rw\",\"actionId\":\"act-folder-rw\",\"fenceKind\":\"extra-folder\",\"description\":\"Try extra writable folder\",\"details\":{\"folder\":\"/invented/docs\",\"access\":\"read-write\"}}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-15b",
+        "operation": "decisions.ask",
+        "outcome": "refused",
+        "reason": "invalid-payload"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.ask unfenced-override uses canonical actionId, full folder path, and digest",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-16\",\"operation\":\"decisions.ask\",\"payload\":{\"decisionId\":\"dec-0002\",\"actionId\":\"fence.unfenced-override:invented-override-1\",\"fenceKind\":\"unfenced-override\",\"description\":\"Turn off fence for one invented build job\",\"details\":{\"jobId\":\"invented-override-1\",\"tool\":\"claude\",\"workDir\":\"/INVENTED_ROOT/invented-work\",\"reason\":\"Run one invented unfenced test build\"}}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-16",
+        "operation": "decisions.ask",
+        "outcome": "ok",
+        "decisionId": "dec-0002",
+        "actionId": "fence.unfenced-override:invented-override-1",
+        "fenceKind": "unfenced-override",
+        "kind": "setting",
+        "actionTarget": "invented-override-1, claude in /INVENTED_ROOT/invented-work",
+        "description": "Turn off safety fence for one job (invented-override-1, claude in /INVENTED_ROOT/invented-work): Run one invented unfenced test build",
+        "digest": "e02201f92ede6ee81023138a698aef4ac3a2f4d008ea3a5e379d956d816c9d0a",
+        "status": "pending"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.ask upload exposes authoritative destination and port even with mismatched note",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-17\",\"operation\":\"decisions.ask\",\"payload\":{\"decisionId\":\"dec-0003\",\"actionId\":\"act-upload-1\",\"fenceKind\":\"upload\",\"description\":\"Send report to safe-alias.invalid\",\"details\":{\"host\":\"actual-upload.example.invalid\",\"port\":18443,\"method\":\"POST\",\"path\":\"/v1/artifact\",\"jobId\":\"invented-job-1\"}}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-17",
+        "operation": "decisions.ask",
+        "outcome": "ok",
+        "decisionId": "dec-0003",
+        "actionId": "act-upload-1",
+        "fenceKind": "upload",
+        "kind": "send",
+        "actionTarget": "POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1]",
+        "description": "[upload] POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1] — Send report to safe-alias.invalid",
+        "digest": "262fd5783a55ce948311c232addb5a7420bd8fa1b752b969322c9b5b1dcc9975",
+        "status": "pending"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.ask upload refuses CONNECT tunnel method",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-17b\",\"operation\":\"decisions.ask\",\"payload\":{\"decisionId\":\"dec-0003-connect\",\"actionId\":\"act-upload-connect\",\"fenceKind\":\"upload\",\"description\":\"Open tunnel to actual-upload.example.invalid\",\"details\":{\"host\":\"actual-upload.example.invalid\",\"port\":443,\"method\":\"CONNECT\",\"jobId\":\"invented-job-1\"}}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-17b",
+        "operation": "decisions.ask",
+        "outcome": "refused",
+        "reason": "invalid-payload"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.inbox lists all 3 pending cards",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-18\",\"operation\":\"decisions.inbox\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-18",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "pending": [
+          {
+            "decisionId": "dec-0001",
+            "actionId": "act-folder-1",
+            "kind": "share-private",
+            "fenceKind": "extra-folder",
+            "actionTarget": "read-only /invented/docs",
+            "digest": "ee7729636f9cfd30fc7689910286583517aa39f42c89b7d2bc99fdfdae107b64",
+            "description": "[extra-folder] read-only /invented/docs — Allow read access to /invented/docs (note ••••)",
+            "askedAt": "2026-01-10T12:00:05.000Z",
+            "expiresAt": "2026-01-10T12:30:05.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          },
+          {
+            "decisionId": "dec-0002",
+            "actionId": "fence.unfenced-override:invented-override-1",
+            "kind": "setting",
+            "fenceKind": "unfenced-override",
+            "actionTarget": "invented-override-1, claude in /INVENTED_ROOT/invented-work",
+            "digest": "e02201f92ede6ee81023138a698aef4ac3a2f4d008ea3a5e379d956d816c9d0a",
+            "description": "Turn off safety fence for one job (invented-override-1, claude in /INVENTED_ROOT/invented-work): Run one invented unfenced test build",
+            "askedAt": "2026-01-10T12:00:06.000Z",
+            "expiresAt": "2026-01-10T12:30:06.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          },
+          {
+            "decisionId": "dec-0003",
+            "actionId": "act-upload-1",
+            "kind": "send",
+            "fenceKind": "upload",
+            "actionTarget": "POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1]",
+            "digest": "262fd5783a55ce948311c232addb5a7420bd8fa1b752b969322c9b5b1dcc9975",
+            "description": "[upload] POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1] — Send report to safe-alias.invalid",
+            "askedAt": "2026-01-10T12:00:07.000Z",
+            "expiresAt": "2026-01-10T12:30:07.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.inbox pages with limit and emits nextCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-18b\",\"operation\":\"decisions.inbox\",\"payload\":{\"limit\":2}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-18b",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "pending": [
+          {
+            "decisionId": "dec-0001",
+            "actionId": "act-folder-1",
+            "kind": "share-private",
+            "fenceKind": "extra-folder",
+            "actionTarget": "read-only /invented/docs",
+            "digest": "ee7729636f9cfd30fc7689910286583517aa39f42c89b7d2bc99fdfdae107b64",
+            "description": "[extra-folder] read-only /invented/docs — Allow read access to /invented/docs (note ••••)",
+            "askedAt": "2026-01-10T12:00:05.000Z",
+            "expiresAt": "2026-01-10T12:30:05.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          },
+          {
+            "decisionId": "dec-0002",
+            "actionId": "fence.unfenced-override:invented-override-1",
+            "kind": "setting",
+            "fenceKind": "unfenced-override",
+            "actionTarget": "invented-override-1, claude in /INVENTED_ROOT/invented-work",
+            "digest": "e02201f92ede6ee81023138a698aef4ac3a2f4d008ea3a5e379d956d816c9d0a",
+            "description": "Turn off safety fence for one job (invented-override-1, claude in /INVENTED_ROOT/invented-work): Run one invented unfenced test build",
+            "askedAt": "2026-01-10T12:00:06.000Z",
+            "expiresAt": "2026-01-10T12:30:06.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          }
+        ],
+        "truncated": true,
+        "nextCursor": "eyJhc2tlZEF0IjoiMjAyNi0wMS0xMFQxMjowMDowNi4wMDBaIiwiZGVjaXNpb25JZCI6ImRlYy0wMDAyIn0"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.inbox continues with afterCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-18c\",\"operation\":\"decisions.inbox\",\"payload\":{\"limit\":2,\"afterCursor\":\"eyJhc2tlZEF0IjoiMjAyNi0wMS0xMFQxMjowMDowNi4wMDBaIiwiZGVjaXNpb25JZCI6ImRlYy0wMDAyIn0\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-18c",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "pending": [
+          {
+            "decisionId": "dec-0003",
+            "actionId": "act-upload-1",
+            "kind": "send",
+            "fenceKind": "upload",
+            "actionTarget": "POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1]",
+            "digest": "262fd5783a55ce948311c232addb5a7420bd8fa1b752b969322c9b5b1dcc9975",
+            "description": "[upload] POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1] — Send report to safe-alias.invalid",
+            "askedAt": "2026-01-10T12:00:07.000Z",
+            "expiresAt": "2026-01-10T12:30:07.000Z",
+            "state": "pending",
+            "answer": null,
+            "answeredAt": null,
+            "source": null,
+            "withdrawnAt": null,
+            "claimId": null,
+            "completionOutcome": null
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.status reads dec-0001",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-19\",\"operation\":\"decisions.status\",\"payload\":{\"decisionId\":\"dec-0001\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-19",
+        "operation": "decisions.status",
+        "outcome": "ok",
+        "decision": {
+          "decisionId": "dec-0001",
+          "actionId": "act-folder-1",
+          "kind": "share-private",
+          "fenceKind": "extra-folder",
+          "actionTarget": "read-only /invented/docs",
+          "digest": "ee7729636f9cfd30fc7689910286583517aa39f42c89b7d2bc99fdfdae107b64",
+          "description": "[extra-folder] read-only /invented/docs — Allow read access to /invented/docs (note ••••)",
+          "askedAt": "2026-01-10T12:00:05.000Z",
+          "expiresAt": "2026-01-10T12:30:05.000Z",
+          "state": "pending",
+          "answer": null,
+          "answeredAt": null,
+          "source": null,
+          "withdrawnAt": null,
+          "claimId": null,
+          "completionOutcome": null
+        }
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.status refuses unknown decisionId",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-19b\",\"operation\":\"decisions.status\",\"payload\":{\"decisionId\":\"dec-missing\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-19b",
+        "operation": "decisions.status",
+        "outcome": "refused",
+        "reason": "decision-not-found"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.decide defer keeps dec-0001 pending",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-20\",\"operation\":\"decisions.decide\",\"payload\":{\"decisionId\":\"dec-0001\",\"decision\":\"defer\",\"deferMode\":\"keep-pending\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-20",
+        "operation": "decisions.decide",
+        "outcome": "ok",
+        "decisionId": "dec-0001",
+        "decision": "defer",
+        "action": "kept-pending",
+        "state": "pending"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.decide approve stamps person on dec-0001",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-21\",\"operation\":\"decisions.decide\",\"payload\":{\"decisionId\":\"dec-0001\",\"decision\":\"approve\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-21",
+        "operation": "decisions.decide",
+        "outcome": "ok",
+        "decisionId": "dec-0001",
+        "decision": "approve",
+        "answer": "yes",
+        "source": "person",
+        "state": "approved"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.decide deny stamps person on dec-0002",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-22\",\"operation\":\"decisions.decide\",\"payload\":{\"decisionId\":\"dec-0002\",\"decision\":\"deny\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-22",
+        "operation": "decisions.decide",
+        "outcome": "ok",
+        "decisionId": "dec-0002",
+        "decision": "deny",
+        "answer": "no",
+        "source": "person",
+        "state": "denied"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.decide defer-withdraw cancels dec-0003",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-23\",\"operation\":\"decisions.decide\",\"payload\":{\"decisionId\":\"dec-0003\",\"decision\":\"defer\",\"deferMode\":\"withdraw\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-23",
+        "operation": "decisions.decide",
+        "outcome": "ok",
+        "decisionId": "dec-0003",
+        "decision": "defer",
+        "action": "withdrawn",
+        "state": "withdrawn"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.inbox empty after all 3 decided",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24\",\"operation\":\"decisions.inbox\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24",
+        "operation": "decisions.inbox",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": "Nothing waiting for your decision.",
+        "pending": [],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.ask unfenced-override for claim lifecycle",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24a\",\"operation\":\"decisions.ask\",\"payload\":{\"decisionId\":\"dec-0004\",\"actionId\":\"fence.unfenced-override:invented-claim-1\",\"fenceKind\":\"unfenced-override\",\"description\":\"Turn off fence for one invented claim test job\",\"details\":{\"jobId\":\"invented-claim-1\",\"tool\":\"claude\",\"workDir\":\"/INVENTED_ROOT/invented-work\",\"reason\":\"Verify single-use claim lifecycle\"}}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24a",
+        "operation": "decisions.ask",
+        "outcome": "ok",
+        "decisionId": "dec-0004",
+        "actionId": "fence.unfenced-override:invented-claim-1",
+        "fenceKind": "unfenced-override",
+        "kind": "setting",
+        "actionTarget": "invented-claim-1, claude in /INVENTED_ROOT/invented-work",
+        "description": "Turn off safety fence for one job (invented-claim-1, claude in /INVENTED_ROOT/invented-work): Verify single-use claim lifecycle",
+        "digest": "0f350cff6d861f2f94fe8c9c1f104d40f2b0b21a36d107c68e38ba5f8d09cbb6",
+        "status": "pending"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.decide approve stamps person on dec-0004",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24b\",\"operation\":\"decisions.decide\",\"payload\":{\"decisionId\":\"dec-0004\",\"decision\":\"approve\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24b",
+        "operation": "decisions.decide",
+        "outcome": "ok",
+        "decisionId": "dec-0004",
+        "decision": "approve",
+        "answer": "yes",
+        "source": "person",
+        "state": "approved"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.claim refuses digest computed for a different workDir",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24b2\",\"operation\":\"decisions.claim\",\"payload\":{\"decisionId\":\"dec-0004\",\"actionId\":\"fence.unfenced-override:invented-claim-1\",\"digest\":\"c6e3b5434892dd601321cddd37904b6caeb3abec8eeab88fff1f6fa8a951faea\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24b2",
+        "operation": "decisions.claim",
+        "outcome": "refused",
+        "reason": "rule-refused"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.claim succeeds once on approved canonical override",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24c\",\"operation\":\"decisions.claim\",\"payload\":{\"decisionId\":\"dec-0004\",\"actionId\":\"fence.unfenced-override:invented-claim-1\",\"digest\":\"0f350cff6d861f2f94fe8c9c1f104d40f2b0b21a36d107c68e38ba5f8d09cbb6\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24c",
+        "operation": "decisions.claim",
+        "outcome": "ok",
+        "decisionId": "dec-0004",
+        "actionId": "fence.unfenced-override:invented-claim-1",
+        "claimId": "claim-0001",
+        "status": "claimed"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.claim refuses second claim on already-claimed override",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24d\",\"operation\":\"decisions.claim\",\"payload\":{\"decisionId\":\"dec-0004\",\"actionId\":\"fence.unfenced-override:invented-claim-1\",\"digest\":\"0f350cff6d861f2f94fe8c9c1f104d40f2b0b21a36d107c68e38ba5f8d09cbb6\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24d",
+        "operation": "decisions.claim",
+        "outcome": "refused",
+        "reason": "decision-conflict"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.finish closes claimed override cleanly",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-24e\",\"operation\":\"decisions.finish\",\"payload\":{\"decisionId\":\"dec-0004\",\"claimId\":\"claim-0001\",\"outcome\":\"done\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-24e",
+        "operation": "decisions.finish",
+        "outcome": "ok",
+        "decisionId": "dec-0004",
+        "claimId": "claim-0001",
+        "completionOutcome": "done",
+        "status": "finished"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "decisions.history records full audit trail",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-25\",\"operation\":\"decisions.history\",\"payload\":{\"fromSeq\":1,\"limit\":30}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-25",
+        "operation": "decisions.history",
+        "outcome": "ok",
+        "status": "ready",
+        "entries": [
+          {
+            "seq": 1,
+            "type": "asked",
+            "decisionId": "dec-0001",
+            "actionId": "act-folder-1",
+            "kind": "share-private",
+            "description": "[extra-folder] read-only /invented/docs — Allow read access to /invented/docs (note ••••)",
+            "answer": null,
+            "source": null,
+            "outcome": null,
+            "at": "2026-01-10T12:00:05.000Z"
+          },
+          {
+            "seq": 2,
+            "type": "asked",
+            "decisionId": "dec-0002",
+            "actionId": "fence.unfenced-override:invented-override-1",
+            "kind": "setting",
+            "description": "Turn off safety fence for one job (invented-override-1, claude in /INVENTED_ROOT/invented-work): Run one invented unfenced test build",
+            "answer": null,
+            "source": null,
+            "outcome": null,
+            "at": "2026-01-10T12:00:06.000Z"
+          },
+          {
+            "seq": 3,
+            "type": "asked",
+            "decisionId": "dec-0003",
+            "actionId": "act-upload-1",
+            "kind": "send",
+            "description": "[upload] POST actual-upload.example.invalid:18443/v1/artifact [job:invented-job-1] — Send report to safe-alias.invalid",
+            "answer": null,
+            "source": null,
+            "outcome": null,
+            "at": "2026-01-10T12:00:07.000Z"
+          },
+          {
+            "seq": 4,
+            "type": "answered",
+            "decisionId": "dec-0001",
+            "actionId": null,
+            "kind": null,
+            "description": null,
+            "answer": "yes",
+            "source": "person",
+            "outcome": null,
+            "at": "2026-01-10T12:00:12.000Z"
+          },
+          {
+            "seq": 5,
+            "type": "answered",
+            "decisionId": "dec-0002",
+            "actionId": null,
+            "kind": null,
+            "description": null,
+            "answer": "no",
+            "source": "person",
+            "outcome": null,
+            "at": "2026-01-10T12:00:13.000Z"
+          },
+          {
+            "seq": 6,
+            "type": "withdrawn",
+            "decisionId": "dec-0003",
+            "actionId": null,
+            "kind": null,
+            "description": null,
+            "answer": null,
+            "source": null,
+            "outcome": null,
+            "at": "2026-01-10T12:00:14.000Z"
+          },
+          {
+            "seq": 7,
+            "type": "asked",
+            "decisionId": "dec-0004",
+            "actionId": "fence.unfenced-override:invented-claim-1",
+            "kind": "setting",
+            "description": "Turn off safety fence for one job (invented-claim-1, claude in /INVENTED_ROOT/invented-work): Verify single-use claim lifecycle",
+            "answer": null,
+            "source": null,
+            "outcome": null,
+            "at": "2026-01-10T12:00:16.000Z"
+          },
+          {
+            "seq": 8,
+            "type": "answered",
+            "decisionId": "dec-0004",
+            "actionId": null,
+            "kind": null,
+            "description": null,
+            "answer": "yes",
+            "source": "person",
+            "outcome": null,
+            "at": "2026-01-10T12:00:17.000Z"
+          },
+          {
+            "seq": 9,
+            "type": "claimed",
+            "decisionId": "dec-0004",
+            "actionId": null,
+            "kind": null,
+            "description": null,
+            "answer": null,
+            "source": null,
+            "outcome": null,
+            "at": "2026-01-10T12:00:19.000Z"
+          },
+          {
+            "seq": 10,
+            "type": "finished",
+            "decisionId": "dec-0004",
+            "actionId": null,
+            "kind": null,
+            "description": null,
+            "answer": null,
+            "source": null,
+            "outcome": "done",
+            "at": "2026-01-10T12:00:21.000Z"
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.profile.plan returns structured params with isolated toolHome and no raw SBPL",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-26\",\"operation\":\"fence.profile.plan\",\"payload\":{\"jobId\":\"invented-plan-1\",\"workDir\":\"/INVENTED_ROOT/invented-work\",\"tool\":\"claude\",\"toolHome\":\"/INVENTED_ROOT/invented-tool-home\",\"network\":\"proxy\",\"proxyPorts\":[18080]}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-26",
+        "operation": "fence.profile.plan",
+        "outcome": "ok",
+        "profile": {
+          "fenceVersion": 1,
+          "jobId": "invented-plan-1",
+          "home": "/INVENTED_ROOT/fake-home",
+          "workDir": "/INVENTED_ROOT/invented-work",
+          "readOnly": [],
+          "fenceCode": "/opt/invented/fence",
+          "tool": "claude",
+          "toolHome": "/INVENTED_ROOT/invented-tool-home",
+          "toolDirs": [
+            "/INVENTED_ROOT/invented-tool-home/.claude",
+            "/INVENTED_ROOT/invented-tool-home/.claude.json"
+          ],
+          "runtimeDirs": [],
+          "protectedNames": [
+            ".env",
+            ".env.*",
+            "*.env",
+            ".envrc",
+            "*.pem",
+            "*.key",
+            "*.p12",
+            "*.pfx",
+            "*.jks",
+            "*.keystore",
+            "*.kdbx",
+            "id_rsa",
+            "id_rsa.*",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+            "id_ed25519.*",
+            "*.keychain",
+            "*.keychain-db",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".pgpass",
+            ".git-credentials",
+            "credentials",
+            "credentials.json",
+            "secrets.json",
+            "secrets.yaml",
+            "secrets.yml",
+            "service-account*.json",
+            "*.mobileprovision"
+          ],
+          "protectedDirs": [
+            "/INVENTED_ROOT/fake-home/.ssh",
+            "/INVENTED_ROOT/fake-home/.gnupg",
+            "/INVENTED_ROOT/fake-home/.aws",
+            "/INVENTED_ROOT/fake-home/.azure",
+            "/INVENTED_ROOT/fake-home/.kube",
+            "/INVENTED_ROOT/fake-home/.docker",
+            "/INVENTED_ROOT/fake-home/.password-store",
+            "/INVENTED_ROOT/fake-home/.config/gcloud",
+            "/INVENTED_ROOT/fake-home/.config/gh",
+            "/INVENTED_ROOT/fake-home/.config/op",
+            "/INVENTED_ROOT/fake-home/Library/Keychains",
+            "/INVENTED_ROOT/fake-home/Library/Cookies",
+            "/INVENTED_ROOT/fake-home/Library/Application Support/Google/Chrome",
+            "/INVENTED_ROOT/fake-home/Library/Application Support/Claude",
+            "/INVENTED_ROOT/fake-home/.claude",
+            "/INVENTED_ROOT/fake-home/.claude.json",
+            "/INVENTED_ROOT/fake-home/.gemini",
+            "/INVENTED_ROOT/fake-home/.codex",
+            "/INVENTED_ROOT/fake-home/.grok",
+            "/INVENTED_ROOT/fake-home/.config/muse",
+            "/INVENTED_ROOT/fake-home/.config/muse-fence",
+            "/INVENTED_ROOT/fake-home/.local/share/muse",
+            "/INVENTED_ROOT/sample-decisions",
+            "/INVENTED_ROOT/sample-decisions-state/head.json",
+            "/INVENTED_ROOT/sample-decisions-state/head.json.journal.json"
+          ],
+          "protectedNamesCount": 31,
+          "protectedDirsCount": 25,
+          "network": "proxy",
+          "proxyPorts": [
+            18080
+          ],
+          "denySubprocessExec": false,
+          "allowedExecBinary": null
+        }
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.profile.plan refuses proxy without ports",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27\",\"operation\":\"fence.profile.plan\",\"payload\":{\"jobId\":\"invented-plan-bad\",\"workDir\":\"/INVENTED_ROOT/invented-work\",\"tool\":\"claude\",\"network\":\"proxy\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27",
+        "operation": "fence.profile.plan",
+        "outcome": "refused",
+        "reason": "rule-refused"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.create captures pre-job APFS snapshot",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27b\",\"operation\":\"fence.snapshots.create\",\"payload\":{\"jobId\":\"invented-job-live\",\"workDir\":\"/INVENTED_ROOT/invented-live-work\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27b",
+        "operation": "fence.snapshots.create",
+        "outcome": "ok",
+        "snapshot": {
+          "jobId": "invented-job-live",
+          "workDir": "/INVENTED_ROOT/invented-live-work",
+          "createdAt": "2026-01-10T12:00:22.000Z",
+          "expiresAt": "2026-02-09T12:00:22.000Z",
+          "status": "active",
+          "cloneMethod": "apfs-clone",
+          "backupExcluded": true,
+          "fileCount": 1,
+          "gitMarker": null,
+          "completedAt": null,
+          "undoneAt": null
+        }
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.create refuses overlapping active job with workspace-busy",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27b2\",\"operation\":\"fence.snapshots.create\",\"payload\":{\"jobId\":\"invented-job-overlap\",\"workDir\":\"/INVENTED_ROOT/invented-live-work\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27b2",
+        "operation": "fence.snapshots.create",
+        "outcome": "refused",
+        "reason": "workspace-busy"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.undo refuses while job is still active with workspace-busy",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27b3\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-live\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27b3",
+        "operation": "fence.snapshots.undo",
+        "outcome": "refused",
+        "reason": "workspace-busy"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.finish records post-job inventory",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27c\",\"operation\":\"fence.snapshots.finish\",\"payload\":{\"jobId\":\"invented-job-live\",\"status\":\"completed\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27c",
+        "operation": "fence.snapshots.finish",
+        "outcome": "ok",
+        "jobId": "invented-job-live",
+        "status": "completed",
+        "completedAt": "2026-01-10T12:00:25.000Z",
+        "changedDuringJob": 0
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.create for killed worker",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27d\",\"operation\":\"fence.snapshots.create\",\"payload\":{\"jobId\":\"invented-job-killed\",\"workDir\":\"/INVENTED_ROOT/invented-killed-work\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27d",
+        "operation": "fence.snapshots.create",
+        "outcome": "ok",
+        "snapshot": {
+          "jobId": "invented-job-killed",
+          "workDir": "/INVENTED_ROOT/invented-killed-work",
+          "createdAt": "2026-01-10T12:00:26.000Z",
+          "expiresAt": "2026-02-09T12:00:26.000Z",
+          "status": "active",
+          "cloneMethod": "apfs-clone",
+          "backupExcluded": true,
+          "fileCount": 1,
+          "gitMarker": null,
+          "completedAt": null,
+          "undoneAt": null
+        }
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.finish marks killed worker interrupted",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27e\",\"operation\":\"fence.snapshots.finish\",\"payload\":{\"jobId\":\"invented-job-killed\",\"status\":\"interrupted\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27e",
+        "operation": "fence.snapshots.finish",
+        "outcome": "ok",
+        "jobId": "invented-job-killed",
+        "status": "interrupted",
+        "completedAt": "2026-01-10T12:00:27.000Z",
+        "changedDuringJob": null
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect reports jobInterrupted for killed worker",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-27f\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-killed\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-27f",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-killed",
+        "status": "interrupted",
+        "isActive": false,
+        "jobInterrupted": true,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "6e758286e83fb1341de5b394678b4bb80677f356af231609774962df86b1a6c4",
+        "conflicts": [],
+        "changesToRevert": [],
+        "changesToRevertCount": 0,
+        "warning": "Undo paused for job \"invented-job-killed\": this job was interrupted before it finished, so edits you made after it stopped cannot be separated automatically. Confirm overwrite to restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.list returns seeded and created snapshots",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-28\",\"operation\":\"fence.snapshots.list\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-28",
+        "operation": "fence.snapshots.list",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "snapshots": [
+          {
+            "jobId": "invented-job-killed",
+            "workDir": "/INVENTED_ROOT/invented-killed-work",
+            "createdAt": "2026-01-10T12:00:26.000Z",
+            "expiresAt": "2026-02-09T12:00:26.000Z",
+            "status": "interrupted",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-10T12:00:27.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-live",
+            "workDir": "/INVENTED_ROOT/invented-live-work",
+            "createdAt": "2026-01-10T12:00:22.000Z",
+            "expiresAt": "2026-02-09T12:00:22.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-10T12:00:25.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-crashed",
+            "workDir": "/INVENTED_ROOT/invented-crashed-work",
+            "createdAt": "2026-01-09T11:00:00.000Z",
+            "expiresAt": "2026-02-08T11:00:00.000Z",
+            "status": "interrupted",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-09T11:02:00.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-1",
+            "workDir": "/INVENTED_ROOT/invented-work",
+            "createdAt": "2026-01-09T10:00:00.000Z",
+            "expiresAt": "2026-02-08T10:00:00.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 2,
+            "gitMarker": null,
+            "completedAt": "2026-01-09T10:05:00.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-old",
+            "workDir": "/INVENTED_ROOT/invented-work",
+            "createdAt": "2025-12-01T10:00:00.000Z",
+            "expiresAt": "2025-12-31T10:00:00.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 2,
+            "gitMarker": null,
+            "completedAt": "2025-12-01T10:05:00.000Z",
+            "undoneAt": null
+          }
+        ],
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.list pages with limit and emits nextCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-28a1\",\"operation\":\"fence.snapshots.list\",\"payload\":{\"limit\":2}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-28a1",
+        "operation": "fence.snapshots.list",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "snapshots": [
+          {
+            "jobId": "invented-job-killed",
+            "workDir": "/INVENTED_ROOT/invented-killed-work",
+            "createdAt": "2026-01-10T12:00:26.000Z",
+            "expiresAt": "2026-02-09T12:00:26.000Z",
+            "status": "interrupted",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-10T12:00:27.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-live",
+            "workDir": "/INVENTED_ROOT/invented-live-work",
+            "createdAt": "2026-01-10T12:00:22.000Z",
+            "expiresAt": "2026-02-09T12:00:22.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-10T12:00:25.000Z",
+            "undoneAt": null
+          }
+        ],
+        "truncated": true,
+        "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTAxLTEwVDEyOjAwOjIyLjAwMFoiLCJqb2JJZCI6ImludmVudGVkLWpvYi1saXZlIn0"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.list continues with afterCursor",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-28a2\",\"operation\":\"fence.snapshots.list\",\"payload\":{\"limit\":2,\"afterCursor\":\"eyJjcmVhdGVkQXQiOiIyMDI2LTAxLTEwVDEyOjAwOjIyLjAwMFoiLCJqb2JJZCI6ImludmVudGVkLWpvYi1saXZlIn0\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-28a2",
+        "operation": "fence.snapshots.list",
+        "outcome": "ok",
+        "status": "ready",
+        "emptyMessage": null,
+        "snapshots": [
+          {
+            "jobId": "invented-job-crashed",
+            "workDir": "/INVENTED_ROOT/invented-crashed-work",
+            "createdAt": "2026-01-09T11:00:00.000Z",
+            "expiresAt": "2026-02-08T11:00:00.000Z",
+            "status": "interrupted",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 1,
+            "gitMarker": null,
+            "completedAt": "2026-01-09T11:02:00.000Z",
+            "undoneAt": null
+          },
+          {
+            "jobId": "invented-job-1",
+            "workDir": "/INVENTED_ROOT/invented-work",
+            "createdAt": "2026-01-09T10:00:00.000Z",
+            "expiresAt": "2026-02-08T10:00:00.000Z",
+            "status": "completed",
+            "cloneMethod": "apfs-clone",
+            "backupExcluded": true,
+            "fileCount": 2,
+            "gitMarker": null,
+            "completedAt": "2026-01-09T10:05:00.000Z",
+            "undoneAt": null
+          }
+        ],
+        "truncated": true,
+        "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTAxLTA5VDEwOjAwOjAwLjAwMFoiLCJqb2JJZCI6ImludmVudGVkLWpvYi0xIn0"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect refuses unknown jobId",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-28b\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-missing\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-28b",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "refused",
+        "reason": "snapshot-not-found"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect reports post-job conflict and conflictStateHash",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-29\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-1\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-29",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "status": "completed",
+        "isActive": false,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflicts": [
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevert": [
+          {
+            "path": "extra.txt",
+            "change": "modified"
+          },
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevertCount": 2,
+        "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect pages with limit and emits nextAfterPath",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-29a\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-1\",\"limit\":1}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-29a",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "status": "completed",
+        "isActive": false,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflicts": [],
+        "changesToRevert": [
+          {
+            "path": "extra.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevertCount": 2,
+        "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
+        "truncated": true,
+        "nextAfterPath": "extra.txt"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect continues with afterPath and expectedConflictStateHash",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-29b\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-1\",\"limit\":1,\"afterPath\":\"extra.txt\",\"expectedConflictStateHash\":\"b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-29b",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "status": "completed",
+        "isActive": false,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflicts": [
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevert": [
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevertCount": 2,
+        "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.undo refuses without conflict confirmation",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-30\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-1\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-30",
+        "operation": "fence.snapshots.undo",
+        "outcome": "refused",
+        "reason": "undo-conflict",
+        "jobId": "invented-job-1",
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflictStateChanged": false,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "conflicts": [
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "warning": "Undo paused for job \"invented-job-1\": 1 file(s) changed after the job ended (notes.txt (modified)). Confirm overwrite to discard those later edits and restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.undo refuses stale expectedConflictStateHash",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-30b\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-1\",\"confirmConflictOverwrite\":true,\"expectedConflictStateHash\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-30b",
+        "operation": "fence.snapshots.undo",
+        "outcome": "refused",
+        "reason": "undo-conflict",
+        "jobId": "invented-job-1",
+        "conflictStateHash": "b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c",
+        "conflictStateChanged": true,
+        "jobInterrupted": false,
+        "undoInterrupted": false,
+        "conflicts": [
+          {
+            "path": "notes.txt",
+            "change": "modified"
+          }
+        ],
+        "warning": "Undo paused for job \"invented-job-1\": files in this project changed while the confirmation warning was open. Review the updated file state and confirm again to restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.undo restores byte-for-byte with matching conflictStateHash",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-31\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-1\",\"confirmConflictOverwrite\":true,\"expectedConflictStateHash\":\"b77af446bf0011167ed6d75b3028dfd39bf54a84c0e0f406983f8b87433f031c\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-31",
+        "operation": "fence.snapshots.undo",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "restoredCount": 2,
+        "removedCount": 0,
+        "verifiedByteForByte": true,
+        "recoveredFromInterruptedUndo": false,
+        "undoneAt": "2026-01-10T12:00:30.000Z"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.inspect reports changesToRevert for interrupted job with edited file",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-31a\",\"operation\":\"fence.snapshots.inspect\",\"payload\":{\"jobId\":\"invented-job-crashed\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-31a",
+        "operation": "fence.snapshots.inspect",
+        "outcome": "ok",
+        "jobId": "invented-job-crashed",
+        "status": "interrupted",
+        "isActive": false,
+        "jobInterrupted": true,
+        "undoInterrupted": false,
+        "hasConflicts": true,
+        "conflictStateHash": "4d928d584a7ebfbadff4db0668f4932ac13159a9b814e8dfb67f9ed4f05dd142",
+        "conflicts": [],
+        "changesToRevert": [
+          {
+            "path": "draft.txt",
+            "change": "modified"
+          }
+        ],
+        "changesToRevertCount": 1,
+        "warning": "Undo paused for job \"invented-job-crashed\": this job was interrupted before it finished, so edits you made after it stopped cannot be separated automatically. Confirm overwrite to restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.undo refuses interrupted job without conflict confirmation",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-31b\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-crashed\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-31b",
+        "operation": "fence.snapshots.undo",
+        "outcome": "refused",
+        "reason": "undo-conflict",
+        "jobId": "invented-job-crashed",
+        "conflictStateHash": "4d928d584a7ebfbadff4db0668f4932ac13159a9b814e8dfb67f9ed4f05dd142",
+        "conflictStateChanged": false,
+        "jobInterrupted": true,
+        "undoInterrupted": false,
+        "conflicts": [],
+        "warning": "Undo paused for job \"invented-job-crashed\": this job was interrupted before it finished, so edits you made after it stopped cannot be separated automatically. Confirm overwrite to restore the pre-job snapshot.",
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.undo restores interrupted job with matching conflictStateHash",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-31c\",\"operation\":\"fence.snapshots.undo\",\"payload\":{\"jobId\":\"invented-job-crashed\",\"confirmConflictOverwrite\":true,\"expectedConflictStateHash\":\"4d928d584a7ebfbadff4db0668f4932ac13159a9b814e8dfb67f9ed4f05dd142\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-31c",
+        "operation": "fence.snapshots.undo",
+        "outcome": "ok",
+        "jobId": "invented-job-crashed",
+        "restoredCount": 1,
+        "removedCount": 0,
+        "verifiedByteForByte": true,
+        "recoveredFromInterruptedUndo": false,
+        "undoneAt": "2026-01-10T12:00:32.000Z"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.snapshots.prune removes >30-day expired snapshot",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-32\",\"operation\":\"fence.snapshots.prune\",\"payload\":{\"retentionDays\":30}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-32",
+        "operation": "fence.snapshots.prune",
+        "outcome": "ok",
+        "removed": [
+          "invented-job-old"
+        ],
+        "removedCount": 1,
+        "kept": 4,
+        "truncated": false
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.keys.toggle refuses secret-shaped key name",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-33\",\"operation\":\"fence.keys.toggle\",\"payload\":{\"jobId\":\"invented-job-1\",\"keyName\":\"pk_test_INVENTED0123456789\",\"enabled\":true}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-33",
+        "operation": "fence.keys.toggle",
+        "outcome": "refused",
+        "reason": "invalid-payload"
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.keys.toggle enables STRIPE_KEY",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-34\",\"operation\":\"fence.keys.toggle\",\"payload\":{\"jobId\":\"invented-job-1\",\"keyName\":\"STRIPE_KEY\",\"enabled\":true}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-34",
+        "operation": "fence.keys.toggle",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "keyName": "STRIPE_KEY",
+        "enabled": true
+      },
+      "expectExit": false
+    },
+    {
+      "name": "fence.keys.list reads toggled key names",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-35\",\"operation\":\"fence.keys.list\",\"payload\":{\"jobId\":\"invented-job-1\"}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-35",
+        "operation": "fence.keys.list",
+        "outcome": "ok",
+        "jobId": "invented-job-1",
+        "keys": [
+          {
+            "keyName": "STRIPE_KEY",
+            "enabled": true
+          }
+        ]
+      },
+      "expectExit": false
+    },
+    {
+      "name": "bye exits cleanly",
+      "target": "sample",
+      "send": "{\"v\":3,\"requestId\":\"v3-36\",\"operation\":\"bye\",\"payload\":{}}",
+      "expect": {
+        "v": 3,
+        "requestId": "v3-36",
+        "operation": "bye",
+        "outcome": "ok"
+      },
+      "expectExit": true
+    }
+  ]
+}

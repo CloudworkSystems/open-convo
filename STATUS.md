@@ -83,13 +83,27 @@ chats only). Scope:
   trial passed on December 3 and 5
   ([results](docs/plans/engine-join-owner-trial.md)). Plan:
   [docs/plans/engine-join-runs.md](docs/plans/engine-join-runs.md).
-- Engine join, slice 3 (one shared memory): plan, Contract v2, and 48 pinned
-  shared test vectors merged (#353; engine slices 3.1 to 3.3 are merged in
-  CONVO-CORE). PR 2a adds the Contract v2 Swift client, settings guards, and
-  48-vector tests in `EngineHelperClient` (inactive; `CODEOWNERS`-protected
-  supervisor/spawner/wiring waits on #338). Plan:
+- Engine join, slice 3 (one shared memory): built. True Convo Test starts the
+  Contract v2 engine helper against an isolated invented test safe and opens the
+  native AppKit Memory window (#353, #354, #355, #358, #359; engine slices 3.1
+  to 3.3 are merged in CONVO-CORE); the real app is unchanged. The owner's trial
+  passed all 11 checks on December 6 and 7, 2026
+  ([results](docs/plans/engine-join-memory-owner-trial.md)). Plan:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
+- Engine join, slice 4 (one front door — fenced agents and unified Decision
+  Inbox): built in True Convo Test only (the real app is unchanged). Engine
+  phases A1 to A6 are merged in CONVO-CORE (`e3ab6b6`); app-side PRs 1 to 4
+  are wired (#361 plan, Contract v3, 64 pinned shared vectors and 4 Seatbelt
+  SBPL parity vectors; #362 Contract v3 Swift client and isolated settings
+  guards; #363 native AppKit Decision Inbox and Fence Inspector; #364
+  consolidated `CODEOWNERS` supervisor, Swift SBPL verifier, Mach-O Homebrew
+  dylib resolver, dead-PID/PGID crash recovery, spend gate, and `EngineJoin`
+  wiring; PR 4 switches on the native **Decisions…** button and live Decision
+  Inbox bridge in True Convo Test only). Waiting on the owner's trial against
+  an isolated invented workspace and local mock vendor server. Plan:
+  [docs/plans/engine-join-fence.md](docs/plans/engine-join-fence.md),
+  contract: [docs/engine-helper-contract-v3.md](docs/engine-helper-contract-v3.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 

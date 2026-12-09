@@ -134,6 +134,173 @@ struct EngineHelperDeskControlsTests {
         await controls.shutDown()
         #expect(controls.state == .notFound(path: "/invented/no/node"))
     }
+
+    @Test("Memory error mapping translates vault-busy, refusal reasons, notSet, and v2 version mismatch")
+    func memoryErrorMappingAndExpectedVersion() {
+        typealias C = EngineHelperDeskControls
+        #expect(C.memoryError(EngineHelperError.refused("memory-not-set"), status: .running(version: "1.0.0"), expectedVersion: 1) == .notSet)
+        #expect(C.memoryError(EngineHelperError.refused("vault-missing"), status: .running(version: "2.0.0"), expectedVersion: 2) == .vaultMissing)
+        #expect(C.memoryError(EngineHelperError.refused("vault-locked"), status: .running(version: "2.0.0"), expectedVersion: 2) == .vaultLocked)
+        #expect(C.memoryError(EngineHelperError.refused("vault-unreadable"), status: .running(version: "2.0.0"), expectedVersion: 2) == .vaultUnreadable)
+        #expect(C.memoryError(EngineHelperError.refused("revision-conflict"), status: .running(version: "2.0.0"), expectedVersion: 2) == .revisionConflict)
+        #expect(C.memoryError(EngineHelperError.refused("vault-busy"), status: .running(version: "2.0.0"), expectedVersion: 2) == .revisionConflict)
+        #expect(C.memoryError(EngineHelperError.refused("proposal-not-found"), status: .running(version: "2.0.0"), expectedVersion: 2) == .proposalNotFound)
+        #expect(C.memoryError(EngineHelperError.refused("memory-not-found"), status: .running(version: "2.0.0"), expectedVersion: 2) == .memoryNotFound)
+        #expect(C.memoryError(EngineHelperError.refused("sensitive-requires-save"), status: .running(version: "2.0.0"), expectedVersion: 2) == .sensitiveRequiresSave)
+        #expect(C.memoryError(EngineHelperError.refused("rule-refused"), status: .running(version: "2.0.0"), expectedVersion: 2) == .ruleRefused)
+        #expect(C.memoryError(EngineHelperError.refused("invalid-payload"), status: .running(version: "2.0.0"), expectedVersion: 2) == .couldNotAnswer)
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .notSet, expectedVersion: 1) == .notSet)
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.refusedRealVault), expectedVersion: 1) == .settingsRefused(.realVault))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.refusedRealMemoryDb), expectedVersion: 1) == .settingsRefused(.realMemoryDb))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.refusedRealKeychain), expectedVersion: 1) == .settingsRefused(.realKeychain))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .memoryRefused(.invalidPath), expectedVersion: 1) == .settingsRefused(.invalidPath))
+        #expect(C.memoryError(EngineHelperError.notRunning, status: .versionMismatch(seen: 1), expectedVersion: 2) == .versionMismatch(seen: 1, expected: 2))
+        #expect(C.memoryError(EngineHelperError.stopped, status: .stopped, expectedVersion: 2) == .engineNotRunning)
+        #expect(C.state(.versionMismatch(seen: 1), expectedVersion: 2) == .versionMismatch(seen: 1, expected: 2))
+        #expect(C.state(.memoryRefused(.refusedRealVault)) == .memorySettingsRefused(.realVault))
+        #expect(C.state(.memoryRefused(.refusedRealMemoryDb)) == .memorySettingsRefused(.realMemoryDb))
+        #expect(C.state(.memoryRefused(.refusedRealKeychain)) == .memorySettingsRefused(.realKeychain))
+        #expect(C.state(.memoryRefused(.invalidPath)) == .memorySettingsRefused(.invalidPath))
+    }
+
+    @Test("Memory settings refusal propagates from EngineHelperConnection through DeskControls to Memory overview")
+    func memorySettingsRefusalEndToEnd() async {
+        let settings = EngineHelperSettings(
+            nodePath: "/bin/sh",
+            helperPath: "/invented/helper.js",
+            logbookPath: "/invented/test/trace.db",
+            memory: EngineHelperMemorySettings(
+                vaultDir: "/invented/real/memory-vault",
+                memoryDbPath: "/invented/test/memory.db",
+                keysMode: .testKeychain
+            )
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: "/invented/supervisor",
+            workParent: FileManager.default.temporaryDirectory,
+            timeout: .seconds(1),
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db"
+        )
+        let controls = EngineHelperDeskControls(connection: conn)
+        await controls.start()
+        #expect(controls.state == .memorySettingsRefused(.realVault))
+        #expect(await controls.overview() == .failure(.settingsRefused(.realVault)))
+        await controls.shutDown()
+        #expect(controls.state == .memorySettingsRefused(.realVault))
+    }
+
+    @Test("Decision Inbox error mapping preserves undoConflict details, refusal reasons, and connection states")
+    func decisionErrorMappingAndCardConversion() throws {
+        typealias C = EngineHelperDeskControls
+        let hash = String(repeating: "a", count: 64)
+        let conflictJSON = Data("""
+        {
+          "jobId": "job-42",
+          "conflictStateHash": "\(hash)",
+          "conflictStateChanged": true,
+          "jobInterrupted": true,
+          "undoInterrupted": false,
+          "conflicts": [{"path": "notes.md", "change": "modified"}],
+          "warning": "Files changed while reviewing.",
+          "truncated": false
+        }
+        """.utf8)
+        let conflict = try JSONDecoder().decode(EngineHelperUndoConflictDetails.self, from: conflictJSON)
+        #expect(
+            C.decisionError(EngineHelperV3Error.undoConflict(conflict), status: .running(version: "0.3.0"), expectedVersion: 3)
+            == .undoConflict(DeskFenceUndoConflict(
+                jobId: "job-42",
+                conflictStateHash: hash,
+                conflictStateChanged: true,
+                jobInterrupted: true,
+                undoInterrupted: false,
+                conflicts: [DeskFenceFileChange(path: "notes.md", change: "modified")],
+                warning: "Files changed while reviewing.",
+                truncated: false
+            ))
+        )
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("fence-not-set")), status: .running(version: "0.2.0"), expectedVersion: 2) == .notSetUp)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("decisions-busy")), status: .running(version: "0.3.0"), expectedVersion: 3) == .decisionsBusy)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("decisions-unreadable")), status: .running(version: "0.3.0"), expectedVersion: 3) == .decisionsUnreadable)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("decision-not-found")), status: .running(version: "0.3.0"), expectedVersion: 3) == .decisionNotFound)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("decision-conflict")), status: .running(version: "0.3.0"), expectedVersion: 3) == .decisionConflict)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("snapshots-unreadable")), status: .running(version: "0.3.0"), expectedVersion: 3) == .snapshotsUnreadable)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("snapshot-not-found")), status: .running(version: "0.3.0"), expectedVersion: 3) == .snapshotNotFound)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("workspace-busy")), status: .running(version: "0.3.0"), expectedVersion: 3) == .workspaceBusy)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("rule-refused")), status: .running(version: "0.3.0"), expectedVersion: 3) == .ruleRefused)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.refused("unknown-field")), status: .running(version: "0.3.0"), expectedVersion: 3) == .couldNotAnswer)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.notRunning), status: .notSet, expectedVersion: 1) == .notSetUp)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.notRunning), status: .fenceRefused(.refusedRealTcaPath), expectedVersion: 3) == .notSetUp)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.notRunning), status: .versionMismatch(seen: 2), expectedVersion: 3) == .versionMismatch(expected: 3, seen: 2))
+        #expect(C.decisionError(EngineHelperV3Error.helper(.notRunning), status: .stopped, expectedVersion: 3) == .engineStopped)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.stopped), status: .running(version: "0.3.0"), expectedVersion: 3) == .engineStopped)
+        #expect(C.decisionError(EngineHelperV3Error.helper(.notRunning), status: .notFound(path: "/invented/node"), expectedVersion: 3) == .engineNotConnected)
+
+        let cardJSON = Data("""
+        {
+          "decisionId": "dec-1",
+          "actionId": "fence.upload:job-1",
+          "kind": "upload",
+          "fenceKind": "upload",
+          "actionTarget": "POST mock-vendor.example.invalid:8443/upload",
+          "digest": "\(hash)",
+          "description": "Upload summary to mock vendor",
+          "askedAt": "2026-12-09T00:00:00Z",
+          "state": "pending"
+        }
+        """.utf8)
+        let wireCard = try JSONDecoder().decode(EngineHelperDecisionCard.self, from: cardJSON)
+        let deskCard = C.decisionCard(wireCard)
+        #expect(deskCard.decisionId == "dec-1")
+        #expect(deskCard.fenceKind == .upload)
+        #expect(deskCard.actionTarget == "POST mock-vendor.example.invalid:8443/upload")
+        #expect(C.storeStatus(.ready) == .ready)
+        #expect(C.storeStatus(.missing) == .missing)
+        #expect(C.storeStatus(.unreadable) == .unreadable)
+    }
+
+    @Test("Fence settings refusal propagates from EngineHelperConnection through DeskControls to Decision Inbox")
+    func fenceSettingsRefusalEndToEnd() async {
+        let fakeHome = "/invented/home"
+        let settings = EngineHelperSettings(
+            nodePath: "/bin/sh",
+            helperPath: "/invented/helper.js",
+            logbookPath: "/invented/test/trace.db",
+            memory: EngineHelperMemorySettings(
+                vaultDir: "/invented/test/vault",
+                memoryDbPath: "/invented/test/memory.db",
+                keysMode: .testKeychain
+            ),
+            fence: EngineHelperFenceSettings(
+                decisionsDir: "\(fakeHome)/.tca/decisions",
+                decisionsStorePath: "/invented/test/store/ledger.json",
+                snapshotsDir: "/invented/test/snapshots",
+                keysMode: .testKeychain
+            )
+        )
+        let conn = EngineHelperConnection(
+            settings: settings,
+            supervisorPath: "/invented/supervisor",
+            workParent: FileManager.default.temporaryDirectory,
+            timeout: .seconds(1),
+            realLogbook: "/invented/real/trace.db",
+            realVaultDir: "/invented/real/memory-vault",
+            realMemoryDbPath: "/invented/real/memory.db",
+            home: fakeHome
+        )
+        let controls = EngineHelperDeskControls(connection: conn)
+        await controls.start()
+        if case .fenceSettingsRefused = controls.state {
+            // expected
+        } else {
+            Issue.record("expected fenceSettingsRefused state, got \(controls.state)")
+        }
+        #expect(await controls.decisionsInbox(afterCursor: nil) == .failure(.notSetUp))
+        await controls.shutDown()
+    }
 }
 
 final class SettingsBox: @unchecked Sendable {

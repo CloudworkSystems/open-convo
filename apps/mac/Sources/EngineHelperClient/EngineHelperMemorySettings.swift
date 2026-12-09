@@ -127,40 +127,53 @@ public struct EngineHelperMemorySettings: Equatable, Sendable {
     }
 
     /// Returns `nil` when Contract v2 memory mode is safe to start; otherwise the refusal reason.
+    /// Any configured non-empty path or real-keychain mode is validated before returning `.notSet`
+    /// so a half-configured real vault, real `memory.db`, or real Keychain is refused outright
+    /// rather than silently falling back to Contract v1.
     public func refusal(allowRealKeychain: Bool = false,
                         realVaultDir: String = EngineHelperMemorySettings.realVaultDir,
                         realMemoryDbPath: String = EngineHelperMemorySettings.realMemoryDbPath) -> EngineHelperMemorySettingsRefusal? {
-        let trimmedVault = vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedDb = memoryDbPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedVault.isEmpty || trimmedDb.isEmpty {
-            return .notSet
-        }
         if !allowRealKeychain && keysMode == .keychain {
             return .refusedRealKeychain
         }
+        let trimmedVault = vaultDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDb = memoryDbPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedVault.isEmpty && trimmedDb.isEmpty {
+            return .notSet
+        }
         // Fail closed if real reference paths cannot be canonicalized.
         guard let resolvedRealVault = Self.resolveCanonical(realVaultDir),
-              let resolvedRealDb = Self.resolveCanonical(realMemoryDbPath),
-              let resolvedVault = Self.resolveCanonical(trimmedVault),
-              let resolvedDb = Self.resolveCanonical(trimmedDb) else {
+              let resolvedRealDb = Self.resolveCanonical(realMemoryDbPath) else {
             return .invalidPath
-        }
-        if Self.isSameOrInside(resolvedVault, directory: resolvedRealVault)
-            || Self.isSameOrInside(resolvedDb, directory: resolvedRealVault) {
-            return .refusedRealVault
         }
         let realDbNorm = Self.normalizeForComparison(resolvedRealDb)
-        if Self.normalizeForComparison(resolvedDb) == realDbNorm
-            || Self.normalizeForComparison(resolvedVault) == realDbNorm {
-            return .refusedRealMemoryDb
+
+        func checkConfiguredPath(raw: String, trimmed: String) -> EngineHelperMemorySettingsRefusal? {
+            guard let resolved = Self.resolveCanonical(trimmed) else {
+                return .invalidPath
+            }
+            if Self.isSameOrInside(resolved, directory: resolvedRealVault) {
+                return .refusedRealVault
+            }
+            if Self.normalizeForComparison(resolved) == realDbNorm {
+                return .refusedRealMemoryDb
+            }
+            // Validate raw (untrimmed) strings against the supervisor launch rule so any
+            // path accepted here is guaranteed to pass EngineHelperCommandLineRule verbatim.
+            guard raw == trimmed, EngineHelperCommandLineRule.isValidPath(raw) else {
+                return .invalidPath
+            }
+            return nil
         }
-        // Validate raw (untrimmed) strings against the supervisor launch rule so any
-        // path accepted here is guaranteed to pass EngineHelperCommandLineRule verbatim.
-        guard vaultDir == trimmedVault,
-              memoryDbPath == trimmedDb,
-              EngineHelperCommandLineRule.isValidPath(vaultDir),
-              EngineHelperCommandLineRule.isValidPath(memoryDbPath) else {
-            return .invalidPath
+
+        if !trimmedVault.isEmpty, let refusal = checkConfiguredPath(raw: vaultDir, trimmed: trimmedVault) {
+            return refusal
+        }
+        if !trimmedDb.isEmpty, let refusal = checkConfiguredPath(raw: memoryDbPath, trimmed: trimmedDb) {
+            return refusal
+        }
+        if trimmedVault.isEmpty || trimmedDb.isEmpty {
+            return .notSet
         }
         return nil
     }

@@ -1,6 +1,6 @@
 # Engine Join, Slice 3: One Shared Memory
 
-Status: Draft (Dec 5, 2026): proposed, not approved.
+Status: Built (Dec 7, 2026): all PRs merged (#353, #354, #355, #358, #359) and all 11 owner trial checks passed on True Convo Test built from `main` at `f2476ae` ([results](engine-join-memory-owner-trial.md)).
 
 Builder: an Antigravity building session from the owner's CONVO-CORE project
 (`cloudwork-agents[bot]` through `packages/push-gate`), starting code pull

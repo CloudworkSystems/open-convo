@@ -9,11 +9,23 @@ import Foundation
 // module knows nothing of the helper's modules: the line sees plain values,
 // and the owner behind it (`EngineHelperDeskControls`) decides everything.
 
+/// Why True Convo Test refused the configured memory settings before starting the helper.
+public enum DeskEngineMemorySettingsRefusal: Equatable, Sendable {
+    case invalidPath
+    case realVault
+    case realMemoryDb
+    case realKeychain
+}
+
 /// The engine helper as the window shows it (the plan's "When It Goes Wrong").
 public enum DeskEngineState: Equatable, Sendable {
     case notStarted
     /// The test logbook setting is empty or names the engine's real logbook.
     case notSet
+    /// Memory settings name the real vault, real memory database, real Keychain, or an invalid path.
+    case memorySettingsRefused(DeskEngineMemorySettingsRefusal)
+    /// Safety fence settings name real `~/.tca/*`, a symlink/overlap, cloud-synced snapshots, or real Keychain.
+    case fenceSettingsRefused(String)
     /// Node or the helper isn't at the path set.
     case notFound(path: String)
     case starting
@@ -45,6 +57,8 @@ public enum DeskEngineStatusWording {
         switch state {
         case .notStarted: return "Engine: not started"
         case .notSet: return "Engine: not started, set a test logbook"
+        case .memorySettingsRefused: return "Engine: not started, check test memory settings"
+        case .fenceSettingsRefused: return "Engine: not started, check test safety fence settings"
         case .notFound(let path): return "Engine: not found (tried \(path))"
         case .starting: return "Engine: starting"
         case .running(let version): return "Engine: running (\(version))"
@@ -60,6 +74,10 @@ public enum DeskEngineStatusWording {
         case .notStarted, .starting, .running: return nil
         case .notSet:
             return "Set a logbook of invented jobs in True Convo Test's settings. The engine's real logbook is never read here."
+        case .memorySettingsRefused(let reason):
+            return "\(DeskEngineMemoryWording.settingsRefused(reason)) Update True Convo Test's settings, then press Retry."
+        case .fenceSettingsRefused(let reasonText):
+            return "\(reasonText) Update True Convo Test's settings, then press Retry."
         case .notFound: return "Check the Node and engine helper paths in True Convo Test's settings, then press Retry."
         case .versionMismatch: return "Update the engine or this app so both use the same version. Nothing was asked of the engine."
         case .stopped: return "The engine stopped or stopped answering, and it was closed. Press Retry to start it again."
@@ -69,7 +87,7 @@ public enum DeskEngineStatusWording {
     /// Retry is offered only where a new start could help.
     public static func offersRetry(_ state: DeskEngineState) -> Bool {
         switch state {
-        case .notStarted, .notFound, .stopped, .notSet, .versionMismatch: return true
+        case .notStarted, .notFound, .stopped, .notSet, .memorySettingsRefused, .fenceSettingsRefused, .versionMismatch: return true
         case .starting, .running: return false
         }
     }

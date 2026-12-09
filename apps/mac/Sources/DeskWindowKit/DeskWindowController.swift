@@ -262,18 +262,34 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     let engineRuns: DeskEngineRunsProviding?
     let engineRunsButton = NSButton(title: DeskEngineRunsWording.openButton, target: nil, action: nil)
     private(set) var engineRunsWindow: DeskEngineRunsWindowController?
+    /// The Memory screen (Join Slice 3, PR 4), only with `engineMemory`: a native
+    /// AppKit button on the status line in True Convo Test only.
+    let engineMemory: DeskEngineMemoryProviding?
+    let engineMemoryButton = NSButton(title: DeskEngineMemoryWording.openButton, target: nil, action: nil)
+    private(set) var engineMemoryWindow: DeskEngineMemoryWindowController?
+    /// The Decision Inbox & Fence Inspector (Join Slice 4, PR 4), only with
+    /// `engineDecisions` in True Convo Test: a native AppKit button on the
+    /// status line that opens the out-of-band approval & 30-day Undo window
+    /// while the Desk is unlocked.
+    let engineDecisions: DeskDecisionInboxProviding?
+    let engineDecisionsButton = NSButton(title: DeskDecisionInboxWording.openButton, target: nil, action: nil)
+    private(set) var engineDecisionsWindow: DeskDecisionInboxWindowController?
     /// Formats a confirmation's time for the state line (local, short).
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
 
     public init(session: DeskSession, verifier: DeskUnlockVerifier, prompt: DeskUnsavedWorkPrompting? = nil,
                 log: @escaping DeskSession.Log = { _, _ in },
                 engineStatus: DeskEngineStatusControlling? = nil, engineRuns: DeskEngineRunsProviding? = nil,
+                engineMemory: DeskEngineMemoryProviding? = nil,
+                engineDecisions: DeskDecisionInboxProviding? = nil,
                 paidUsage: DeskPaidUsageControlling? = nil,
                 statement: DeskPaidUsageStatementPrompting? = nil, recoveryPrompt: DeskRecoveryKeyPrompting? = nil,
                 hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil) {
         self.engineStatus = engineStatus
-        // The Runs screen opens from the status line, so it needs one.
+        // The Runs, Memory, and Decisions screens open from the status line, so they need one.
         self.engineRuns = engineStatus == nil ? nil : engineRuns
+        self.engineMemory = engineStatus == nil ? nil : (engineMemory ?? (engineStatus as? DeskEngineMemoryProviding))
+        self.engineDecisions = engineStatus == nil ? nil : (engineDecisions ?? (engineStatus as? DeskDecisionInboxProviding))
         self.session = session
         self.recoveryPrompt = recoveryPrompt ?? SheetRecoveryKeyPrompt()
         self.verifier = verifier
@@ -641,6 +657,8 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         approvalStatement?.dismiss()
         paidUsage?.abandonPendingConfirmation()
         closeEngineRuns()
+        closeEngineMemory()
+        closeEngineDecisions()
         await session.close()
         closingNow = true
         window?.close()
@@ -846,6 +864,20 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
             engineRunsButton.setContentHuggingPriority(.required, for: .horizontal)
             views.append(engineRunsButton)
         }
+        if engineMemory != nil {
+            engineMemoryButton.target = self
+            engineMemoryButton.action = #selector(engineMemoryPressed(_:))
+            engineMemoryButton.bezelStyle = .rounded
+            engineMemoryButton.setContentHuggingPriority(.required, for: .horizontal)
+            views.append(engineMemoryButton)
+        }
+        if engineDecisions != nil {
+            engineDecisionsButton.target = self
+            engineDecisionsButton.action = #selector(engineDecisionsPressed(_:))
+            engineDecisionsButton.bezelStyle = .rounded
+            engineDecisionsButton.setContentHuggingPriority(.required, for: .horizontal)
+            views.append(engineDecisionsButton)
+        }
         let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -863,6 +895,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         engineStatusDetail.isHidden = detail == nil
         engineRetryButton.isHidden = !DeskEngineStatusWording.offersRetry(state)
         engineRetryButton.isEnabled = !engineStatus.isRetrying
+        engineDecisionsButton.isEnabled = (session.state == .open)
     }
 
     @objc func engineRunsPressed(_ sender: Any?) {
@@ -883,6 +916,48 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     func closeEngineRuns() {
         engineRunsWindow?.shutDown()
         engineRunsWindow = nil
+    }
+
+    @objc func engineMemoryPressed(_ sender: Any?) {
+        openEngineMemory()
+    }
+
+    /// Opens the Memory window (one per Desk window), or brings it forward.
+    @discardableResult
+    func openEngineMemory() -> DeskEngineMemoryWindowController? {
+        guard let engineMemory else { return nil }
+        let memory = engineMemoryWindow ?? DeskEngineMemoryWindowController(provider: engineMemory)
+        engineMemoryWindow = memory
+        memory.open()
+        return memory
+    }
+
+    /// The Desk window closing, or quit: the Memory window goes with it.
+    func closeEngineMemory() {
+        engineMemoryWindow?.shutDown()
+        engineMemoryWindow = nil
+    }
+
+    @objc func engineDecisionsPressed(_ sender: Any?) {
+        openEngineDecisions()
+    }
+
+    /// Opens the Decision Inbox & Fence Inspector window (one per Desk window),
+    /// or brings it forward. Only opens while the Desk is unlocked (`.open`) so
+    /// a locked Desk never exposes live permission approvals or Undo controls.
+    @discardableResult
+    func openEngineDecisions() -> DeskDecisionInboxWindowController? {
+        guard let engineDecisions, session.state == .open else { return nil }
+        let inbox = engineDecisionsWindow ?? DeskDecisionInboxWindowController(provider: engineDecisions)
+        engineDecisionsWindow = inbox
+        inbox.open()
+        return inbox
+    }
+
+    /// The Desk window locking, closing, or quitting: the Decision Inbox goes with it.
+    func closeEngineDecisions() {
+        engineDecisionsWindow?.shutDown()
+        engineDecisionsWindow = nil
     }
 
     @objc func engineRetryPressed(_ sender: Any?) {
@@ -967,11 +1042,13 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     func render() {
         let state = session.state
         if shownState == .open, state != .open {
-            // A Desk lock, close or quit: the statement is answered Cancel
-            // and a pending confirmation's result is discarded.
+            // A Desk lock, close or quit: the statement is answered Cancel,
+            // a pending confirmation's result is discarded, and any open
+            // Decision Inbox closes so approvals/Undo never stay over a locked Desk.
             statement?.dismiss()
             approvalStatement?.dismiss()
             paidUsage?.abandonPendingConfirmation()
+            closeEngineDecisions()
         }
         if let shownState, shownState != state {
             // A lock, close or other change ends any recovery dialog at once,

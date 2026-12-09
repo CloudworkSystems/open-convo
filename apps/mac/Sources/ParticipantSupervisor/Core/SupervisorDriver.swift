@@ -129,13 +129,25 @@ final class DarwinSupervisor: SupervisorSystem {
             return engine.exitCode   // 3: spawned nothing
         }
 
-        // Only the pinned command line (Claude Code's, or the engine helper's
-        // under the network block), from an empty private folder; anything
-        // else spawns nothing, whoever started this supervisor.
-        let pinned = CLICommandLineRule.isPinned(cliArguments)
+        // Only the pinned command line (Claude Code's, the engine helper's under
+        // the network block, or a fenced worker under verified Seatbelt SBPL);
+        // anything else spawns nothing, whoever started this supervisor.
+        let standardPinned = CLICommandLineRule.isPinned(cliArguments)
             || EngineHelperCommandLineRule.isPinned(binary: cliPath, arguments: cliArguments)
-        guard pinned, WorkingFolderRule.currentDirectoryIsPrivateEmpty(),
-              let pid = spawnCLI(path: cliPath, arguments: cliArguments) else {
+        let fencedPinned = !standardPinned
+            && FencedAgentCommandLineRule.isPinned(binary: cliPath, arguments: cliArguments)
+
+        let folderOK: Bool
+        if standardPinned {
+            folderOK = WorkingFolderRule.currentDirectoryIsPrivateEmpty()
+        } else if fencedPinned {
+            folderOK = FencedWorkingFolderRule.currentDirectoryIsOwnedProjectFolder()
+        } else {
+            folderOK = false
+        }
+
+        guard (standardPinned || fencedPinned), folderOK,
+              let pid = spawnCLI(path: cliPath, arguments: cliArguments, fenced: fencedPinned) else {
             engine.spawnFailed(now: monotonicMillis())
             return engine.exitCode
         }
@@ -347,7 +359,7 @@ final class DarwinSupervisor: SupervisorSystem {
     /// Spawns the CLI as the leader of a new group with only stdin, stdout and
     /// stderr, the environment rule applied again, every catchable signal at
     /// its default and nothing masked.
-    private func spawnCLI(path: String, arguments: [String]) -> pid_t? {
+    private func spawnCLI(path: String, arguments: [String], fenced: Bool = false) -> pid_t? {
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { return nil }
         defer { posix_spawnattr_destroy(&attributes) }
@@ -369,8 +381,11 @@ final class DarwinSupervisor: SupervisorSystem {
             guard posix_spawn_file_actions_addinherit_np(&actions, descriptor) == 0 else { return nil }
         }
 
+        let sanitizedEnv = fenced
+            ? FencedAgentEnvironmentRule.sanitizeSupervisorEnvironment(currentEnvironment())
+            : CLIEnvironmentRule.apply(to: currentEnvironment())
         let argv: [UnsafeMutablePointer<CChar>?] = ([path] + arguments).map { strdup($0) } + [nil]
-        let envp: [UnsafeMutablePointer<CChar>?] = CLIEnvironmentRule.apply(to: currentEnvironment()).map { strdup($0) } + [nil]
+        let envp: [UnsafeMutablePointer<CChar>?] = sanitizedEnv.map { strdup($0) } + [nil]
         defer {
             argv.forEach { free($0) }
             envp.forEach { free($0) }

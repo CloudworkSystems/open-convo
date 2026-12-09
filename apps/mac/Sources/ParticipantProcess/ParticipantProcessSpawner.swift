@@ -39,6 +39,20 @@ public struct ParticipantProcessLaunch: Sendable {
 /// participant launch, standard input stays open: the client writes one
 /// request line at a time (`SpawnedParticipant.writeInput`) and closes it
 /// with `closeInput`.
+/// Isolated Contract v2 memory arguments passed to `engine-helper` in True Convo Test
+/// (docs/plans/engine-join-memory.md). Nil means Contract v1 (Runs only).
+public struct EngineHelperMemoryLaunch: Equatable, Sendable {
+    public var vaultDir: String
+    public var memoryDbPath: String
+    public var keysMode: String
+
+    public init(vaultDir: String, memoryDbPath: String, keysMode: String = "test-keychain") {
+        self.vaultDir = vaultDir
+        self.memoryDbPath = memoryDbPath
+        self.keysMode = keysMode
+    }
+}
+
 public struct EngineHelperProcessLaunch: Sendable {
     /// The bundled supervisor (`ParticipantSupervisorLocation`).
     public var supervisorPath: String
@@ -48,6 +62,10 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var helperPath: String
     /// The test logbook, always passed: the helper's own default is never used.
     public var logbookPath: String
+    /// Optional Contract v2 memory paths + key mode; nil starts Contract v1.
+    public var memory: EngineHelperMemoryLaunch?
+    /// Optional Contract v3 fence paths + key mode; when set alongside `memory`, starts Contract v3.
+    public var fence: EngineHelperFenceLaunch?
     /// Owner trial only: the helper reads and never answers.
     public var stopAnswering: Bool
     /// `NAME=value` entries; the supervisor's environment rule applies.
@@ -56,11 +74,15 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var workingFolder: ParticipantWorkingFolder
 
     public init(supervisorPath: String, nodePath: String, helperPath: String, logbookPath: String,
+                memory: EngineHelperMemoryLaunch? = nil,
+                fence: EngineHelperFenceLaunch? = nil,
                 stopAnswering: Bool = false, environment: [String], workingFolder: ParticipantWorkingFolder) {
         self.supervisorPath = supervisorPath
         self.nodePath = nodePath
         self.helperPath = helperPath
         self.logbookPath = logbookPath
+        self.memory = memory
+        self.fence = fence
         self.stopAnswering = stopAnswering
         self.environment = environment
         self.workingFolder = workingFolder
@@ -70,8 +92,22 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var binary: String { NetworkBlockRule.toolPath }
     /// Exactly what the supervisor is asked to run after the binary path.
     public var arguments: [String] {
-        EngineHelperCommandLineRule.arguments(nodePath: nodePath, helperPath: helperPath,
-                                              logbookPath: logbookPath, stopAnswering: stopAnswering)
+        if let memory, let fence {
+            return EngineHelperCommandLineRule.argumentsV3(
+                nodePath: nodePath, helperPath: helperPath, logbookPath: logbookPath,
+                vaultDir: memory.vaultDir, memoryDbPath: memory.memoryDbPath,
+                decisionsDir: fence.decisionsDir, decisionsStorePath: fence.decisionsStorePath,
+                snapshotsDir: fence.snapshotsDir, keysMode: fence.keysMode,
+                stopAnswering: stopAnswering)
+        }
+        if let memory {
+            return EngineHelperCommandLineRule.argumentsV2(
+                nodePath: nodePath, helperPath: helperPath, logbookPath: logbookPath,
+                vaultDir: memory.vaultDir, memoryDbPath: memory.memoryDbPath, keysMode: memory.keysMode,
+                stopAnswering: stopAnswering)
+        }
+        return EngineHelperCommandLineRule.arguments(nodePath: nodePath, helperPath: helperPath,
+                                                     logbookPath: logbookPath, stopAnswering: stopAnswering)
     }
 }
 
@@ -217,6 +253,74 @@ public struct ParticipantProcessSpawner: Sendable {
         }
         return try spawnPinned(supervisorPath: launch.supervisorPath, binary: launch.binary, arguments: launch.arguments,
                                environment: launch.environment, workingFolder: launch.workingFolder, input: .open)
+    }
+
+    /// A fenced worker process, under `ParticipantSupervisor`, validated against
+    /// `FencedAgentCommandLineRule`, `FencedWorkingFolderRule`, and `FencedAgentEnvironmentRule`.
+    public func spawn(_ spec: FencedAgentSpawnSpec,
+                      supervisorPath: String,
+                      home: String = NSHomeDirectory()) throws -> SpawnedParticipant {
+        guard spec.fenced,
+              FencedAgentCommandLineRule.isPinned(binary: spec.binary, arguments: spec.arguments, realHome: home) else {
+            throw ParticipantSpawnError.invalidLaunch
+        }
+        guard supervisorPath.hasPrefix("/"), spec.binary.hasPrefix("/"),
+              !([supervisorPath, spec.binary, spec.workDir] + spec.arguments + spec.environment)
+                .contains(where: { $0.utf8.contains(0) }) else {
+            throw ParticipantSpawnError.invalidLaunch
+        }
+
+        let folder = open(spec.workDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { throw ParticipantSpawnError.workingFolderNotPrivate }
+        defer { _ = close(folder) }
+        guard FencedWorkingFolderRule.isOwnedProjectDirectory(folder, home: home) else {
+            throw ParticipantSpawnError.workingFolderNotPrivate
+        }
+
+        var opened: [Int32] = []
+        func closeAll() { opened.forEach { _ = close($0) } }
+        let cliStdin: DescriptorPipe, cliStdout: DescriptorPipe, cliStderr: DescriptorPipe, lifeline: DescriptorPipe
+        let control: (app: Int32, supervisor: Int32)
+        do {
+            cliStdin = try DescriptorPipe.make(); opened += [cliStdin.read, cliStdin.write]
+            cliStdout = try DescriptorPipe.make(); opened += [cliStdout.read, cliStdout.write]
+            cliStderr = try DescriptorPipe.make(); opened += [cliStderr.read, cliStderr.write]
+            lifeline = try DescriptorPipe.make(); opened += [lifeline.read, lifeline.write]
+            control = try makeControlPair(); opened += [control.app, control.supervisor]
+        } catch {
+            closeAll()
+            throw error
+        }
+
+        var on: Int32 = 1
+        _ = setsockopt(control.app, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        let flags = fcntl(control.app, F_GETFL)
+        _ = fcntl(control.app, F_SETFL, flags | O_NONBLOCK)
+
+        let childEnds: [(source: Int32, target: Int32)] = [
+            (cliStdin.read, SupervisorDescriptor.cliStdin),
+            (cliStdout.write, SupervisorDescriptor.cliStdout),
+            (cliStderr.write, SupervisorDescriptor.cliStderr),
+            (lifeline.read, SupervisorDescriptor.lifeline),
+            (control.supervisor, SupervisorDescriptor.control),
+        ]
+        let supervisorArguments = [supervisorPath, String(getpid()), spec.binary] + spec.arguments
+        let sanitizedEnv = FencedAgentEnvironmentRule.sanitizeSupervisorEnvironment(spec.environment, realHome: home)
+        let pid: pid_t
+        do {
+            pid = try spawnSupervisor(path: supervisorPath, arguments: supervisorArguments,
+                                      environment: sanitizedEnv, workingFolder: folder, descriptors: childEnds)
+        } catch {
+            closeAll()
+            throw error
+        }
+        for end in childEnds { _ = close(end.source) }
+
+        return SpawnedParticipant(
+            supervisorProcessID: pid,
+            stdinWrite: cliStdin.write, stdoutRead: cliStdout.read, stderrRead: cliStderr.read,
+            lifelineWrite: lifeline.write, control: control.app,
+            input: .once(spec.stdinData), limits: limits, pipeRead: pipeRead)
     }
 
     private func spawnPinned(supervisorPath: String, binary: String, arguments: [String], environment: [String],
