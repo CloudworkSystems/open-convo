@@ -592,17 +592,21 @@ export function lookupTerm(state, query, options = {}) {
   };
 }
 
-function maskInlineCodeSpans(blockText) {
-  // Mask CommonMark inline code spans (1+ backticks, including multi-line spans within one block),
-  // preserving exact character offsets and newlines. Skip backslash-escaped literal backticks.
-  let maskedCode = '';
+function maskInlineCodeAndHtml(blockText, isHtmlBlock) {
+  // Single left-to-right pass preserving exact character offsets and newlines.
+  // - Inside a CommonMark Type 6 HTML block (e.g. `<p>...</p>`), Markdown backticks are not parsed:
+  //   only raw HTML code/comment elements (`<code>`, `<pre>`, `<script>`, `<style>`, `<textarea>`, `<!--`) are masked.
+  // - In Markdown prose blocks, backtick spans and inline HTML code/comment elements are scanned
+  //   left-to-right so literal tags in backticks (e.g. `` `<code>` ``) never open an HTML element.
+  const HTML_OPEN_RE = /^<(code|pre|script|style|textarea)(?:[\s>]|$)/i;
+  let out = '';
   let i = 0;
   while (i < blockText.length) {
-    if (blockText[i] === '`') {
+    if (!isHtmlBlock && blockText[i] === '`') {
       let bs = 0;
       while (i - 1 - bs >= 0 && blockText[i - 1 - bs] === '\\') bs++;
       if (bs % 2 === 1) {
-        maskedCode += '`';
+        out += '`';
         i++;
         continue;
       }
@@ -624,18 +628,48 @@ function maskInlineCodeSpans(blockText) {
         }
       }
       if (closeIdx !== -1) {
-        maskedCode += blockText.slice(i, closeIdx).replace(/[^\n]/g, ' ');
+        out += blockText.slice(i, closeIdx).replace(/[^\n]/g, ' ');
         i = closeIdx;
-      } else {
-        maskedCode += blockText.slice(i, i + tickLen);
-        i += tickLen;
+        continue;
       }
-    } else {
-      maskedCode += blockText[i];
-      i++;
+      out += blockText.slice(i, i + tickLen);
+      i += tickLen;
+      continue;
     }
+
+    if (blockText[i] === '<') {
+      const slice = blockText.slice(i);
+      if (slice.startsWith('<!--')) {
+        const end = slice.indexOf('-->', 4);
+        if (end !== -1) {
+          const spanLen = end + 3;
+          out += slice.slice(0, spanLen).replace(/[^\n]/g, ' ');
+          i += spanLen;
+          continue;
+        }
+      }
+      const openM = slice.match(HTML_OPEN_RE);
+      if (openM) {
+        const gt = slice.indexOf('>');
+        if (gt !== -1) {
+          const tag = openM[1].toLowerCase();
+          const closeRe = new RegExp(`</${tag}\\s*>`, 'i');
+          const afterOpen = slice.slice(gt + 1);
+          const closeM = closeRe.exec(afterOpen);
+          if (closeM) {
+            const spanLen = gt + 1 + closeM.index + closeM[0].length;
+            out += slice.slice(0, spanLen).replace(/[^\n]/g, ' ');
+            i += spanLen;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += blockText[i];
+    i++;
   }
-  return maskedCode;
+  return out;
 }
 
 function maskCodeAndUrls(text) {
@@ -645,9 +679,10 @@ function maskCodeAndUrls(text) {
   // never pair across block boundaries. Preserves exact character offsets and newlines.
   const lines = text.split('\n');
   const lineBlockIds = new Array(lines.length).fill(0);
+  const lineIsHtmlBlock = new Array(lines.length).fill(false);
   let containers = []; // elements: { type: 'blockquote' } | { type: 'list', indent: number }
   let activeFence = null; // null | { char: string, len: number, depth: number }
-  let activeHtmlEnd = null; // null | RegExp (for multi-line <pre>/<!--/<?/<![CDATA[)
+  let activeHtmlEnd = null; // null | RegExp (for multi-line <pre>/<code>/<!--/<?/<![CDATA[)
   let inHtmlType6 = false; // CommonMark §4.6 Type 6 HTML block continues until blank line
   let inParagraph = false;
   let currentBlockId = 0;
@@ -657,8 +692,9 @@ function maskCodeAndUrls(text) {
   const isSetextUnderline = (s) => /^(?:=+|-+)[ \t]*$/.test(s);
   const matchHtmlBlockStart = (s) => {
     // CommonMark §4.6 Type 1: raw code/script/style/textarea blocks -> mask through closing tag.
-    if (/^<(?:pre|script|style|textarea)(?:[\s>]|$)/i.test(s)) {
-      return { mask: true, endRe: /<\/(?:pre|script|style|textarea)\s*>/i };
+    const rawM = s.match(/^<(pre|script|style|textarea)(?:[\s>]|$)/i);
+    if (rawM) {
+      return { mask: true, endRe: new RegExp(`</${rawM[1]}\\s*>`, 'i') };
     }
     // CommonMark §4.6 Types 2-5: comments, processing instructions, CDATA, declarations -> mask through delimiter.
     if (/^<!--/.test(s)) return { mask: true, endRe: /-->/ };
@@ -670,6 +706,65 @@ function maskCodeAndUrls(text) {
       return { mask: false, endRe: null };
     }
     return null;
+  };
+
+  // Scan the remainder of an HTML-block line starting at `startPos` for masked elements
+  // (`<pre>`, `<code>`, `<script>`, `<style>`, `<textarea>`, `<!--`) or a trailing Type 6 tag
+  // (`<p>`, `<div>`), masking same-line spans and opening `activeHtmlEnd` if one stays unclosed.
+  const scanHtmlLineTail = (workingLine, startPos) => {
+    let lineOut = workingLine;
+    let pos = startPos;
+    const RAW_OPEN_RE = /<(pre|code|script|style|textarea)(?:[\s>]|$)|<!--/i;
+    while (pos < lineOut.length) {
+      const tail = lineOut.slice(pos);
+      let ws = 0;
+      while (ws < tail.length && (tail[ws] === ' ' || tail[ws] === '\t')) ws++;
+      const trimmed = tail.slice(ws);
+      const startInfo = matchHtmlBlockStart(trimmed);
+      if (startInfo !== null) {
+        const tagPos = pos + ws;
+        if (startInfo.mask) {
+          const endM = startInfo.endRe ? startInfo.endRe.exec(trimmed) : null;
+          if (endM) {
+            const endPos = tagPos + endM.index + endM[0].length;
+            lineOut = lineOut.slice(0, tagPos) + ' '.repeat(endPos - tagPos) + lineOut.slice(endPos);
+            pos = endPos;
+            continue;
+          }
+          lineOut = lineOut.slice(0, tagPos) + ' '.repeat(lineOut.length - tagPos);
+          if (startInfo.endRe) activeHtmlEnd = startInfo.endRe;
+          return lineOut;
+        }
+        // Structural Type 6 tag (e.g. `<div>` or `<p>`): stay in Type 6 and keep scanning past its `>`
+        // for any nested `<pre>` / `<code>` / `<!--` on the same line.
+        inHtmlType6 = true;
+        const gt = trimmed.indexOf('>');
+        if (gt === -1) return lineOut;
+        pos = tagPos + gt + 1;
+        continue;
+      }
+      // Inside a Type 6 HTML line, still catch an embedded unclosed `<pre>`/`<code>`/`<!--` (e.g. `<div><pre><code>...`).
+      if (inHtmlType6) {
+        const embedded = RAW_OPEN_RE.exec(tail);
+        if (embedded) {
+          const tagPos = pos + embedded.index;
+          const sub = lineOut.slice(tagPos);
+          const endRe = embedded[0] === '<!--' ? /-->/ : new RegExp(`</${embedded[1]}\\s*>`, 'i');
+          const endM = endRe.exec(sub);
+          if (endM) {
+            const endPos = tagPos + endM.index + endM[0].length;
+            lineOut = lineOut.slice(0, tagPos) + ' '.repeat(endPos - tagPos) + lineOut.slice(endPos);
+            pos = endPos;
+            continue;
+          }
+          lineOut = lineOut.slice(0, tagPos) + ' '.repeat(lineOut.length - tagPos);
+          activeHtmlEnd = endRe;
+          return lineOut;
+        }
+      }
+      break;
+    }
+    return lineOut;
   };
 
   const measureIndent = (line, cur) => {
@@ -813,8 +908,11 @@ function maskCodeAndUrls(text) {
       const endMatch = activeHtmlEnd.exec(rest);
       if (endMatch) {
         const endPos = cur.idx + endMatch.index + endMatch[0].length;
-        lines[i] = ' '.repeat(endPos) + line.slice(endPos);
+        const cleared = ' '.repeat(endPos) + line.slice(endPos);
         activeHtmlEnd = null;
+        inHtmlType6 = false;
+        lines[i] = scanHtmlLineTail(cleared, endPos);
+        lineIsHtmlBlock[i] = inHtmlType6;
       } else {
         lines[i] = ' '.repeat(line.length);
       }
@@ -844,6 +942,8 @@ function maskCodeAndUrls(text) {
     }
 
     if (inHtmlType6) {
+      lines[i] = scanHtmlLineTail(line, cur.idx);
+      lineIsHtmlBlock[i] = true;
       lineBlockIds[i] = currentBlockId;
       continue;
     }
@@ -929,37 +1029,8 @@ function maskCodeAndUrls(text) {
       const htmlStart = matchHtmlBlockStart(rest);
       if (htmlStart !== null) {
         inParagraph = false;
-        let workingLine = line;
-        let scanPos = ind.nextIdx;
-        let curHtml = htmlStart;
-        while (curHtml !== null) {
-          if (curHtml.mask) {
-            const slice = workingLine.slice(scanPos);
-            const endMatch = curHtml.endRe ? curHtml.endRe.exec(slice) : null;
-            if (endMatch) {
-              const endPos = scanPos + endMatch.index + endMatch[0].length;
-              workingLine = workingLine.slice(0, scanPos) + ' '.repeat(endPos - scanPos) + workingLine.slice(endPos);
-              // Advance past whitespace and inspect any immediately following HTML tag (e.g. `</pre><p>` or `</pre><pre>`).
-              let nextPos = endPos;
-              while (nextPos < workingLine.length && (workingLine[nextPos] === ' ' || workingLine[nextPos] === '\t')) {
-                nextPos++;
-              }
-              scanPos = nextPos;
-              curHtml = nextPos < workingLine.length ? matchHtmlBlockStart(workingLine.slice(nextPos)) : null;
-            } else {
-              workingLine = workingLine.slice(0, scanPos) + ' '.repeat(workingLine.length - scanPos);
-              if (curHtml.endRe) {
-                activeHtmlEnd = curHtml.endRe;
-              }
-              curHtml = null;
-            }
-          } else {
-            // CommonMark §4.6 Type 6 HTML block: continues across indented lines until a blank line.
-            inHtmlType6 = true;
-            curHtml = null;
-          }
-        }
-        lines[i] = workingLine;
+        lines[i] = scanHtmlLineTail(line, ind.nextIdx);
+        lineIsHtmlBlock[i] = inHtmlType6;
         lineBlockIds[i] = ++currentBlockId;
         continue;
       }
@@ -972,17 +1043,8 @@ function maskCodeAndUrls(text) {
     lineBlockIds[i] = currentBlockId;
   }
 
-  // 2. Mask inline HTML code/raw spans and comments BEFORE Markdown inline backtick spans
-  // so backticks inside `<code>...</code>` cannot pair with stray backticks in surrounding prose.
-  const preMaskedBlock = (blockText) =>
-    blockText
-      .replace(/<(code|pre|script|style|textarea)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, (m) =>
-        m.replace(/[^\n]/g, ' '),
-      )
-      .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
-
-  // 3. Mask inline code spans independently within each contiguous block so an unmatched
-  // backtick in one list item/paragraph can never pair with a backtick in another block.
+  // 2. Single left-to-right inline pass per block: masks Markdown backtick spans and inline HTML
+  // code/comment elements in precedence order without pairing across block boundaries.
   const maskedLines = new Array(lines.length);
   let segStart = 0;
   while (segStart < lines.length) {
@@ -990,8 +1052,8 @@ function maskCodeAndUrls(text) {
     while (segEnd < lines.length && lineBlockIds[segEnd] === lineBlockIds[segStart]) {
       segEnd += 1;
     }
-    const blockText = preMaskedBlock(lines.slice(segStart, segEnd).join('\n'));
-    const blockMasked = maskInlineCodeSpans(blockText).split('\n');
+    const blockText = lines.slice(segStart, segEnd).join('\n');
+    const blockMasked = maskInlineCodeAndHtml(blockText, lineIsHtmlBlock[segStart]).split('\n');
     for (let k = 0; k < blockMasked.length; k++) {
       maskedLines[segStart + k] = blockMasked[k];
     }
@@ -999,7 +1061,7 @@ function maskCodeAndUrls(text) {
   }
   let out = maskedLines.join('\n');
 
-  // 4. Mask URLs and URI schemes (http, https, file, mailto, etc.) while preserving exact offsets.
+  // 3. Mask URLs and URI schemes (http, https, file, mailto, etc.) while preserving exact offsets.
   out = out.replace(/\b(?:[a-z][a-z0-9+.-]{1,15}:\/\/|mailto:)\S+/gi, (m) => ' '.repeat(m.length));
   return out;
 }

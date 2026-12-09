@@ -1913,6 +1913,25 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   const preThenIndentedP = detectFirstUseFlags('<pre>example</pre><p>\n    We call it SR (Stage Right).\n</p>');
   assert.equal(preThenIndentedP.length, 1);
   assert.equal(preThenIndentedP[0].term, 'SR');
+  // Blank line inside <div><pre><code>, adjacent multiline </pre><pre>, multiline </pre><p>, and literal `<code>` in backticks
+  assert.deepEqual(
+    detectFirstUseFlags('<div><pre><code>Example:\n\nSR (Stage Right)\n</code></pre></div>'),
+    [],
+  );
+  assert.deepEqual(
+    detectFirstUseFlags('<pre>\nsample one\n</pre><pre>\nSR (Stage Right)\n</pre>'),
+    [],
+  );
+  const mlPreThenP = detectFirstUseFlags('<pre>\nexample\n</pre><p>\n    We call it SR (Stage Right).\n</p>');
+  assert.equal(mlPreThenP.length, 1);
+  assert.equal(mlPreThenP[0].term, 'SR');
+  const litTag = detectFirstUseFlags('Use `<code>` to open the example for SR (Stage Right) and `</code>` to close it.');
+  assert.equal(litTag.length, 1);
+  assert.equal(litTag[0].term, 'SR');
+  assert.deepEqual(
+    detectFirstUseFlags('Use `<code>` for examples like <code>ls</code> or `SR (Stage Right)`.'),
+    [],
+  );
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');
