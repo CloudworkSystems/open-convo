@@ -1932,6 +1932,11 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
     detectFirstUseFlags('Use `<code>` for examples like <code>ls</code> or `SR (Stage Right)`.'),
     [],
   );
+  const divAfterPre = detectFirstUseFlags(
+    '<div>\n    <pre>\n        example\n    </pre>\n    We call it SR (Stage Right).\n</div>',
+  );
+  assert.equal(divAfterPre.length, 1);
+  assert.equal(divAfterPre[0].term, 'SR');
 
   // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');

@@ -910,7 +910,6 @@ function maskCodeAndUrls(text) {
         const endPos = cur.idx + endMatch.index + endMatch[0].length;
         const cleared = ' '.repeat(endPos) + line.slice(endPos);
         activeHtmlEnd = null;
-        inHtmlType6 = false;
         lines[i] = scanHtmlLineTail(cleared, endPos);
         lineIsHtmlBlock[i] = inHtmlType6;
       } else {
