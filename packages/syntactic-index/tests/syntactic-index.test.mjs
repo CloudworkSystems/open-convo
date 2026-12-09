@@ -1377,7 +1377,7 @@ test('Regressions round 2: multi-line code span, long mixed-case, exact digest f
         runSampleCommand([
           '--dir', halfInit, 'remove', '--term', 'SR', '--expected-revison', '0', '--now', NOW,
         ]),
-      /Unknown flag --expected-revison/i,
+      /Unknown CLI flag/i,
     );
 
     // F3: concurrent manual edit detected before rename rolls back .si-log.jsonl so log stays clean
@@ -1549,4 +1549,103 @@ test('Regressions round 3: escaped backtick before code span, hyphenated mixed-c
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('Regressions round 4: zero secret echo on --flag=value or unknown verb, and parsed-glossary remove/undo/recapture order', () => {
+  // F16: --flag=value and lone unknown verb must NEVER echo untrusted values
+  const secretVal = ['password', 'NeverEcho42'].join('=');
+  assert.throws(
+    () => runSampleCommand(['capture', `--definition=${secretVal}`]),
+    (err) => {
+      assert.match(err.message, /separate --flag value/i);
+      assert.ok(!err.message.includes('NeverEcho42'));
+      return true;
+    },
+  );
+  assert.throws(
+    () => runSampleCommand([`--${secretVal}`]),
+    (err) => {
+      assert.match(err.message, /separate --flag value/i);
+      assert.ok(!err.message.includes('NeverEcho42'));
+      return true;
+    },
+  );
+  assert.throws(
+    () => runSampleCommand(['--sk-NeverEcho42']),
+    (err) => {
+      assert.match(err.message, /Unknown CLI flag/i);
+      assert.ok(!err.message.includes('NeverEcho42'));
+      return true;
+    },
+  );
+  assert.throws(
+    () => runSampleCommand([secretVal]),
+    (err) => {
+      assert.match(err.message, /Unknown verb/i);
+      assert.ok(!err.message.includes('NeverEcho42'));
+      return true;
+    },
+  );
+
+  // F14: parsed [A, B] -> remove A -> undo A -> remove A -> recapture A -> remove B -> undo B => [B, A]
+  let seed2 = emptyState({ lastUpdated: '2026-10-15' });
+  seed2 = applyOperation(seed2, {
+    opId: 's0', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'AA', definition: 'First pre-log term.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  seed2 = applyOperation(seed2, {
+    opId: 's1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'BB', definition: 'Second pre-log term.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  const parsedMd = renderSyntacticIndex(seed2);
+  let st = parseSyntacticIndex(parsedMd).state;
+  assert.equal(st.log.length, 0);
+  st = applyOperation(st, {
+    opId: 'r0', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, term: 'AA',
+  }).state;
+  st = applyOperation(st, {
+    opId: 'r1', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, targetOpId: 'r0',
+  }).state;
+  assert.deepEqual(st.entries.map((e) => e.term), ['AA', 'BB']);
+  st = applyOperation(st, {
+    opId: 'r2', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, term: 'AA',
+  }).state;
+  st = applyOperation(st, {
+    opId: 'r3', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'AA', definition: 'Recaptured A.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  assert.deepEqual(st.entries.map((e) => e.term), ['BB', 'AA']);
+  st = applyOperation(st, {
+    opId: 'r4', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, term: 'BB',
+  }).state;
+  st = applyOperation(st, {
+    opId: 'r5', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st.revision, targetOpId: 'r4',
+  }).state;
+  assert.deepEqual(st.entries.map((e) => e.term), ['BB', 'AA']);
+
+  // Also verify pre-log rename before undo of sibling remove: [AA, BB, CC] -> remove BB -> tune AA->XX -> undo BB => [XX, BB, CC]
+  let seed3 = applyOperation(seed2, {
+    opId: 's2', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'CC', definition: 'Third pre-log term.', category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  let st3 = parseSyntacticIndex(renderSyntacticIndex(seed3)).state;
+  assert.equal(st3.log.length, 0);
+  st3 = applyOperation(st3, {
+    opId: 'p0', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st3.revision, term: 'BB',
+  }).state;
+  st3 = applyOperation(st3, {
+    opId: 'p1', kind: 'tune', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st3.revision, term: 'AA', newTerm: 'XX',
+  }).state;
+  st3 = applyOperation(st3, {
+    opId: 'p2', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: st3.revision, targetOpId: 'p0',
+  }).state;
+  assert.deepEqual(st3.entries.map((e) => e.term), ['XX', 'BB', 'CC']);
 });

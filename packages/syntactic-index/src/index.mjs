@@ -1154,10 +1154,10 @@ export function applyOperation(state, operation) {
         refuse(`Syntactic Index has reached the ${MAX_ENTRIES}-entry limit.`, 'size-limit');
       }
       const restoredKey = target.before.normalizedTerm;
-      const beforeSet = new Set(target.beforeTermsBefore ?? []);
-      const afterSet = new Set(target.beforeTermsAfter ?? []);
-      // Compute active creation index for every captured entry (handling term reuse accurately)
-      // and reciprocal constraints only from undone removes (restored pre-log entries).
+      const targetIdx = next.log.indexOf(target);
+      // Compute active creation index for every log-captured entry currently alive
+      // (plus the entry being restored by `target`). Pre-log parsed entries are absent
+      // from `captureIdx` and strictly predate all log-captured entries.
       const captureIdx = new Map();
       for (let i = 0; i < next.log.length; i++) {
         const rec = next.log[i];
@@ -1168,25 +1168,75 @@ export function applyOperation(state, operation) {
             const c = captureIdx.get(rec.before.normalizedTerm);
             captureIdx.delete(rec.before.normalizedTerm);
             captureIdx.set(rec.after.normalizedTerm, c);
+          } else {
+            captureIdx.delete(rec.after.normalizedTerm);
           }
-        } else if (rec.kind === 'remove' && rec.undoneBy !== null && rec.before) {
-          const other = rec.before.normalizedTerm;
-          if (other !== restoredKey) {
-            if (Array.isArray(rec.beforeTermsAfter) && rec.beforeTermsAfter.includes(restoredKey)) {
-              beforeSet.add(other);
-            }
-            if (Array.isArray(rec.beforeTermsBefore) && rec.beforeTermsBefore.includes(restoredKey)) {
-              afterSet.add(other);
+        } else if (rec.kind === 'remove' && rec.undoneBy === null && rec !== target && rec.before) {
+          captureIdx.delete(rec.before.normalizedTerm);
+        }
+      }
+
+      const restoredCap = captureIdx.get(restoredKey);
+      const beforeSet = new Set();
+      const afterSet = new Set();
+
+      if (restoredCap === undefined) {
+        for (const k of target.beforeTermsBefore ?? []) beforeSet.add(k);
+        for (const k of target.beforeTermsAfter ?? []) afterSet.add(k);
+        // Project target's pre-log neighbor keys forward across subsequent removes and renames.
+        for (let i = targetIdx + 1; i < next.log.length; i++) {
+          const rec = next.log[i];
+          if (rec.undoneBy !== null) continue;
+          if (rec.kind === 'remove' && rec.before) {
+            beforeSet.delete(rec.before.normalizedTerm);
+            afterSet.delete(rec.before.normalizedTerm);
+          } else if (rec.kind === 'tune' && rec.before && rec.after) {
+            const oldK = rec.before.normalizedTerm;
+            const newK = rec.after.normalizedTerm;
+            if (oldK !== newK) {
+              if (beforeSet.has(oldK)) {
+                beforeSet.delete(oldK);
+                beforeSet.add(newK);
+              }
+              if (afterSet.has(oldK)) {
+                afterSet.delete(oldK);
+                afterSet.add(newK);
+              }
             }
           }
         }
+        // Reciprocal constraints from earlier undone removes of other still-pre-log entries.
+        for (let i = 0; i < next.log.length; i++) {
+          const rec = next.log[i];
+          if (rec.kind !== 'remove' || rec.undoneBy === null || !rec.before) continue;
+          let otherCurr = rec.before.normalizedTerm;
+          let otherStillPreLog = true;
+          for (let j = i + 1; j < next.log.length; j++) {
+            const later = next.log[j];
+            if (later.undoneBy !== null) continue;
+            if (later.kind === 'remove' && later !== target && later.before?.normalizedTerm === otherCurr) {
+              otherStillPreLog = false;
+              break;
+            }
+            if (later.kind === 'tune' && later.before?.normalizedTerm === otherCurr && later.after) {
+              otherCurr = later.after.normalizedTerm;
+            }
+          }
+          if (!otherStillPreLog || otherCurr === restoredKey || captureIdx.has(otherCurr)) continue;
+          if (Array.isArray(rec.beforeTermsAfter) && rec.beforeTermsAfter.includes(restoredKey)) {
+            beforeSet.add(otherCurr);
+          }
+          if (Array.isArray(rec.beforeTermsBefore) && rec.beforeTermsBefore.includes(restoredKey)) {
+            afterSet.add(otherCurr);
+          }
+        }
       }
-      const restoredCap = captureIdx.get(restoredKey);
+
       let insertAt = next.entries.length;
       if (
+        restoredCap !== undefined ||
         beforeSet.size > 0 ||
         afterSet.size > 0 ||
-        restoredCap !== undefined ||
         Array.isArray(target.beforeTermsBefore)
       ) {
         let minIdx = 0;
@@ -1199,6 +1249,10 @@ export function applyOperation(state, operation) {
           if (restoredCap !== undefined && otherCap !== undefined) {
             isBefore = otherCap < restoredCap;
             isAfter = otherCap > restoredCap;
+          } else if (restoredCap === undefined && otherCap !== undefined) {
+            isAfter = true;
+          } else if (restoredCap !== undefined && otherCap === undefined) {
+            isBefore = true;
           } else {
             isBefore = beforeSet.has(k);
             isAfter = afterSet.has(k);

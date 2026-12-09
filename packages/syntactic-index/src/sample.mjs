@@ -61,6 +61,7 @@ const VERB_FLAGS = Object.freeze({
   remove: new Set(['dir', 'now', 'json', 'actor', 'actor-id', 'op-id', 'expected-revision', 'term']),
   undo: new Set(['dir', 'now', 'json', 'actor', 'actor-id', 'op-id', 'expected-revision', 'target']),
 });
+const ALL_KNOWN_FLAGS = new Set(Object.values(VERB_FLAGS).flatMap((set) => [...set]));
 
 function parseStrictNonNegInt(raw, flagName) {
   if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
@@ -411,8 +412,7 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
         if (idx !== -1) state.entries[idx] = structuredClone(target.before);
       } else if (target.kind === 'remove') {
         const restoredKey = target.before.normalizedTerm;
-        const beforeSet = new Set(target.beforeTermsBefore ?? []);
-        const afterSet = new Set(target.beforeTermsAfter ?? []);
+        const targetIdx = state.log.indexOf(target);
         const captureIdx = new Map();
         for (let i = 0; i < state.log.length; i++) {
           const lr = state.log[i];
@@ -423,25 +423,70 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
               const c = captureIdx.get(lr.before.normalizedTerm);
               captureIdx.delete(lr.before.normalizedTerm);
               captureIdx.set(lr.after.normalizedTerm, c);
+            } else {
+              captureIdx.delete(lr.after.normalizedTerm);
             }
-          } else if (lr.kind === 'remove' && lr.undoneBy !== null && lr.before) {
-            const other = lr.before.normalizedTerm;
-            if (other !== restoredKey) {
-              if (Array.isArray(lr.beforeTermsAfter) && lr.beforeTermsAfter.includes(restoredKey)) {
-                beforeSet.add(other);
-              }
-              if (Array.isArray(lr.beforeTermsBefore) && lr.beforeTermsBefore.includes(restoredKey)) {
-                afterSet.add(other);
-              }
-            }
+          } else if (lr.kind === 'remove' && lr.undoneBy === null && lr !== target && lr.before) {
+            captureIdx.delete(lr.before.normalizedTerm);
           }
         }
         const restoredCap = captureIdx.get(restoredKey);
+        const beforeSet = new Set();
+        const afterSet = new Set();
+        if (restoredCap === undefined) {
+          for (const k of target.beforeTermsBefore ?? []) beforeSet.add(k);
+          for (const k of target.beforeTermsAfter ?? []) afterSet.add(k);
+          for (let i = targetIdx + 1; i < state.log.length; i++) {
+            const lr = state.log[i];
+            if (lr.undoneBy !== null) continue;
+            if (lr.kind === 'remove' && lr.before) {
+              beforeSet.delete(lr.before.normalizedTerm);
+              afterSet.delete(lr.before.normalizedTerm);
+            } else if (lr.kind === 'tune' && lr.before && lr.after) {
+              const oldK = lr.before.normalizedTerm;
+              const newK = lr.after.normalizedTerm;
+              if (oldK !== newK) {
+                if (beforeSet.has(oldK)) {
+                  beforeSet.delete(oldK);
+                  beforeSet.add(newK);
+                }
+                if (afterSet.has(oldK)) {
+                  afterSet.delete(oldK);
+                  afterSet.add(newK);
+                }
+              }
+            }
+          }
+          for (let i = 0; i < state.log.length; i++) {
+            const lr = state.log[i];
+            if (lr.kind !== 'remove' || lr.undoneBy === null || !lr.before) continue;
+            let otherCurr = lr.before.normalizedTerm;
+            let otherStillPreLog = true;
+            for (let j = i + 1; j < state.log.length; j++) {
+              const later = state.log[j];
+              if (later.undoneBy !== null) continue;
+              if (later.kind === 'remove' && later !== target && later.before?.normalizedTerm === otherCurr) {
+                otherStillPreLog = false;
+                break;
+              }
+              if (later.kind === 'tune' && later.before?.normalizedTerm === otherCurr && later.after) {
+                otherCurr = later.after.normalizedTerm;
+              }
+            }
+            if (!otherStillPreLog || otherCurr === restoredKey || captureIdx.has(otherCurr)) continue;
+            if (Array.isArray(lr.beforeTermsAfter) && lr.beforeTermsAfter.includes(restoredKey)) {
+              beforeSet.add(otherCurr);
+            }
+            if (Array.isArray(lr.beforeTermsBefore) && lr.beforeTermsBefore.includes(restoredKey)) {
+              afterSet.add(otherCurr);
+            }
+          }
+        }
         let insertAt = state.entries.length;
         if (
+          restoredCap !== undefined ||
           beforeSet.size > 0 ||
           afterSet.size > 0 ||
-          restoredCap !== undefined ||
           Array.isArray(target.beforeTermsBefore)
         ) {
           let minIdx = 0;
@@ -454,6 +499,10 @@ export function reconstructStateFromLog(baseLastUpdated, records) {
             if (restoredCap !== undefined && otherCap !== undefined) {
               isBefore = otherCap < restoredCap;
               isAfter = otherCap > restoredCap;
+            } else if (restoredCap === undefined && otherCap !== undefined) {
+              isAfter = true;
+            } else if (restoredCap !== undefined && otherCap === undefined) {
+              isBefore = true;
             } else {
               isBefore = beforeSet.has(k);
               isAfter = afterSet.has(k);
@@ -537,6 +586,15 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg.startsWith('--')) {
       const key = arg.slice(2);
+      if (key.includes('=')) {
+        throw new SyntacticIndexError(
+          'Pass options as separate --flag value arguments instead of --flag=value.',
+          'invalid-input',
+        );
+      }
+      if (!ALL_KNOWN_FLAGS.has(key)) {
+        throw new SyntacticIndexError('Unknown CLI flag.', 'invalid-input');
+      }
       if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
         continue;
@@ -573,7 +631,10 @@ export function runSampleCommand(argv, hooks = {}) {
   }
   const allowedFlags = VERB_FLAGS[verb];
   if (!allowedFlags) {
-    throw new SyntacticIndexError(`Unknown verb "${verb}".`, 'invalid-input');
+    throw new SyntacticIndexError(
+      'Unknown verb. Expected one of: init, lookup, detect, capture, tune, remove, undo, digest, check.',
+      'invalid-input',
+    );
   }
   for (const key of Object.keys(flags)) {
     if (!allowedFlags.has(key)) {
@@ -895,7 +956,10 @@ export function runSampleCommand(argv, hooks = {}) {
     }
   }
 
-  throw new SyntacticIndexError(`Unknown verb "${verb}".`, 'invalid-input');
+  throw new SyntacticIndexError(
+    'Unknown verb. Expected one of: init, lookup, detect, capture, tune, remove, undo, digest, check.',
+    'invalid-input',
+  );
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
