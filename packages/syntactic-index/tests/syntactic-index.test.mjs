@@ -961,7 +961,7 @@ test('10. sample driver guards, 0600 permissions, two-writer stale-lock reclaim 
       `${JSON.stringify({ pid: process.pid, token: 'active-reclaim', at: NOW })}\n`,
       { mode: 0o600 },
     );
-    assert.throws(() => acquireSampleLock(sampleDir, NOW), /already recovering/i);
+    assert.throws(() => acquireSampleLock(sampleDir, NOW), /\.si\.lock\.reclaim/i);
     assert.ok(existsSync(join(sampleDir, LOCK_FILE)));
     rmSync(join(sampleDir, RECLAIM_LOCK_FILE));
     rmSync(join(sampleDir, LOCK_FILE));
@@ -1282,6 +1282,137 @@ test('Regressions F1-F14: secrets, detect masking, reserved prefix, digest fit, 
       () => runSampleCommand(['--dir', initDir, 'check']),
       /log \(\.si-log\.jsonl\) is missing/i,
     );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Regressions round 2: multi-line code span, long mixed-case, exact digest footer, multi-remove undo order, reclaim lock block, unknown flag, resumable init, log rollback', () => {
+  // F7: multi-line CommonMark inline code span masked cleanly
+  assert.deepEqual(detectFirstUseFlags('Example:\n`line 1\nSR (Stage Right)\nline 3`'), []);
+  assert.deepEqual(detectFirstUseFlags('Example ``SR (Stage Right)`` inline double-backtick.'), []);
+
+  // F10: mixed-case shorthand > 16 chars
+  const longMixed = detectFirstUseFlags('Ask LightingSupervisor (Lighting Supervisor) before blackout.');
+  assert.equal(longMixed.length, 1);
+  assert.equal(longMixed[0].term, 'LightingSupervisor');
+
+  // F11: two-entry digest at 200 chars fits entry 1 + singular "1 more term" footer
+  let two = emptyState({ lastUpdated: '2026-10-15' });
+  const headerLen = DIGEST_HEADER.length;
+  const singularFooterLen = '(1 more term in Syntactic Index: look up to inspect)\n'.length;
+  const exactLineBudget = 200 - headerLen - singularFooterLen;
+  const def1 = 'D'.repeat(exactLineBudget - '- AA: \n'.length);
+  two = applyOperation(two, {
+    opId: 'd1', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'AA', definition: def1, category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  two = applyOperation(two, {
+    opId: 'd2', kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+    term: 'BB', definition: 'E'.repeat(60), category: 'acronyms', status: 'active', source: 'manual',
+  }).state;
+  const dTwo = buildStartupDigest(two, { maxChars: 200 });
+  assert.equal(dTwo.length, 200);
+  assert.ok(dTwo.includes(`- AA: ${def1}\n`));
+  assert.ok(dTwo.includes('(1 more term in Syntactic Index: look up to inspect)\n'));
+
+  // F14: A, B, C -> remove B -> remove A -> undo B -> [B, C], then undo A -> [A, B, C]
+  let abc = emptyState({ lastUpdated: '2026-10-15' });
+  for (const [idx, t] of ['AA', 'BB', 'CC'].entries()) {
+    abc = applyOperation(abc, {
+      opId: `cap-${idx}`, kind: 'capture', now: NOW, actor: 'person', actorId: 'person',
+      term: t, definition: `Term ${t}.`, category: 'acronyms', status: 'active', source: 'manual',
+    }).state;
+  }
+  abc = applyOperation(abc, {
+    opId: 'rm-b', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: abc.revision, term: 'BB',
+  }).state;
+  abc = applyOperation(abc, {
+    opId: 'rm-a', kind: 'remove', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: abc.revision, term: 'AA',
+  }).state;
+  abc = applyOperation(abc, {
+    opId: 'undo-b', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: abc.revision, targetOpId: 'rm-b',
+  }).state;
+  assert.deepEqual(abc.entries.map((e) => e.term), ['BB', 'CC']);
+  abc = applyOperation(abc, {
+    opId: 'undo-a', kind: 'undo', now: NOW, actor: 'person', actorId: 'person',
+    expectedRevision: abc.revision, targetOpId: 'rm-a',
+  }).state;
+  assert.deepEqual(abc.entries.map((e) => e.term), ['AA', 'BB', 'CC']);
+
+  const base = makeTempDir('si-reg2-');
+  try {
+    // F5: hard-interrupted init (leaving empty log + 0-entry glossary without SAMPLE-ONLY) retries cleanly in place
+    const halfInit = join(base, 'half-init');
+    mkdirSync(halfInit);
+    writeFileSync(join(halfInit, LOG_FILE), '', { mode: 0o600 });
+    writeFileSync(join(halfInit, INDEX_FILE), renderSyntacticIndex(emptyState({ lastUpdated: '2026-10-15' })), { mode: 0o600 });
+    assert.match(runSampleCommand(['--dir', halfInit, 'init', '--now', NOW]), /Initialized/);
+    assert.match(runSampleCommand(['--dir', halfInit, 'check']), /match/);
+
+    // F15: leftover .si.lock.reclaim blocks new captures even when .si.lock is absent
+    writeFileSync(
+      join(halfInit, RECLAIM_LOCK_FILE),
+      `${JSON.stringify({ pid: 99999999, token: 'leftover', at: NOW })}\n`,
+      { mode: 0o600 },
+    );
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', halfInit, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW,
+        ]),
+      /\.si\.lock\.reclaim/i,
+    );
+    rmSync(join(halfInit, RECLAIM_LOCK_FILE));
+
+    // F16: mistyped --expected-revison flag rejected
+    runSampleCommand([
+      '--dir', halfInit, 'capture', '--term', 'SR', '--definition', 'Stage Right', '--now', NOW,
+    ]);
+    assert.throws(
+      () =>
+        runSampleCommand([
+          '--dir', halfInit, 'remove', '--term', 'SR', '--expected-revison', '0', '--now', NOW,
+        ]),
+      /Unknown flag --expected-revison/i,
+    );
+
+    // F3: concurrent manual edit detected before rename rolls back .si-log.jsonl so log stays clean
+    const idxPath = join(halfInit, INDEX_FILE);
+    const logBefore = readFileSync(join(halfInit, LOG_FILE), 'utf8');
+    const mdBefore = readFileSync(idxPath, 'utf8');
+    assert.throws(
+      () =>
+        runSampleCommand(
+          ['--dir', halfInit, 'capture', '--term', 'SL', '--definition', 'Stage Left', '--now', NOW],
+          {
+            afterLogWrite() {
+              writeFileSync(idxPath, `${mdBefore}Manual note\n`);
+            },
+          },
+        ),
+      /changed while saving/i,
+    );
+    assert.equal(readFileSync(join(halfInit, LOG_FILE), 'utf8'), logBefore);
+    writeFileSync(idxPath, mdBefore);
+    assert.match(runSampleCommand(['--dir', halfInit, 'check']), /match/);
+
+    // F4: a save completing mid-check retries once and reports clean match (never falsely interrupted)
+    let savedDuringCheck = false;
+    const checkMsg = runSampleCommand(['--dir', halfInit, 'check'], {
+      afterCheckRead({ attempt }) {
+        if (attempt === 0 && !savedDuringCheck) {
+          savedDuringCheck = true;
+          runSampleCommand([
+            '--dir', halfInit, 'capture', '--term', 'SL', '--definition', 'Stage Left', '--now', NOW,
+          ]);
+        }
+      },
+    });
+    assert.match(checkMsg, /match \(2 entries, revision 2\)/);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

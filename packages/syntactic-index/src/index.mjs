@@ -587,7 +587,7 @@ export function lookupTerm(state, query, options = {}) {
 
 function maskCodeAndUrls(text) {
   let out = text;
-  // Mask fenced code blocks (both ``` and ~~~ fences, preserving newlines so line indexing stays intact).
+  // 1. Mask fenced code blocks (both ``` and ~~~ fences, preserving newlines so line indexing stays intact).
   const lines = out.split('\n');
   let activeFenceChar = null;
   let activeFenceLen = 0;
@@ -610,9 +610,45 @@ function maskCodeAndUrls(text) {
     }
   }
   out = lines.join('\n');
-  // Mask inline code spans.
-  out = out.replace(/`[^`\n]+`/g, (m) => ' '.repeat(m.length));
-  // Mask URLs.
+
+  // 2. Mask CommonMark inline code spans (1+ backticks, including multi-line spans), preserving newlines.
+  let maskedCode = '';
+  let i = 0;
+  while (i < out.length) {
+    if (out[i] === '`') {
+      let tickLen = 0;
+      while (i + tickLen < out.length && out[i + tickLen] === '`') tickLen++;
+      // Find matching closing run of exact length `tickLen`.
+      let j = i + tickLen;
+      let closeIdx = -1;
+      while (j < out.length) {
+        if (out[j] === '`') {
+          let run = 0;
+          while (j + run < out.length && out[j + run] === '`') run++;
+          if (run === tickLen) {
+            closeIdx = j + run;
+            break;
+          }
+          j += run;
+        } else {
+          j++;
+        }
+      }
+      if (closeIdx !== -1) {
+        maskedCode += out.slice(i, closeIdx).replace(/[^\n]/g, ' ');
+        i = closeIdx;
+      } else {
+        maskedCode += out.slice(i, i + tickLen);
+        i += tickLen;
+      }
+    } else {
+      maskedCode += out[i];
+      i++;
+    }
+  }
+  out = maskedCode;
+
+  // 3. Mask URLs.
   out = out.replace(/https?:\/\/\S+/gi, (m) => ' '.repeat(m.length));
   return out;
 }
@@ -626,10 +662,10 @@ function isAllCapsAcronym(term) {
 }
 
 function isMixedShorthand(term) {
-  if (!/^[A-Za-z][A-Za-z0-9-]{1,15}$/.test(term)) return false;
+  if (!/^[A-Za-z][A-Za-z0-9-]{1,119}$/.test(term)) return false;
   // Reject ordinary lowercase words ("tonight") and simple Title-case words ("Monday").
   if (/^[a-z-]+$/.test(term) || /^[A-Z][a-z-]+$/.test(term)) return false;
-  // Must contain internal uppercase transition (StageOp, XMLParser) or a digit (v2, v2Run).
+  // Must contain internal uppercase transition (StageOp, XMLParser, LightingSupervisor) or a digit (v2, v2Run).
   return /[a-z][A-Z]/.test(term) || /[A-Z]{2,}[a-z]/.test(term) || /[0-9]/.test(term);
 }
 
@@ -755,7 +791,7 @@ export function detectFirstUseFlags(text) {
     }
 
     // Inline parenthetical form: <TERM> (<expansion>)
-    const re = /(^|[^\w/@.:-])([A-Za-z][A-Za-z0-9-]{1,15})\s+\(([^()\n]{5,1000})\)/g;
+    const re = /(^|[^\w/@.:-])([A-Za-z][A-Za-z0-9-]{1,119})\s+\(([^()\n]{5,1000})\)/g;
     let match;
     while ((match = re.exec(mLine)) !== null) {
       const term = match[2];
@@ -993,6 +1029,8 @@ export function applyOperation(state, operation) {
       refuse(`Term "${operation.term}" was not found in the Syntactic Index.`, 'term-not-found');
     }
     const removed = next.entries[idx];
+    const beforeTermsBefore = next.entries.slice(0, idx).map((e) => e.normalizedTerm);
+    const beforeTermsAfter = next.entries.slice(idx + 1).map((e) => e.normalizedTerm);
     next.entries.splice(idx, 1);
     next.revision += 1;
     next.lastUpdated = dateOnly;
@@ -1005,6 +1043,8 @@ export function applyOperation(state, operation) {
       affectedTerms: [removed.normalizedTerm],
       before: clone(removed),
       beforeIndex: idx,
+      beforeTermsBefore,
+      beforeTermsAfter,
       after: null,
       undoneBy: null,
     };
@@ -1100,10 +1140,25 @@ export function applyOperation(state, operation) {
       if (next.entries.length >= MAX_ENTRIES) {
         refuse(`Syntactic Index has reached the ${MAX_ENTRIES}-entry limit.`, 'size-limit');
       }
-      const insertAt =
-        Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0
-          ? Math.min(target.beforeIndex, next.entries.length)
-          : next.entries.length;
+      let insertAt = next.entries.length;
+      if (Array.isArray(target.beforeTermsBefore) || Array.isArray(target.beforeTermsAfter)) {
+        const beforeSet = new Set(target.beforeTermsBefore ?? []);
+        const afterSet = new Set(target.beforeTermsAfter ?? []);
+        let minIdx = 0;
+        for (let i = 0; i < next.entries.length; i++) {
+          if (beforeSet.has(next.entries[i].normalizedTerm)) minIdx = i + 1;
+        }
+        let maxIdx = next.entries.length;
+        for (let i = 0; i < next.entries.length; i++) {
+          if (afterSet.has(next.entries[i].normalizedTerm)) {
+            maxIdx = i;
+            break;
+          }
+        }
+        insertAt = Math.min(minIdx, maxIdx);
+      } else if (Number.isSafeInteger(target.beforeIndex) && target.beforeIndex >= 0) {
+        insertAt = Math.min(target.beforeIndex, next.entries.length);
+      }
       next.entries.splice(insertAt, 0, clone(target.before));
     }
 
@@ -1167,27 +1222,25 @@ export function buildStartupDigest(state, options = {}) {
     return `- ${entry.term}: ${prefix}${entry.definition}\n`;
   });
 
-  // If every eligible entry fits without an omission footer, include them all.
-  const fullOut = DIGEST_HEADER + formattedLines.join('');
-  if (fullOut.length <= maxChars) {
-    return fullOut;
-  }
-
   const footer = (n) =>
     `(${n} more ${n === 1 ? 'term' : 'terms'} in Syntactic Index: look up to inspect)\n`;
-  const reserve = footer(eligible.length).length;
 
-  let out = DIGEST_HEADER;
-  let omitted = 0;
-
-  for (const line of formattedLines) {
-    if (out.length + line.length + reserve <= maxChars) {
-      out += line;
+  // Pick the largest prefix k (0..N) that fits inside maxChars with its exact singular/plural footer.
+  let prefixLen = DIGEST_HEADER.length;
+  let bestK = 0;
+  for (let k = 0; k <= formattedLines.length; k++) {
+    if (k > 0) prefixLen += formattedLines[k - 1].length;
+    const omitted = formattedLines.length - k;
+    const total = prefixLen + (omitted > 0 ? footer(omitted).length : 0);
+    if (total <= maxChars) {
+      bestK = k;
     } else {
-      omitted++;
+      break;
     }
   }
 
+  const omitted = formattedLines.length - bestK;
+  let out = DIGEST_HEADER + formattedLines.slice(0, bestK).join('');
   if (omitted > 0) {
     out += footer(omitted);
   }
