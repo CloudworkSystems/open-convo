@@ -160,29 +160,35 @@ function atomicWriteFile(filePath, content, fileLabel, options = {}) {
     if (mode !== 0o600) chmodSync(tmpPath, mode);
     if (options.expectedBefore !== undefined) {
       // Pin the current inode via a hard link before renaming so any concurrent in-place edit
-      // landing between the pre-check and renameSync is detected and atomically restored.
+      // landing right at renameSync is detected and atomically restored.
       backupPath = join(dir, `.tmp-backup-${fileLabel}-${process.pid}-${randomUUID()}`);
+      let backupStat = null;
       try {
         linkSync(filePath, backupPath);
+        backupStat = lstatSync(backupPath);
       } catch (err) {
         backupPath = null;
         if (err?.code !== 'ENOENT') throw err;
       }
+      assertNotSymlink(filePath, fileLabel);
       let current;
+      let currentStat = null;
       try {
+        currentStat = lstatSync(filePath);
         current = readFileSync(filePath, 'utf8');
       } catch {
         current = null;
       }
-      if (current !== options.expectedBefore) {
+      if (
+        current !== options.expectedBefore ||
+        (backupStat &&
+          (!currentStat || currentStat.dev !== backupStat.dev || currentStat.ino !== backupStat.ino))
+      ) {
         throw new SyntacticIndexError(
           `${fileLabel} changed while saving. Your manual edit was kept; run check to inspect the log.`,
           'concurrent-edit',
         );
       }
-    }
-    if (typeof options.afterPreRenameCheck === 'function') {
-      options.afterPreRenameCheck({ filePath, backupPath });
     }
     renameSync(tmpPath, filePath);
     renamed = true;
@@ -849,11 +855,13 @@ export function runSampleCommand(argv, hooks = {}) {
     };
 
     // Read a consistent snapshot across log + index so a save running or finishing mid-read
-    // is never misreported as an interrupted write.
+    // is never misreported as an interrupted write. Always verify non-symlink BEFORE reading.
     for (let attempt = 0; attempt < 2; attempt++) {
       checkLocks();
       const logPath = join(absDir, LOG_FILE);
       const indexPath = join(absDir, INDEX_FILE);
+      assertNotSymlink(logPath, LOG_FILE);
+      assertNotSymlink(indexPath, INDEX_FILE);
       const logBefore = existsSync(logPath) ? readFileSync(logPath, 'utf8') : null;
       const mdBefore = existsSync(indexPath) ? readFileSync(indexPath, 'utf8') : null;
       if (typeof hooks.afterCheckRead === 'function') {
@@ -867,6 +875,8 @@ export function runSampleCommand(argv, hooks = {}) {
         loadErr = err;
       }
       checkLocks();
+      assertNotSymlink(logPath, LOG_FILE);
+      assertNotSymlink(indexPath, INDEX_FILE);
       const logAfter = existsSync(logPath) ? readFileSync(logPath, 'utf8') : null;
       const mdAfter = existsSync(indexPath) ? readFileSync(indexPath, 'utf8') : null;
       if (logBefore !== logAfter || mdBefore !== mdAfter) {
@@ -1029,17 +1039,15 @@ export function runSampleCommand(argv, hooks = {}) {
       try {
         atomicWriteFile(indexPath, applied.markdown, INDEX_FILE, {
           expectedBefore: initialMd,
-          afterPreRenameCheck: hooks.afterPreRenameCheck,
         });
       } catch (err) {
-        // If a concurrent manual edit was detected before renaming SYNTACTIC_INDEX.md,
-        // roll back the uncommitted log record so the rejected save leaves the log consistent.
-        if (err instanceof SyntacticIndexError && err.code === 'concurrent-edit') {
-          try {
-            atomicWriteFile(logPath, initialLogRaw, LOG_FILE);
-          } catch {
-            /* best effort */
-          }
+        // SYNTACTIC_INDEX.md was NOT replaced (concurrent edit, EPERM, symlink, etc.):
+        // roll back the uncommitted .si-log.jsonl record so the failed save does not leave
+        // the log ahead of the glossary.
+        try {
+          atomicWriteFile(logPath, initialLogRaw, LOG_FILE);
+        } catch {
+          /* best effort */
         }
         throw err;
       }

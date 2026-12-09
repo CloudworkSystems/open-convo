@@ -7,7 +7,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1851,16 +1853,23 @@ test('Regressions round 6: legacy secret opId refused without echo, quoted index
   }
 });
 
-test('Regressions round 7: post-check in-place edit restored, quoted fenced code skipped, false index: falls through, lookup/digest lock-busy during write, lookup limit clamped at 50', () => {
-  // F7: fenced code blocks inside Markdown blockquotes are masked
+test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls through, lookup/digest lock-busy and symlink-refused before read, lookup limit clamped at 50, concurrent rename and denied write rollback', () => {
+  // F7: fenced code blocks inside Markdown blockquotes and quoted list items are masked
   assert.deepEqual(detectFirstUseFlags('> ~~~\n> SR (Stage Right)\n> ~~~'), []);
   assert.deepEqual(detectFirstUseFlags('>> ```\n>> Q2Q (Cue-to-Cue rehearsal)\n>> ```'), []);
+  assert.deepEqual(detectFirstUseFlags('> - ~~~text\n>   SR (Stage Right)\n>   ~~~'), []);
+  assert.deepEqual(detectFirstUseFlags('- ```\n  SR (Stage Right)\n  ```'), []);
 
-  // F8: quoted code before `index:` falls through to detect genuine inline parenthetical on same line
+  // F8: quoted code before `index:` AND `Index:` without delimiter both fall through to inline parentheticals
   const fall = detectFirstUseFlags('`Example` index: is the directive. SR (Stage Right) is our shorthand.');
   assert.equal(fall.length, 1);
   assert.equal(fall[0].term, 'SR');
   assert.equal(fall[0].definition, 'Stage Right');
+
+  const proseIdx = detectFirstUseFlags('Index: The first entry is SR (Stage Right).');
+  assert.equal(proseIdx.length, 1);
+  assert.equal(proseIdx[0].term, 'SR');
+  assert.equal(proseIdx[0].definition, 'Stage Right');
 
   // F10: lookupTerm caps limit > 50 to 50 instead of throwing
   let st = emptyState({ lastUpdated: '2026-10-15' });
@@ -1900,24 +1909,56 @@ test('Regressions round 7: post-check in-place edit restored, quoted fenced code
     assert.deepEqual(duringCodes, ['lock-busy', 'lock-busy']);
     assert.match(runSampleCommand(['--dir', dir, 'check']), /match \(1 entries, revision 1\)/);
 
-    // F6: an in-place manual edit landing AFTER the pre-rename check is caught via hard-link backup,
-    // restored atomically, and the log is rolled back
+    // F6: concurrent editor save via atomic rename over SYNTACTIC_INDEX.md is caught, preserved, and log rolls back
     const idxPath = join(dir, INDEX_FILE);
     const logBefore = readFileSync(join(dir, LOG_FILE), 'utf8');
+    const mdBefore = readFileSync(idxPath, 'utf8');
     assert.throws(
       () =>
         runSampleCommand(
           ['--dir', dir, 'capture', '--term', 'SL', '--definition', 'Stage Left', '--now', NOW],
           {
-            afterPreRenameCheck() {
-              // Simulate an in-place editor write modifying the existing inode right before renameSync
-              writeFileSync(idxPath, `${readFileSync(idxPath, 'utf8')}Manual note\n`);
+            afterLogWrite() {
+              const edTmp = join(dir, '.editor-tmp');
+              writeFileSync(edTmp, `${mdBefore}Manual note\n`, { mode: 0o600 });
+              renameSync(edTmp, idxPath);
             },
           },
         ),
       (err) => err.code === 'concurrent-edit',
     );
     assert.ok(readFileSync(idxPath, 'utf8').includes('Manual note'));
+    assert.equal(readFileSync(join(dir, LOG_FILE), 'utf8'), logBefore);
+
+    // Restore clean glossary and verify F9 symlink refusal on lookup & digest (broken symlink proves target is never opened)
+    writeFileSync(idxPath, mdBefore, { mode: 0o600 });
+    const symDir = join(base, 'sym-sample');
+    mkdirSync(symDir);
+    runSampleCommand(['--dir', symDir, 'init', '--now', NOW]);
+    rmSync(join(symDir, INDEX_FILE));
+    symlinkSync(join(base, 'does-not-exist-outside.md'), join(symDir, INDEX_FILE));
+    for (const argv of [
+      ['--dir', symDir, 'lookup', '--query', 'SR'],
+      ['--dir', symDir, 'digest'],
+      ['--dir', symDir, 'check'],
+    ]) {
+      assert.throws(() => runSampleCommand(argv), (err) => err.code === 'symlink-refused');
+    }
+
+    // F11: non-concurrent failure replacing SYNTACTIC_INDEX.md (e.g. replaced by symlink after log write) rolls back log
+    assert.throws(
+      () =>
+        runSampleCommand(
+          ['--dir', dir, 'capture', '--term', 'SL', '--definition', 'Stage Left', '--now', NOW],
+          {
+            afterLogWrite() {
+              rmSync(idxPath);
+              symlinkSync(join(base, 'outside.md'), idxPath);
+            },
+          },
+        ),
+      (err) => err.code === 'symlink-refused',
+    );
     assert.equal(readFileSync(join(dir, LOG_FILE), 'utf8'), logBefore);
   } finally {
     rmSync(base, { recursive: true, force: true });

@@ -594,8 +594,8 @@ export function lookupTerm(state, query, options = {}) {
 
 function maskCodeAndUrls(text) {
   let out = text;
-  // 1. Mask fenced code blocks (``` and ~~~, including inside Markdown blockquotes like `> ~~~`),
-  // preserving exact character offsets and newlines.
+  // 1. Mask fenced code blocks (``` and ~~~, including inside Markdown blockquotes and list items
+  // like `> ~~~` or `> - ~~~`), preserving exact character offsets and newlines.
   const lines = out.split('\n');
   let activeFenceChar = null;
   let activeFenceLen = 0;
@@ -611,6 +611,27 @@ function maskCodeAndUrls(text) {
     }
     return { depth, rest };
   };
+  const stripContainerPrefixes = (line) => {
+    let rest = line;
+    let quoteDepth = 0;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const q = rest.match(/^\s{0,3}>\s?/);
+      if (q) {
+        rest = rest.slice(q[0].length);
+        quoteDepth++;
+        changed = true;
+        continue;
+      }
+      const li = rest.match(/^\s*(?:[-*+]|\d{1,9}[.)])\s+/);
+      if (li) {
+        rest = rest.slice(li[0].length);
+        changed = true;
+      }
+    }
+    return { quoteDepth, rest };
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (activeFenceChar !== null) {
@@ -620,7 +641,7 @@ function maskCodeAndUrls(text) {
         activeFenceLen = 0;
         activeQuoteDepth = 0;
       } else {
-        const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
+        const closeRe = new RegExp(`^\\s*${activeFenceChar}{${activeFenceLen},}\\s*$`);
         lines[i] = ' '.repeat(line.length);
         if (closeRe.test(stripped.rest)) {
           activeFenceChar = null;
@@ -630,15 +651,15 @@ function maskCodeAndUrls(text) {
         continue;
       }
     }
-    const stripped = stripQuotePrefix(line, 16);
-    const open = stripped.rest.match(/^\s{0,3}(`{3,}|~{3,})/);
+    const container = stripContainerPrefixes(line);
+    const open = container.rest.match(/^\s*(`{3,}|~{3,})/);
     if (open) {
-      if (open[1][0] === '`' && stripped.rest.slice(open[0].length).includes('`')) {
+      if (open[1][0] === '`' && container.rest.slice(open[0].length).includes('`')) {
         continue;
       }
       activeFenceChar = open[1][0];
       activeFenceLen = open[1].length;
-      activeQuoteDepth = stripped.depth;
+      activeQuoteDepth = container.quoteDepth;
       lines[i] = ' '.repeat(line.length);
     }
   }
@@ -812,31 +833,33 @@ export function detectFirstUseFlags(text) {
     const mLine = maskedLines[li];
     const rLine = rawLines[li];
     // Explicit `index:` form: only treat a line as an explicit directive when BOTH the raw
-    // line and masked line start with `index:` (so quoted code before `index:` falls through
-    // to normal inline parenthetical detection on the rest of the line).
+    // line and masked line start with `index:`, the rhs has no masked code/URLs, AND a valid
+    // delimiter splits `<term>` and `<definition>` (otherwise fall through to inline scan).
     if (/^\s*index\s*:/i.test(rLine) && /^\s*index\s*:\s*(.+)$/i.test(mLine)) {
       const colonIdx = rLine.indexOf(':');
       const rhs = colonIdx >= 0 ? rLine.slice(colonIdx + 1) : '';
-      if (mLine.slice(colonIdx + 1) !== rhs) continue;
-      const split = splitExplicitIndexLine(rhs);
-      if (
-        split &&
-        split.term.length <= MAX_TERM_CHARS &&
-        split.definition.length <= MAX_DEFINITION_CHARS &&
-        !CONTROL_CHAR_RE.test(split.term) &&
-        !DEFINITION_BAD_CONTROL_RE.test(split.definition) &&
-        !containsSecret(split.term) &&
-        !containsSecret(split.definition) &&
-        !containsSecret(rLine)
-      ) {
-        results.push({
-          kind: 'explicit_index',
-          term: split.term,
-          definition: split.definition,
-          rawSpan: rLine.trim(),
-        });
+      if (mLine.slice(colonIdx + 1) === rhs) {
+        const split = splitExplicitIndexLine(rhs);
+        if (split) {
+          if (
+            split.term.length <= MAX_TERM_CHARS &&
+            split.definition.length <= MAX_DEFINITION_CHARS &&
+            !CONTROL_CHAR_RE.test(split.term) &&
+            !DEFINITION_BAD_CONTROL_RE.test(split.definition) &&
+            !containsSecret(split.term) &&
+            !containsSecret(split.definition) &&
+            !containsSecret(rLine)
+          ) {
+            results.push({
+              kind: 'explicit_index',
+              term: split.term,
+              definition: split.definition,
+              rawSpan: rLine.trim(),
+            });
+          }
+          continue;
+        }
       }
-      continue;
     }
 
     // Inline parenthetical form: <TERM> (<expansion>)
