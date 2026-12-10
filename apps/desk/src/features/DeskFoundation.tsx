@@ -103,6 +103,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
     draft: initialSiDraft,
     unsavedLocal: false,
     pendingSubmit: false,
+    errorFromStorage: false,
     error: '',
     notice: '',
   });
@@ -111,17 +112,22 @@ export function DeskFoundation(props: DeskFoundationProps) {
     const rev = props.confirmedSyntacticIndex?.revision;
     if (rev !== prevConfirmedSiRev.current) {
       prevConfirmedSiRev.current = rev;
-      // Only clear pending capture form/error once Retry/Reconcile or Save actually confirmed it (F3),
-      // while preserving an unsaved local size-refused draft when another term is removed (F6).
+      // Clear pending capture draft when Retry/Reconcile confirms it, and clear any storage
+      // error (e.g. retried Remove) once storage confirms the new revision (F3), while
+      // preserving an unsaved local size-refused draft when another term is removed (F6).
       setSiFormState((prev) => {
         if (prev.pendingSubmit) {
           return {
             draft: state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? { term: '', category: 'acronyms', definition: '' },
             unsavedLocal: false,
             pendingSubmit: false,
+            errorFromStorage: false,
             error: '',
             notice: prev.notice,
           };
+        }
+        if (prev.errorFromStorage) {
+          return { ...prev, errorFromStorage: false, error: '' };
         }
         return prev;
       });
@@ -377,7 +383,13 @@ export function DeskFoundation(props: DeskFoundationProps) {
     onSessionRename: openSessionRename, onSessionPin: props.onSessionPin, readOnly,
   };
   return (
-    <div className="desk-foundation" data-theme={theme}>
+    <div
+      className="desk-foundation"
+      data-theme={theme}
+      data-preview-refresh-hold={
+        siFormState.unsavedLocal || siFormState.pendingSubmit ? 'si-unsaved-draft' : undefined
+      }
+    >
       <a className="skip-link" href="#desk-main">Skip to main content</a>
       <div className="cloud-banner"><span className="cloud-banner-dot" /><span>{runtime.mode === 'native-proof' ? 'Native join proof · invented data only' : 'Sample preview · sample data only'}</span><span className="cloud-banner-note">A foundation you can try.</span></div>
       <div ref={workspace} className={`desk-layout rail-${layout.mode}${railRevealed ? ' rail-revealed' : ''}${desktopDetails ? ' details-visible' : ''}`} style={{

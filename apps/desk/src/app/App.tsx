@@ -211,9 +211,21 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
       return { ok: false, error: error instanceof Error ? error.message : 'The Syntactic Index change could not be applied.' };
     }
     if (next === current) {
-      // F12: if a prior sample load or glossary write is still awaiting storage confirmation,
-      // wait for its real outcome rather than returning success prematurely.
+      // F12: if a prior sample load, glossary write, or Retry/Reconcile is still awaiting
+      // storage confirmation, wait for its real outcome rather than returning success early.
       if (pendingSiMutation.current) return pendingSiMutation.current;
+      if (retrying.current || pending.current > 0) {
+        await tail.current;
+        if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.', queued: true };
+        const latestProblem = writeProblem.current as Problem | null;
+        if (latestProblem || savedRevision.current !== current.revision) {
+          return {
+            ok: false,
+            error: latestProblem?.message ?? 'The Syntactic Index change has not been confirmed by storage yet.',
+            queued: true,
+          };
+        }
+      }
       return { ok: true };
     }
     if (next.schemaVersion === 2 && !runs.canSaveEdits(next)) {
@@ -231,9 +243,9 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
     pendingPromise = (async () => {
       try {
         const attempt = await save(next);
-        if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.' };
+        if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.', queued: true };
         if (attempt.kind !== 'saved') {
-          return { ok: false, error: attempt.error };
+          return { ok: false, error: attempt.error, queued: true };
         }
         return { ok: true };
       } finally {
@@ -686,7 +698,7 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
           onWorkCreate={(goalId, title) => dispatch({ type: 'add-work', goalId, title, roadmapColumn: 'suggested' })}
           onMemoryCommand={(command) => dispatch(command)}
           confirmedSyntacticIndex={confirmedSyntacticIndex}
-          siMutationPending={siMutationPending}
+          siMutationPending={siMutationPending || retryPending}
           siSaveBlockedReason={problem ? SI_SAVE_BLOCKED_MESSAGE : undefined}
           onSyntacticIndexDraft={dispatchSyntacticIndexDraft}
           onSyntacticIndexMutate={dispatchSyntacticIndexMutate}

@@ -228,7 +228,22 @@ function validEntryObject(value: unknown, maxUpdatedAt: string): value is SiEntr
   return true;
 }
 
-const MAX_NORMALIZED_TERM_CHARS = MAX_TERM_CHARS * 2;
+// Unicode NFC + toLowerCase() can expand certain characters up to 18x (e.g. U+FB2C expands 3x).
+const MAX_NORMALIZED_TERM_CHARS = MAX_TERM_CHARS * 18;
+
+function sameSiEntry(left: SiEntry | null, right: SiEntry | null): boolean {
+  if (left === null || right === null) return left === right;
+  return (
+    left.term === right.term &&
+    left.normalizedTerm === right.normalizedTerm &&
+    left.category === right.category &&
+    left.definition === right.definition &&
+    left.status === right.status &&
+    left.source === right.source &&
+    left.updatedAt === right.updatedAt &&
+    left.updatedBy === right.updatedBy
+  );
+}
 
 function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRecord {
   if (
@@ -403,8 +418,8 @@ export function validateSyntacticIndexFields(
         if (!target || target.index >= index || target.record.kind === 'undo') return false;
         if (target.record.undoneBy !== record.opId) return false;
         if (
-          JSON.stringify(record.before) !== JSON.stringify(target.record.after) ||
-          JSON.stringify(record.after) !== JSON.stringify(target.record.before)
+          !sameSiEntry(record.before, target.record.after) ||
+          !sameSiEntry(record.after, target.record.before)
         ) {
           return false;
         }

@@ -32,7 +32,9 @@ import type { DeskState, SyntacticIndexCommand, SyntacticIndexDraft } from '../d
 import { Icon } from '../ui/Icon';
 import './syntactic-index.css';
 
-export type SyntacticIndexCommandResult = { ok: true } | { ok: false; error: string };
+export type SyntacticIndexCommandResult =
+  | { ok: true }
+  | { ok: false; error: string; queued?: boolean };
 
 export interface SyntacticIndexFormState {
   draft: SyntacticIndexDraft;
@@ -40,6 +42,8 @@ export interface SyntacticIndexFormState {
   unsavedLocal: boolean;
   /** True while a submitted capture awaits storage confirmation or Retry/Reconcile (F3). */
   pendingSubmit: boolean;
+  /** True when `error` came from a queued storage failure that Retry/Reconcile can clear (F3). */
+  errorFromStorage: boolean;
   error: string;
   notice: string;
 }
@@ -143,11 +147,11 @@ export function SyntacticIndexPage({
   const undoableRemove = useMemo(() => latestUndoableRemove(si), [si]);
   const renderedMarkdown = useMemo(() => renderDeskSyntacticIndexMarkdown(si), [si]);
 
-  const setError = (error: string) =>
-    onFormStateChange((prev) => ({ ...prev, error, notice: '' }));
+  const setError = (error: string, fromStorage = false) =>
+    onFormStateChange((prev) => ({ ...prev, error, errorFromStorage: fromStorage, notice: '' }));
 
   const setNotice = (nextNotice: string) =>
-    onFormStateChange((prev) => ({ ...prev, error: '', notice: nextNotice }));
+    onFormStateChange((prev) => ({ ...prev, error: '', errorFromStorage: false, notice: nextNotice }));
 
   const checkPasteForSecret = (
     event: ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>,
@@ -187,6 +191,7 @@ export function SyntacticIndexPage({
         draft: candidate,
         unsavedLocal: true,
         pendingSubmit: false,
+        errorFromStorage: false,
         error: res.error,
         notice: '',
       }));
@@ -197,6 +202,7 @@ export function SyntacticIndexPage({
       draft: candidate,
       unsavedLocal: false,
       pendingSubmit: false,
+      errorFromStorage: false,
       error: '',
     }));
   };
@@ -204,7 +210,8 @@ export function SyntacticIndexPage({
   const runMutation = async (
     command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>,
     confirmedMessage: string,
-    onError: (message: string) => void = setError,
+    onError: (message: string, queued?: boolean) => void = (message, queued) =>
+      setError(message, Boolean(queued)),
   ): Promise<boolean> => {
     if (blocked || mutating) return false;
     setBusy(true);
@@ -212,7 +219,7 @@ export function SyntacticIndexPage({
     try {
       const result = await onMutateCommand(command);
       if (!result.ok) {
-        onError(result.error);
+        onError(result.error, result.queued);
         return false;
       }
       setNotice(confirmedMessage);
@@ -232,7 +239,7 @@ export function SyntacticIndexPage({
       setError(SI_SECRET_REFUSAL_MESSAGE);
       return;
     }
-    onFormStateChange((prev) => ({ ...prev, pendingSubmit: true, error: '', notice: '' }));
+    onFormStateChange((prev) => ({ ...prev, error: '', errorFromStorage: false, notice: '' }));
     const ok = await runMutation(
       {
         type: 'si-capture',
@@ -243,15 +250,23 @@ export function SyntacticIndexPage({
         source: 'manual',
       },
       `Saved "${term}" to Syntactic Index.`,
-      (error) =>
-        // Keep `pendingSubmit: true` when storage failed so Retry/Reconcile clears the form + error once confirmed (F3).
-        onFormStateChange((prev) => ({ ...prev, error, notice: '' })),
+      (error, queued) =>
+        // Only mark `pendingSubmit: true` when storage actually queued the capture (so Retry
+        // clears it on confirmation), never on a pre-save validation or 1 MiB size refusal (F6).
+        onFormStateChange((prev) => ({
+          ...prev,
+          pendingSubmit: Boolean(queued),
+          errorFromStorage: Boolean(queued),
+          error,
+          notice: '',
+        })),
     );
     if (ok) {
       onFormStateChange({
         draft: DEFAULT_DRAFT,
         unsavedLocal: false,
         pendingSubmit: false,
+        errorFromStorage: false,
         error: '',
         notice: `Saved "${term}" to Syntactic Index.`,
       });
@@ -435,6 +450,7 @@ export function SyntacticIndexPage({
                   draft: DEFAULT_DRAFT,
                   unsavedLocal: false,
                   pendingSubmit: false,
+                  errorFromStorage: false,
                   error: '',
                   notice: '',
                 });

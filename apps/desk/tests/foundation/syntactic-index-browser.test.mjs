@@ -429,6 +429,16 @@ test('F6: crossing 1 MiB workspace size limit keeps safe pasted text editable ev
     await expect(page.locator('[data-si-error]')).toContainText(
       'This workspace is at its size limit, so that glossary change was not saved.',
     );
+    // Clicking Save term after a size refusal must NOT arm pendingSubmit or erase the draft on later removal (F6).
+    await page.getByRole('button', { name: 'Save term' }).click();
+    await expect(page.locator('[data-si-error]')).toContainText(
+      'This workspace is at its size limit, so that glossary change was not saved.',
+    );
+    // Switching to Chosen memories keeps data-preview-refresh-hold active for the unsaved local draft (F6).
+    await page.getByRole('tab', { name: 'Chosen memories' }).click();
+    await expect(page.locator('[data-preview-refresh-hold]')).toHaveCount(1);
+    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
+
     // Safe pasted text stays editable in the form even after removing another term (F6).
     await expect(page.getByLabel('Definition', { exact: true })).toHaveValue(longSafeDef);
     await page.locator('[data-si-term="sr"]').getByRole('button', { name: 'Remove' }).click();

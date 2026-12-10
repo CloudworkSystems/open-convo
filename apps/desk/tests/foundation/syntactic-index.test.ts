@@ -375,7 +375,7 @@ test('validateState refuses tampered syntacticIndex, corrupt undo logs, future d
   });
   assert.equal(validateState(danglingUndo).valid, false);
 
-  // F13: 120-character term starting with İ (lowercases to 121 code units) must pass validation.
+  // F13: 120-character terms that expand under Unicode normalization/lowercasing (İ -> 121, U+FB2C -> 360) must pass.
   const istanbulTerm = `İ${'a'.repeat(119)}`;
   assert.equal(istanbulTerm.length, 120);
   const withIstanbul = applyCommand(
@@ -384,6 +384,47 @@ test('validateState refuses tampered syntacticIndex, corrupt undo logs, future d
     options,
   );
   assert.equal(validateState(withIstanbul).valid, true);
+
+  const hebrewExpandedTerm = '\uFB2C'.repeat(120);
+  assert.equal(hebrewExpandedTerm.length, 120);
+  const withHebrew = applyCommand(
+    base,
+    { type: 'si-capture', term: hebrewExpandedTerm, category: 'proper-nouns', definition: 'Invented expanded Unicode term.' },
+    options,
+  );
+  assert.equal(validateState(withHebrew).valid, true);
+
+  // F4: valid Undo whose snapshot keys were reordered (as macOS NSDictionary serialization can do) must still validate.
+  const tuned = applyCommand(
+    base,
+    {
+      type: 'si-tune',
+      term: 'Q2Q',
+      expectedRevision: base.syntacticIndex!.revision,
+      definition: 'Updated Q2Q cue rehearsal.',
+    },
+    options,
+  );
+  const tuneOpId = tuned.syntacticIndex!.log.at(-1)!.opId;
+  const undone = applyCommand(
+    tuned,
+    { type: 'si-undo', opId: tuneOpId, expectedRevision: tuned.syntacticIndex!.revision },
+    options,
+  );
+  const reordered = structuredClone(undone);
+  const undoRecord = reordered.syntacticIndex!.log.at(-1)!;
+  const b = undoRecord.before!;
+  undoRecord.before = {
+    updatedBy: b.updatedBy,
+    updatedAt: b.updatedAt,
+    source: b.source,
+    status: b.status,
+    definition: b.definition,
+    category: b.category,
+    normalizedTerm: b.normalizedTerm,
+    term: b.term,
+  };
+  assert.equal(validateState(reordered).valid, true);
 
   // F4: lastUpdated in the future relative to workspace updatedAt must fail load validation.
   const futureDate = structuredClone(base);
