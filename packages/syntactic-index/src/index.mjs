@@ -592,6 +592,25 @@ export function lookupTerm(state, query, options = {}) {
   };
 }
 
+const HTML_CLOSE_RE = Object.freeze({
+  code: /<\/code\s*>/i,
+  pre: /<\/pre\s*>/i,
+  script: /<\/script\s*>/i,
+  style: /<\/style\s*>/i,
+  textarea: /<\/textarea\s*>/i,
+});
+const HTML_COMMENT_END_RE = /--!?>/;
+
+function isClosingFence(rest, char, minLen) {
+  let run = 0;
+  while (run < rest.length && rest[run] === char) run++;
+  if (run < minLen) return false;
+  for (let k = run; k < rest.length; k++) {
+    if (rest[k] !== ' ' && rest[k] !== '\t') return false;
+  }
+  return true;
+}
+
 function maskInlineCodeAndHtml(blockText, isHtmlBlock) {
   // Single left-to-right pass preserving exact character offsets and newlines.
   // - Inside a CommonMark Type 6 HTML block (e.g. `<p>...</p>`), Markdown backticks are not parsed:
@@ -640,9 +659,9 @@ function maskInlineCodeAndHtml(blockText, isHtmlBlock) {
     if (blockText[i] === '<') {
       const slice = blockText.slice(i);
       if (slice.startsWith('<!--')) {
-        const end = slice.indexOf('-->', 4);
-        if (end !== -1) {
-          const spanLen = end + 3;
+        const endM = HTML_COMMENT_END_RE.exec(slice.slice(4));
+        if (endM) {
+          const spanLen = 4 + endM.index + endM[0].length;
           out += slice.slice(0, spanLen).replace(/[^\n]/g, ' ');
           i += spanLen;
           continue;
@@ -653,9 +672,9 @@ function maskInlineCodeAndHtml(blockText, isHtmlBlock) {
         const gt = slice.indexOf('>');
         if (gt !== -1) {
           const tag = openM[1].toLowerCase();
-          const closeRe = new RegExp(`</${tag}\\s*>`, 'i');
+          const closeRe = HTML_CLOSE_RE[tag];
           const afterOpen = slice.slice(gt + 1);
-          const closeM = closeRe.exec(afterOpen);
+          const closeM = closeRe ? closeRe.exec(afterOpen) : null;
           if (closeM) {
             const spanLen = gt + 1 + closeM.index + closeM[0].length;
             out += slice.slice(0, spanLen).replace(/[^\n]/g, ' ');
@@ -694,10 +713,10 @@ function maskCodeAndUrls(text) {
     // CommonMark §4.6 Type 1: raw code/script/style/textarea blocks -> mask through closing tag.
     const rawM = s.match(/^<(pre|script|style|textarea)(?:[\s>]|$)/i);
     if (rawM) {
-      return { mask: true, endRe: new RegExp(`</${rawM[1]}\\s*>`, 'i') };
+      return { mask: true, endRe: HTML_CLOSE_RE[rawM[1].toLowerCase()] };
     }
     // CommonMark §4.6 Types 2-5: comments, processing instructions, CDATA, declarations -> mask through delimiter.
-    if (/^<!--/.test(s)) return { mask: true, endRe: /-->/ };
+    if (/^<!--/.test(s)) return { mask: true, endRe: HTML_COMMENT_END_RE };
     if (/^<\?/.test(s)) return { mask: true, endRe: /\?>/ };
     if (/^<!\[CDATA\[/i.test(s)) return { mask: true, endRe: /\]\]>/ };
     if (/^<![A-Za-z]/.test(s)) return { mask: true, endRe: />/ };
@@ -751,7 +770,8 @@ function maskCodeAndUrls(text) {
         if (embedded) {
           const tagPos = pos + embedded.index;
           const sub = lineOut.slice(tagPos);
-          const endRe = embedded[0] === '<!--' ? /-->/ : new RegExp(`</${embedded[1]}\\s*>`, 'i');
+          const endRe =
+            embedded[0] === '<!--' ? HTML_COMMENT_END_RE : HTML_CLOSE_RE[embedded[1].toLowerCase()];
           const endM = endRe.exec(sub);
           if (endM) {
             const endPos = tagPos + endM.index + endM[0].length;
@@ -928,8 +948,7 @@ function maskCodeAndUrls(text) {
       lineBlockIds[i] = ++currentBlockId;
       if (ind.cols <= 3 && ind.nextIdx < line.length) {
         const rest = line.slice(ind.nextIdx);
-        const closeRe = new RegExp(`^${activeFence.char}{${activeFence.len},}[ \\t]*$`);
-        if (closeRe.test(rest)) {
+        if (isClosingFence(rest, activeFence.char, activeFence.len)) {
           activeFence = null;
         }
       }
