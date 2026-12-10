@@ -116,18 +116,19 @@ test('buildAtlasScene projects packages/atlas-index graph and packages/atlas-lin
   assert.equal(resolved.kind, 'markdown-link');
   assert.equal(resolved.status, 'confirmed');
 
-  // Broken markdown link creates a missing-target ghost node and carries the repairable hint.
+  // Broken markdown link creates a missing-target ghost node and carries the canonical wiki-relative repair candidate path.
   const movedEdge = sceneA.edges.find((e) => e.kind === 'broken-link' && e.detail === '../old/seeds.md');
   assert.ok(movedEdge);
   assert.equal(movedEdge.status, 'broken');
   assert.ok(movedEdge.target.startsWith('missing-target:'));
   assert.deepEqual(movedEdge.repairHint, {
     repairable: true,
-    candidatePaths: ['seeds.md'],
+    candidatePaths: ['garden/seeds.md'],
   });
   const ghost = sceneA.nodes.find((n) => n.id === movedEdge.target);
   assert.ok(ghost);
   assert.equal(ghost.kind, 'missing-target');
+  assert.equal(ghost.label, 'old/seeds.md');
   assert.deepEqual(ghost.healthFlags, ['missing-target']);
 
   // Broken wiki link [[missing-guide|Missing]] resolves its needsYou hint via normalized [[missing-guide]] detail.
@@ -212,6 +213,89 @@ test('buildAtlasScene rejects reserved IDs, control characters, and dangling lin
   assert.deepEqual(scene.nodes.map((n) => n.id), ['wiki-note:good.md']);
   assert.deepEqual(scene.edges, []);
   assert.equal(scene.warnings.length, 4);
+});
+
+test('missing-target ghost identities distinguish source-relative markdown links from shared paths and global wiki links', () => {
+  const movedText = '# Target\n\nMoved across folders.\n';
+  const beforeSnapshot = {
+    notes: [{ path: 'old/target.md', sha256: sha256(movedText) }],
+  };
+  const notes = [
+    {
+      path: 'a/source.md',
+      text: [
+        '# A',
+        '[Local missing](missing.md)',
+        '[Shared missing](../shared/missing.md)',
+        '[[global-missing]]',
+        '[Moved](../old/target.md#heading)',
+      ].join('\n'),
+    },
+    {
+      path: 'b/source.md',
+      text: [
+        '# B',
+        '[Local missing](missing.md)',
+        '[Shared missing](../shared/missing.md)',
+        '[[global-missing]]',
+      ].join('\n'),
+    },
+    {
+      path: 'b/target.md',
+      text: movedText,
+    },
+  ];
+
+  const wiki = extractAtlasGraph(notes);
+  const repairs = planRepairs(notes, beforeSnapshot);
+  const scene = buildAtlasScene({ wiki, repairs });
+
+  // a/source.md -> missing.md and b/source.md -> missing.md resolve to two distinct ghost nodes.
+  const aLocal = scene.edges.find((e) => e.source === 'wiki-note:a/source.md' && e.detail === 'missing.md');
+  const bLocal = scene.edges.find((e) => e.source === 'wiki-note:b/source.md' && e.detail === 'missing.md');
+  assert.ok(aLocal && bLocal);
+  assert.notEqual(aLocal.target, bLocal.target);
+  const aGhost = scene.nodes.find((n) => n.id === aLocal.target);
+  const bGhost = scene.nodes.find((n) => n.id === bLocal.target);
+  assert.equal(aGhost?.label, 'a/missing.md');
+  assert.equal(bGhost?.label, 'b/missing.md');
+  assert.equal(aGhost?.degree.in, 1);
+  assert.equal(bGhost?.degree.in, 1);
+
+  // Both notes linking to ../shared/missing.md legitimately converge on one shared/missing.md ghost node.
+  const aShared = scene.edges.find((e) => e.source === 'wiki-note:a/source.md' && e.detail === '../shared/missing.md');
+  const bShared = scene.edges.find((e) => e.source === 'wiki-note:b/source.md' && e.detail === '../shared/missing.md');
+  assert.ok(aShared && bShared);
+  assert.equal(aShared.target, bShared.target);
+  const sharedGhost = scene.nodes.find((n) => n.id === aShared.target);
+  assert.equal(sharedGhost?.label, 'shared/missing.md');
+  assert.equal(sharedGhost?.degree.in, 2);
+
+  // Both notes linking to [[global-missing]] share one global wiki ghost node.
+  const aWiki = scene.edges.find((e) => e.source === 'wiki-note:a/source.md' && e.detail === '[[global-missing]]');
+  const bWiki = scene.edges.find((e) => e.source === 'wiki-note:b/source.md' && e.detail === '[[global-missing]]');
+  assert.ok(aWiki && bWiki);
+  assert.equal(aWiki.target, bWiki.target);
+  assert.equal(scene.nodes.find((n) => n.id === aWiki.target)?.degree.in, 2);
+
+  // Repair candidate path uses canonical wiki-relative note path ('b/target.md'), not '../b/target.md#heading'.
+  const movedEdge = scene.edges.find((e) => e.source === 'wiki-note:a/source.md' && e.detail === '../old/target.md#heading');
+  assert.ok(movedEdge);
+  assert.deepEqual(movedEdge.repairHint, {
+    repairable: true,
+    candidatePaths: ['b/target.md'],
+  });
+
+  // Even when planRepairs output is JSON-round-tripped (stripping non-enumerable `dest`), candidatePaths still resolves to 'b/target.md'.
+  const jsonRepairs = JSON.parse(JSON.stringify(repairs)) as AtlasLinkRepairPlanInput;
+  const sceneFromJson = buildAtlasScene({ wiki, repairs: jsonRepairs });
+  const movedEdgeFromJson = sceneFromJson.edges.find(
+    (e) => e.source === 'wiki-note:a/source.md' && e.detail === '../old/target.md#heading',
+  );
+  assert.deepEqual(movedEdgeFromJson?.repairHint, {
+    repairable: true,
+    candidatePaths: ['b/target.md'],
+  });
 });
 
 test('atlas-scene.ts stays renderer-agnostic with zero third-party graph imports', () => {

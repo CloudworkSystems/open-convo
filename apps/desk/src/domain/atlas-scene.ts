@@ -124,7 +124,15 @@ export interface AtlasIndexGraphInput {
 
 /** Matches packages/atlas-links planRepairs(notes, snapshot) output. */
 export interface AtlasLinkRepairPlanInput {
-  repairs?: readonly { path: string; line: number; from: string; to: string; detail?: string }[];
+  repairs?: readonly {
+    path: string;
+    line: number;
+    from: string;
+    to: string;
+    /** Canonical wiki-relative destination note path (present as `dest` on planRepairs() results). */
+    dest?: string;
+    detail?: string;
+  }[];
   needsYou?: readonly {
     path: string;
     line: number;
@@ -242,7 +250,90 @@ function extractNeedsYouDetail(link: string): string | null {
   return null;
 }
 
-function buildRepairLookup(repairs?: AtlasLinkRepairPlanInput | null): Map<string, AtlasRepairHint> {
+function parentDir(notePath: string): string {
+  const slash = notePath.lastIndexOf('/');
+  return slash < 0 ? '' : notePath.slice(0, slash);
+}
+
+/** Resolve a source-relative markdown link destination into a canonical wiki-relative path. */
+function resolveMarkdownTargetPath(sourcePath: string, rawDest: string): string | null {
+  let dest = rawDest.trim();
+  if (dest.startsWith('<') && dest.endsWith('>')) dest = dest.slice(1, -1).trim();
+  const cut = dest.search(/[?#]/);
+  if (cut >= 0) dest = dest.slice(0, cut);
+  if (!dest || dest.startsWith('/') || dest.includes('\\') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(dest)) return null;
+  const parts = parentDir(sourcePath) ? parentDir(sourcePath).split('/') : [];
+  for (const segment of dest.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded === '.' || decoded === '..' || CONTROL.test(decoded)
+      || decoded.includes('/') || decoded.includes('\\')) return null;
+    parts.push(decoded);
+  }
+  return parts.length > 0 ? parts.join('/') : null;
+}
+
+/** Canonical identity and label for an unresolved target, separating source-relative markdown links from global wiki links. */
+function unresolvedTargetIdentity(edge: AtlasIndexGraphEdgeInput): { canonicalKey: string; label: string } {
+  const cleanDetail = edge.detail.trim() || 'missing-target';
+  if (edge.kind === 'wiki-link') {
+    return {
+      canonicalKey: `wiki:${cleanDetail.normalize('NFC')}`,
+      label: cleanDetail,
+    };
+  }
+  const resolved = resolveMarkdownTargetPath(edge.source, cleanDetail);
+  if (resolved) {
+    return {
+      canonicalKey: `md:${resolved.normalize('NFC')}`,
+      label: resolved,
+    };
+  }
+  return {
+    canonicalKey: `md-raw:${parentDir(edge.source).normalize('NFC')}\0${cleanDetail.normalize('NFC')}`,
+    label: cleanDetail,
+  };
+}
+
+function resolveRepairCandidatePath(
+  item: NonNullable<AtlasLinkRepairPlanInput['repairs']>[number],
+  knownPaths: readonly string[],
+): string {
+  if (typeof item.dest === 'string' && item.dest.trim()) {
+    return item.dest.trim();
+  }
+  const to = item.to.trim();
+  const stripped = to.replace(/[?#].*$/, '');
+  if (stripped.toLowerCase().endsWith('.md')) {
+    return resolveMarkdownTargetPath(item.path, to) ?? stripped;
+  }
+  const withExt = `${to}.md`;
+  const nfcWithExt = withExt.normalize('NFC');
+  const exact = knownPaths.find((candidate) => candidate.normalize('NFC') === nfcWithExt);
+  if (exact) return exact;
+  const basenameMatches = knownPaths.filter((candidate) => {
+    const slash = candidate.lastIndexOf('/');
+    const base = slash < 0 ? candidate : candidate.slice(slash + 1);
+    return base.normalize('NFC').toLowerCase() === nfcWithExt.toLowerCase();
+  });
+  if (basenameMatches.length === 1) return basenameMatches[0];
+  return withExt;
+}
+
+function buildRepairLookup(
+  repairs: AtlasLinkRepairPlanInput | null | undefined,
+  knownPaths: readonly string[],
+): Map<string, AtlasRepairHint> {
   const map = new Map<string, AtlasRepairHint>();
   if (!repairs) return map;
   const setIfMissing = (notePath: string, detail: string | undefined | null, hint: AtlasRepairHint) => {
@@ -251,7 +342,8 @@ function buildRepairLookup(repairs?: AtlasLinkRepairPlanInput | null): Map<strin
     if (!map.has(key)) map.set(key, hint);
   };
   for (const item of repairs.repairs ?? []) {
-    const hint: AtlasRepairHint = { repairable: true, candidatePaths: Object.freeze([item.to]) };
+    const resolvedDest = resolveRepairCandidatePath(item, knownPaths);
+    const hint: AtlasRepairHint = { repairable: true, candidatePaths: Object.freeze([resolvedDest]) };
     const from = item.from.trim();
     setIfMissing(item.path, item.detail, hint);
     setIfMissing(item.path, from, hint);
@@ -336,8 +428,9 @@ export function buildAtlasScene(input: AtlasSceneInput = {}): AtlasScene {
     edgeMap.set(id, { id, ...edge });
   };
 
-  const repairLookup = buildRepairLookup(input.repairs);
   const wiki = input.wiki;
+  const knownWikiPaths = wiki ? wiki.nodes.map((note) => note.path) : [];
+  const repairLookup = buildRepairLookup(input.repairs, knownWikiPaths);
   const includeNav = input.includeGeneratedNavigation === true;
 
   if (wiki) {
@@ -402,14 +495,14 @@ export function buildAtlasScene(input: AtlasSceneInput = {}): AtlasScene {
           detail: edge.detail,
         });
       } else {
-        const cleanDetail = edge.detail.trim() || 'missing-target';
-        const ghostKey = stableHash(cleanDetail.normalize('NFC'));
+        const { canonicalKey, label } = unresolvedTargetIdentity(edge);
+        const ghostKey = stableHash(canonicalKey);
         const ghostId = `missing-target:${ghostKey}`;
         ensureNode({
           id: ghostId,
           recordId: ghostKey,
           kind: 'missing-target',
-          label: cleanDetail,
+          label,
           flags: ['missing-target'],
         });
         const repairHint = repairLookup.get(`${edge.source}\0${edge.detail}`);
