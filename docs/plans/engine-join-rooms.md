@@ -27,7 +27,7 @@ refusal; Phase A3: cumulative `engine-helper` Contract v4 with all 16 `rooms.*`
 operations, Seatbelt `protectedDirs` inclusion of `--rooms-dir`, dynamic 1 MiB
 page trimming, Test-mode `rooms.importLegacy` hard refusal, and 50 pinned shared
 vectors) are built, independently verified (`PASS`), and merged on CONVO-CORE
-`main` (`0341fa3`). This plan brings the app and Desk half into OPEN-CONVO
+`main` (`f33bf53`). This plan brings the app and Desk half into OPEN-CONVO
 through the normal plan-before-code process.
 
 ## In Plain Words
@@ -545,6 +545,34 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
    (v1 logbook-only, v2 logbook+memory, v3 logbook+memory+fence), while setting
    `--rooms-dir` with missing or invalid v4 prerequisites refuses startup
    cleanly instead of silently downgrading.
+6. **Code-PR hardening requirements carried into PR 2a / PR 2b & engine follow-up
+   (must be satisfied and unit-tested before PR 2b merges):**
+   - **No production Keychain in Test mode:** Reject `TCA_TEST_MODE=1` combined
+     with `--keys keychain` with exit code `2` before opening any Keychain
+     provider (enforced in CONVO-CORE `helper/main.ts` and tested without
+     accessing Keychain).
+   - **Verified local-only Ollama model & reserved output budget:** On every
+     `transport: "local-ollama"` dispatch and retry, verify via `OllamaCatalog`
+     and `OllamaClient.bind` that the selected model is genuinely local (not
+     cloud-backed or silently changed — refusing to send any prompt if
+     cloud-backed or changed) and enforce a per-transport prompt budget inside
+     `LocalChatCore`'s 262,144-byte combined input+output limit that reserves
+     output space while retaining the addressed message (tested with a long
+     room history and a cloud-backed/changed model refusal).
+   - **Helper-restart vs. app-crash ownership & attempt-bound terminal
+     reports:** Track the active native coordinator/worker lifecycle separately
+     from `engine-helper`'s PID so an engine-helper timeout/restart never makes
+     a still-running supervised CLI or native Ollama turn retryable until the
+     worker is confirmed stopped (tested separately from full app crash); bind
+     terminal `delivered`/`unknown` reports to the active `attempt` / `jobId`
+     under `rooms.lock` so a delayed result from attempt 1 can never finish or
+     cancel attempt 2; and keep room-event and ownership commits recoverable
+     together (testing a simulated failure on the second write so a failed
+     removal never leaves the seat gone while its worker keeps running).
+   - **Durable multi-seat Stop across relaunch:** Record Stop durably on the
+     owner turn so stopping seat 1 of a two-seat message pauses the entire
+     owner turn without spending seat 2's turn and stays stopped after
+     reopening the app (tested in PR 2b and verified in Owner Trial Check 7).
 
 ## Pull Requests, In Order
 
@@ -667,18 +695,23 @@ services only):
    `build-deferred-slice-6`, plain-English notice, zero log mutation, zero
    writable worker launched, and that the active turn is NOT interrupted by a
    refused `"build this"` message.
-7. **Stop (during dispatch AND during retry approval) / Force-Quit recovery,
-   explicit Retry, & oversized reply:** Test clicking **Stop** mid-turn,
-   clicking **Stop** while a retry is waiting on approval (`retry-pending ->
-   unknown`, confirming Retry works again and any late approval is ignored),
-   force-killing (`SIGKILL`) mid-turn, and a seat returning a reply exceeding
-   20,000 characters (`reply-too-long`); confirm worker process groups exit
-   cleanly, relaunch reconciles dangling `"sent"` -> `"unknown"` via
-   `rooms.resume` without auto-resending (and leaves any delivery owned by
-   another live process untouched), oversized replies record `"unknown"`
-   without truncating, and clicking **Retry** re-dispatches cleanly through
-   `FencedAgentLauncher` with the same `deliveryRequestId` (no double-counted
-   turn budget) and a fresh per-attempt `jobId`.
+7. **Stop (during dispatch, during retry approval, AND across relaunch in a
+   two-seat room) / Force-Quit / Helper-Restart recovery, explicit Retry, &
+   oversized reply:** Test clicking **Stop** mid-turn on seat 1 of a two-seat
+   message and reopening the app (confirming seat 2 stays paused and does not
+   auto-start on relaunch), clicking **Stop** while a retry is waiting on
+   approval (`retry-pending -> unknown`, confirming Retry works again and any
+   late approval is ignored), force-killing (`SIGKILL`) the app mid-turn,
+   restarting only `engine-helper` while a supervised seat is active
+   (confirming it is not offered for duplicate Retry while still running), and
+   a seat returning a reply exceeding 20,000 characters (`reply-too-long`);
+   confirm worker process groups exit cleanly, relaunch reconciles dangling
+   `"sent"` -> `"unknown"` via `rooms.resume` without auto-resending (and
+   leaves any delivery owned by another live process untouched), oversized
+   replies record `"unknown"` without truncating, and clicking **Retry**
+   re-dispatches cleanly through `FencedAgentLauncher` with the same
+   `deliveryRequestId` (no double-counted turn budget) and a fresh per-attempt
+   `jobId`.
 8. **Failure, consent, conflict, & isolation checks (covering every "When It
    Goes Wrong" outcome):**
    - **Unset `--rooms-dir`, half-configured v4, stuck helper, & version

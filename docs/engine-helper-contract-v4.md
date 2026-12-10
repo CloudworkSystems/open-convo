@@ -53,12 +53,15 @@ Nothing here connects the Mac app or Desk to the v4 helper. Pull requests 2a,
 - `--keys` keeps the exact Contract v2/v3 semantics (`memory`, `test-keychain`,
   `keychain`), using Keychain service `convo-core.rooms-key` (or
   `convo-core.rooms-key.test` under `--keys test-keychain`, refusing non-`*.test`
-  service names). When `--keys test-keychain` (or `TCA_TEST_MODE=1`) is active,
-  the helper enables True Convo Test path guards and refuses real `~/.tca/*`
-  and `~/.dpi/*` paths (resolved through symlinks, including dangling symlinks
-  and macOS case-insensitive APFS matching) for `--rooms-dir`, room attachments,
-  seat folders, and `readFirst` files, and **hard-refuses `rooms.importLegacy`**
-  with `rule-refused`.
+  service names). Under `--contract 4`, passing `--keys keychain` while
+  `TCA_TEST_MODE=1` is **rejected immediately (exit code `2`) before opening
+  any Keychain provider**, so a Test run can never touch the production
+  Keychain service. When `--keys test-keychain` (or `TCA_TEST_MODE=1`) is
+  active, the helper enables True Convo Test path guards and refuses real
+  `~/.tca/*` and `~/.dpi/*` paths (resolved through symlinks, including
+  dangling symlinks and macOS case-insensitive APFS matching) for `--rooms-dir`,
+  room attachments, seat folders, and `readFirst` files, and **hard-refuses
+  `rooms.importLegacy`** with `rule-refused`.
 - Read and probe operations (`hello`, `rooms.list`, `rooms.get`, and
   `rooms.resume` on a missing store) open strictly with `createIfMissing: false`
   and create **zero** files, directories, or Keychain items on disk.
@@ -239,8 +242,12 @@ CLIs, `rooms.say`, `rooms.delivery.record`, `rooms.delivery.retry`, and
   `RoomTurnCoordinator` through OPEN-CONVO's existing toolless local
   `OllamaClient` (`127.0.0.1:11434`, zero filesystem/shell tools, zero
   internet, prompt assembled exclusively by `engine-helper`), requiring no
-  cloud host approval or metered-spend consent. All CLI lanes (`fenced-cli`)
-  run through Slice 4's `FencedAgentLauncher` inside macOS Seatbelt.
+  cloud host approval or metered-spend consent **only after** re-verifying the
+  exact model is local (not cloud-backed) via `OllamaCatalog` and
+  `OllamaClient.bind` on every dispatch and retry, and sizing the prompt within
+  `LocalChatCore`'s 262,144-byte combined input+output budget with reserved
+  output headroom. All CLI lanes (`fenced-cli`) run through Slice 4's
+  `FencedAgentLauncher` inside macOS Seatbelt.
 
 - **Folderless rooms:** When neither `member.folder` nor `room.folder` is
   attached, `fencePlan.readOnly` is `[]` and `needsIsolatedReadOnlyDir` is

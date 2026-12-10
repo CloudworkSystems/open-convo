@@ -110,7 +110,7 @@ chats only). Scope:
   room store, pure headless `RoomTurnPlanner`, cumulative Contract v4 `rooms.*`
   operations with Seatbelt `--rooms-dir` protection, and 50 pinned shared
   vectors) are built, independently verified, and merged in CONVO-CORE
-  (`0341fa3`); PR 1 (plan, Contract v4, and 50 pinned shared vectors) drafted
+  (`f33bf53`); PR 1 (plan, Contract v4, and 50 pinned shared vectors) drafted
   for review. Plan:
   [docs/plans/engine-join-rooms.md](docs/plans/engine-join-rooms.md),
   contract: [docs/engine-helper-contract-v4.md](docs/engine-helper-contract-v4.md).
