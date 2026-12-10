@@ -1,6 +1,6 @@
 # Desk Syntactic Index UI: Selection Actions, Side-Chat Capture, And Continuity Viewer
 
-Status: Draft (December 10, 2026): proposed, not approved.
+Status: Approved (December 10, 2026): owner's yes in Antigravity thread "261209 Syntactic Index architecture and migration" ("Approve Plan 2 and push/open its OPEN-CONVO PR quoting my yes today", December 10, 2026); not started.
 
 Written December 10, 2026 by an Antigravity session (thread
 `261209 Syntactic Index architecture and migration`, `CONVO-CORE` `BOARD.json`
