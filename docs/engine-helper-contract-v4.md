@@ -33,7 +33,8 @@ Nothing here connects the Mac app or Desk to the v4 helper. Pull requests 2a,
   own process group, under the unchanged macOS `NetworkBlockRule`
   (`sandbox-exec` with `(deny network*)`).
 - `--rooms-dir` is **required** when `--contract 4` is passed and **rejected**
-  (exit code `2`) on `--contract 1`, `2`, or `3`.
+  (exit code `2`) on `--contract 2` or `3` (Contract v1 retains its untouched
+  legacy flag parser).
 - `--rooms-dir` MUST be an absolute, non-symlink path outside broad roots
   (`/`, `/Users`, `/private/tmp`, `/tmp`, `/var`, `/private/var`, home root),
   outside protected home folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`,
@@ -155,12 +156,12 @@ All room IDs, member names, and domain labels match
 | `rooms.say` | Native + WebView (owner text) | `{roomId, body, expectedRevision}` (`body`: non-empty `<= 20_000` chars) | `roomRevision`, `message` (appended owner message event), `unavailable` (unknown/missing `@name` strings), `unrouted` (boolean), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (pending seat names array or `null`). Refuses `"build this"` with `build-deferred-slice-6` and zero log mutation |
 | `rooms.delivery.record` | Native `RoomTurnCoordinator` only | `{roomId, deliveryRequestId, messageSeq, seat, status: "sent" \| "delivered" \| "unknown", body?, error?}` | `roomRevision`, `recorded` (boolean), `replyMessage` (message event or `null`), `subthreadProposed` (`{childId, title, by}` or `null`), `subthreadRefusedReason` (string or `null`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (string array or `null`). Refuses `body.length > 20_000` with `reply-too-long` without truncating |
 | `rooms.delivery.retry` | Native + WebView (explicit owner Retry) | `{roomId, deliveryRequestId, expectedRevision}` (delivery must currently be in `"unknown"` state) | `roomRevision`, `nextDeliveryPlan` (`RoomDeliveryPlan` reusing the exact `deliveryRequestId` without double-counting the turn budget) |
-| `rooms.resume` | Native `RoomTurnCoordinator` only | `{roomId?}` (optional single room; omit to reconcile all rooms; opens with `createIfMissing: false`) | `reconciled` (array of `{roomId, messageSeq, seat, deliveryRequestId}` transitioned from dangling `"sent"` -> `"unknown"` with `error: "interrupted-before-completion"`), `nextDeliveryPlan` (always `null` for dangling/unknown deliveries — never auto-resends) |
+| `rooms.resume` | Native `RoomTurnCoordinator` only | `{roomId?}` (optional single room; omit to reconcile all rooms; opens with `createIfMissing: false`) | `reconciled` (array of `{roomId, messageSeq, seat, deliveryRequestId}` transitioned from dangling `"sent"` or `"retry-pending"` -> `"unknown"` with `error: "interrupted-before-completion"`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`: returned only for genuinely unstarted `"none"` deliveries within budget; always `null` for dangling or `"unknown"` deliveries — never auto-resends) |
 | `rooms.create` | Native AppKit only | `{roomId, title?, agentsMayAddress?, turnBudget?, domains?, parent?}` (`turnBudget`: safe int `1..5`, default `3`) | `roomId`, `roomRevision`, `title`, `turnBudget`, `domains`, `parent`, `members` |
 | `rooms.member.add` | Native AppKit only | `{roomId, expectedRevision, name, lane, model?, folder?, speaksFor?}` (`name` != `"owner"`) | `roomId`, `roomRevision`, `members` (rejoining bumps `generation` so returning seats get a fresh brief) |
 | `rooms.member.remove` | Native AppKit only | `{roomId, expectedRevision, name}` | `roomId`, `roomRevision`, `lead`, `members` |
 | `rooms.attach` | Native AppKit only | `{roomId, expectedRevision, folder}` (`folder`: canonical absolute path or `null` to clear) | `roomId`, `roomRevision`, `folder` |
-| `rooms.readFirst.set` | Native AppKit only | `{roomId, expectedRevision, files}` (`files`: array of canonical absolute file paths; max 20) | `roomId`, `roomRevision`, `readFirst` |
+| `rooms.readFirst.set` | Native AppKit only | `{roomId, expectedRevision, files}` (`files`: array of canonical absolute file paths, bounded by the 64 KiB request line limit) | `roomId`, `roomRevision`, `readFirst` |
 | `rooms.label.set` | Native AppKit only | `{roomId, expectedRevision, domains}` (`domains`: array of domain labels) | `roomId`, `roomRevision`, `domains` |
 | `rooms.nest.set` | Native AppKit only | `{roomId, expectedRevision, parent}` (`parent`: parent roomId or `null`; cycle-checked and subtree depth `<= 3`) | `roomId`, `roomRevision`, `parent` |
 | `rooms.lead.set` | Native AppKit only | `{roomId, expectedRevision, name}` (`name` must be an active non-owner member) | `roomId`, `roomRevision`, `lead` |
@@ -235,8 +236,12 @@ CLIs, `rooms.say`, `rooms.delivery.record`, `rooms.delivery.retry`, and
   `deliveryRequestId`s** across all delivery states within the current owner
   turn window, so retrying an `"unknown"` delivery never double-counts and
   in-flight/interrupted turns cannot bypass the budget.
-- On app relaunch, `rooms.resume` transitions any dangling `"sent"` delivery to
-  `"unknown"` (`error: "interrupted-before-completion"`) and never auto-resends.
+- On app relaunch, `rooms.resume` transitions any dangling `"sent"` or
+  `"retry-pending"` delivery to `"unknown"` (`error:
+  "interrupted-before-completion"`) and returns `nextDeliveryPlan`
+  (`RoomDeliveryPlan` or `null`) only for genuinely unstarted `"none"`
+  deliveries within budget — never auto-resending dangling or `"unknown"`
+  deliveries.
 
 ### Encryption, Path Isolation, & `readFirst` Hygiene
 
@@ -277,8 +282,9 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
   refuses oversized owner messages with `invalid-payload`;
   `rooms.delivery.record` refuses oversized replies with `reply-too-long`
   without truncating).
-- `readFirst` files cap at 20 paths, 64 KiB raw read prefix, and 12,000
-  characters per file in assembled briefs.
+- `readFirst` file lists stay within the 64 KiB request line limit; brief
+  assembly reads at most a 64 KiB raw prefix per file and caps each file at
+  12,000 characters.
 - `turnBudget` is bounded to `1..5` (default `3`); nesting depth is bounded to
   `<= 3`; request lines stay within 64 KiB (UTF-8 bytes).
 - The app reads at most 1 MiB plus 64 KiB per reply line; a longer line is a
