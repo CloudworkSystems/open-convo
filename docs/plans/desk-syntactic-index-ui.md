@@ -63,17 +63,22 @@ the exact same `packages/syntactic-index/` rules.
      Node globals or polyfills. Add a unit test executing empty rendering,
      parsing, and capture with `Buffer` unavailable (`undefined`), and verify
      both compiled Desk builds (`npm run build` and `npm run build:native-proof`).
-   - **Narrow Vite file access and isolated build-boundary test:**
-     `apps/desk/vite.config.ts` adds only the exact
-     `../../packages/syntactic-index/src` directory (resolved from `appRoot`,
-     never the repository root) to `server.fs.allow`, keeping `fs.strict: true`
-     and every existing `fs.deny` rule unchanged. In the same PR, update
-     `apps/desk/scripts/development-source.mjs` and
+   - **Narrow Vite file access, isolated build-boundary test, and Mac packaging dirty check:**
+     `apps/desk/vite.config.ts` adds only the exact single file
+     `../../packages/syntactic-index/src/index.mjs` (resolved from `appRoot`,
+     never its parent directory or the repository root) to `server.fs.allow`,
+     keeping `fs.strict: true` and every existing `fs.deny` rule unchanged. In
+     the same PR, update `apps/desk/scripts/development-source.mjs` and
      `apps/desk/tests/foundation/dev-boundary.test.mjs` to explicitly stage
      the single reviewed engine file (`packages/syntactic-index/src/index.mjs`)
-     at its expected relative path and list all new Desk files in
-     `DEVELOPMENT_SOURCE_FILES`, while proving unrelated sibling files outside
-     that single file remain denied.
+     at its expected relative path, place a sibling file beside it in the
+     isolated test fixture to prove Vite refuses sibling files (such as
+     `sample.mjs`), and list all new Desk files in `DEVELOPMENT_SOURCE_FILES`.
+     Also update `apps/mac/scripts/package_app.sh` so its uncommitted-changes
+     check before stamping `TCDeskSourceCommit` covers
+     `packages/syntactic-index/src/index.mjs` alongside `apps/desk`, with a
+     packaging test where only `packages/syntactic-index/src/index.mjs` has an
+     uncommitted edit.
    - **Strict TypeScript adapter:** Provide typed declarations for
      `packages/syntactic-index/src/index.mjs` and a small typed wrapper
      (`apps/desk/src/domain/syntactic-index.ts`) so `npm run typecheck`,
@@ -287,10 +292,12 @@ Inside finished assistant messages in `Conversation.tsx` and
      instead of Node-only `Buffer.byteLength`, with a `Buffer`-unavailable
      unit test (`packages/syntactic-index` `npm test` stays green).
    - Wire `packages/syntactic-index/src/index.mjs` into `apps/desk/` with
-     narrowed `vite.config.ts` `server.fs.allow`, updated
+     exact-file `vite.config.ts` `server.fs.allow`, updated
      `apps/desk/scripts/development-source.mjs` and
-     `apps/desk/tests/foundation/dev-boundary.test.mjs`, and strict TypeScript
-     types.
+     `apps/desk/tests/foundation/dev-boundary.test.mjs` (including a sibling-file
+     refusal check), updated `apps/mac/scripts/package_app.sh` dirty-tree check
+     plus its packaging test for `packages/syntactic-index/src/index.mjs`, and
+     strict TypeScript types.
    - Add optional `syntacticIndex` and `syntacticIndexDrafts` to `DeskState`,
      strict `validation.ts` checks, pre-state secret checks on drafts,
      whole-workspace 1 MiB size checks, confirmed-only save announcements, and
@@ -411,10 +418,15 @@ covering every promised behavior in **When It Goes Wrong**:
   unsaved change, press `Escape` (confirm focus returns to `Tune` and the
   saved entry is unchanged); reopen `Tune`, type an unsaved change, reload,
   and confirm the saved entry is still unchanged.
-- **Tentative confirmation:** On the loaded sample tentative entry, confirm
-  its `Tentative` badge clears after clicking `Confirm`, and verify that a
-  side chat mentioning an existing tentative term offers `Confirm or tune`
-  rather than failing on duplicate `Add`.
+- **Tentative offer in side chat, then confirmation:** Before confirming the
+  loaded sample tentative entry, open a side chat whose reply mentions that
+  tentative term and verify the chip offers `Confirm or tune "<term>"` rather
+  than failing on duplicate `Add`; then confirm the entry (via the drawer or
+  Continuity `Confirm`) and check that its `Tentative` badge clears.
+- **Workspace 1 MiB size limit:** Fill a test workspace near its 1 MiB limit,
+  attempt a glossary addition that would cross the limit, and confirm the
+  plain size-limit refusal appears while the previous glossary and the
+  editable capture draft survive intact.
 - **Pre-state secret refusal:** Start typing a safe term in `+ Add term`, then
   paste a dummy token (such as `sk-1234567890abcdefghijklmnop`), confirm the
   plain no-echo refusal appears, confirm the earlier safe draft survives, and
@@ -425,19 +437,23 @@ covering every promised behavior in **When It Goes Wrong**:
   Continuity (`+ Add term`), navigate to a side chat, open `+ Syntactic Index`
   with a suggested term, reload the Desk, and confirm both the Continuity
   draft and the side-chat draft survived independently.
-- **Selection popover & paid-AI guard:** Highlight one sentence inside a
-  finished reply, press `Escape` to verify popover dismissal and focus return,
-  re-select and click `Quote` (appends without sending), then click
-  `More Details` (opens a linked side chat with the visible explanation prompt
-  in the draft box and never auto-sends on a paid/external participant).
+- **Selection boundaries, popover & paid-AI guard:** Select whitespace only
+  and drag a selection across two messages to confirm the selection popover
+  does not open; then highlight one sentence inside a finished reply, press
+  `Escape` to verify popover dismissal and focus return, re-select and click
+  `Quote` (appends without sending), and click `More Details` (opens a linked
+  side chat with the visible explanation prompt in the draft box and never
+  auto-sends on a paid/external participant).
 - **Offline / unavailable participant in side chat:** With the participant
   unavailable, open a side chat, verify the availability notice shows above
   the message box and the draft stays intact while `+ Syntactic Index` save
   and `Copy` still work offline.
-- **Side-chat `+ Syntactic Index` capture:** Inside a side chat, click
-  `+ Syntactic Index`, tweak the pre-filled term and save it, confirm `"Saved"`
-  appears only after storage confirms, and click `View in Continuity` to see
-  it listed.
+- **Side-chat `+ Syntactic Index` capture (with and without suggestion):**
+  Inside a side chat with no detected shorthand, click `+ Syntactic Index` and
+  confirm the empty form opens cleanly with the Term box focused; then in a
+  side chat with a detected term, click `+ Syntactic Index`, tweak the
+  pre-filled term and save it, confirm `"Saved"` appears only after storage
+  confirms, and click `View in Continuity` to see it listed.
 - **Parent draft append & full-draft guard:** In a side chat, click
   `Add to parent thread draft` while the parent conversation already has unsent
   text and confirm it appends below a blank line without overwriting or
