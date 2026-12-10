@@ -10,6 +10,7 @@ import {
   ROOT_INDEX_HEADING,
   buildAtlas,
   caseFoldClash,
+  extractAtlasGraph,
   isGeneratedIndex,
   lineCount,
 } from '../src/index.mjs';
@@ -513,6 +514,64 @@ test('the package has no dependency, no license, and the library touches no disk
   ]);
   assert.equal(/child_process|\bnode:https?\b|\bnode:net\b|\bnode:dns\b|\bnode:tls\b|\bnode:http2\b|\bfetch\s*\(|process\.exit\b/.test(command), false);
   assert.match(command, /process\.platform === 'darwin'/);
+});
+
+test('extractAtlasGraph returns deterministic nodes and resolved/broken edges without changing buildAtlas output', () => {
+  const notes = [
+    note('garden/beans.md', '---\nname: Green Beans\ndescription: Climbing pole beans\n---\n# Beans\nSee [tomatoes](tomatoes.md), [[missing-note]], and [bad](%ZZ.md).\n'),
+    note('garden/tomatoes.md', '# Tomatoes\nBack to [[Green Beans]] and [self](tomatoes.md) and [gone](../nope.md).\n'),
+    note('orphan.md', '# Lonely Note\nNo incoming links.\n'),
+  ];
+  const built = buildAtlas(notes);
+  assert.deepEqual(Object.keys(built), ['writes', 'removes', 'unchanged', 'conflicts', 'health', 'counts']);
+
+  const graph = extractAtlasGraph(notes);
+  assert.deepEqual(Object.keys(graph), ['nodes', 'edges', 'health', 'counts']);
+  assert.deepEqual(graph.health, built.health);
+  assert.deepEqual(graph.counts, built.counts);
+
+  const byPath = new Map(graph.nodes.map(n => [n.path, n]));
+  assert.deepEqual(byPath.get('garden/beans.md'), {
+    path: 'garden/beans.md',
+    folder: 'garden',
+    about: 'Climbing pole beans',
+    isIndex: false,
+    isMap: false,
+    lines: 6,
+  });
+  assert.equal(byPath.get('MAP.md').isMap, true);
+  assert.equal(byPath.get('MAP.md').isIndex, false);
+  assert.equal(byPath.get('orphan.md').folder, '');
+
+  const nonMapEdges = graph.edges.filter(e => e.source !== 'MAP.md');
+  assert.deepEqual(nonMapEdges, [
+    { source: 'garden/beans.md', target: null, kind: 'markdown-link', resolved: false, detail: '%ZZ.md' },
+    { source: 'garden/beans.md', target: null, kind: 'wiki-link', resolved: false, detail: '[[missing-note]]' },
+    { source: 'garden/beans.md', target: 'garden/tomatoes.md', kind: 'markdown-link', resolved: true, detail: 'tomatoes.md' },
+    { source: 'garden/tomatoes.md', target: null, kind: 'markdown-link', resolved: false, detail: '../nope.md' },
+    { source: 'garden/tomatoes.md', target: 'garden/beans.md', kind: 'wiki-link', resolved: true, detail: '[[Green Beans]]' },
+    { source: 'garden/tomatoes.md', target: 'garden/tomatoes.md', kind: 'markdown-link', resolved: true, detail: 'tomatoes.md' },
+  ]);
+
+  // Self-links appear in edges but do not clear orphan status.
+  const selfOnly = extractAtlasGraph([note('solo.md', '# Solo\n[myself](solo.md)\n')]);
+  assert.equal(selfOnly.health.some(h => h.kind === 'orphan' && h.path === 'solo.md'), true);
+  assert.equal(selfOnly.edges.some(e => e.source === 'solo.md' && e.target === 'solo.md' && e.resolved === true), true);
+
+  // Shuffled inputs produce byte-identical JSON.
+  const reversed = extractAtlasGraph([...notes].reverse());
+  assert.equal(JSON.stringify(graph), JSON.stringify(reversed));
+
+  // Generated folder indexes are flagged with isIndex: true.
+  const indexed = extractAtlasGraph(garden(6));
+  const folderIdx = indexed.nodes.find(n => n.path === 'garden/INDEX.md');
+  assert.ok(folderIdx);
+  assert.equal(folderIdx.isIndex, true);
+  assert.equal(folderIdx.isMap, false);
+
+  // Invalid inputs fail closed identically to buildAtlas.
+  assert.throws(() => extractAtlasGraph([note('../escape.md', '# Bad\n')]), AtlasError);
+  assert.throws(() => extractAtlasGraph(notes, { unknownOption: true }), AtlasError);
 });
 
 function specifiers(source) {
