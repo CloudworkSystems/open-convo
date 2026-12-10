@@ -27,7 +27,7 @@ refusal; Phase A3: cumulative `engine-helper` Contract v4 with all 16 `rooms.*`
 operations, Seatbelt `protectedDirs` inclusion of `--rooms-dir`, dynamic 1 MiB
 page trimming, Test-mode `rooms.importLegacy` hard refusal, and 50 pinned shared
 vectors) are built, independently verified (`PASS`), and merged on CONVO-CORE
-`main` (`388d5d0`). This plan brings the app and Desk half into OPEN-CONVO
+`main` (`0341fa3`). This plan brings the app and Desk half into OPEN-CONVO
 through the normal plan-before-code process.
 
 ## In Plain Words
@@ -179,23 +179,36 @@ network*)`) and macOS `sandbox-exec` forbids nested sandboxes. Therefore:
 2. **The Mac app (`RoomTurnCoordinator` + Slice 4's `ParticipantSupervisor` and
    `FencedAgentProcessLaunch`) executes each seat turn:**
    - Holds an in-memory **per-room turn serializer / floor lock** with
-     **atomic stored-revision check before stopping any active worker**: when
-     an interrupting `rooms.say` arrives while a seat turn is active,
-     `RoomTurnCoordinator` submits `rooms.say(roomId, body, expectedRevision)`
-     to `engine-helper` **first**, while the active worker is still running.
-     `engine-helper` atomically checks `expectedRevision` against the stored
-     room revision under `rooms.lock` (plus `"build this"`, `body`, and
-     unconfirmed subthread rules). If any check fails (including a concurrent
-     edit from Window B making Window A's `expectedRevision` stale),
-     `rooms.say` refuses with zero log mutation and Window A leaves its active
-     worker running untouched. Only when `rooms.say` returns `outcome: "ok"`
-     (having atomically closed the superseded delivery as `"unknown"` /
-     `"interrupted-by-owner"` and appended the new owner message in one
-     transaction) does `RoomTurnCoordinator` terminate the superseded worker
-     process group cleanly, discard any late output, and proceed to the new
-     `nextDeliveryPlan`. Explicit `rooms.stop` and native `rooms.member.remove`
-     stop the active worker and settle its delivery to `"unknown"` before
-     proceeding.
+     **atomic stored-revision and cross-process lease checks before stopping
+     any active worker**:
+     - When an interrupting `rooms.say` arrives while a seat turn is active,
+       `RoomTurnCoordinator` submits `rooms.say(roomId, body,
+       expectedRevision)` to `engine-helper` **first**, while the active worker
+       is still running. `engine-helper` atomically checks `expectedRevision`
+       against the stored room revision under `rooms.lock` (plus `"build
+       this"`, `body`, unconfirmed subthread rules, and cross-process PID
+       leases). If any check fails (including a concurrent edit from Window B
+       making Window A's `expectedRevision` stale, a different live app process
+       owning the active delivery -> `rooms-busy`, or a 32 MiB append failure
+       where deferred lease commits preserve the active lease), `rooms.say`
+       refuses with zero log or lease mutation and the active worker keeps
+       running untouched. Only when `rooms.say` returns `outcome: "ok"` (same
+       owning process, having atomically closed the superseded delivery as
+       `"unknown"` / `"interrupted-by-owner"` and appended the new owner
+       message in one transaction) does `RoomTurnCoordinator` terminate its
+       local superseded worker process group cleanly, discard any late output,
+       and proceed to the new `nextDeliveryPlan`.
+     - Native `rooms.member.remove` follows the exact same atomic rule:
+       `engine-helper` validates stored `expectedRevision` and cross-process
+       leases **first** (refusing stale removals with `revision-conflict` and
+       other-process live turns with `rooms-busy` without stopping anything),
+       atomically marks any same-process active delivery for that seat
+       `"unknown"` / `"seat-removed"` and appends `left`, and only on `outcome:
+       "ok"` does the owning `RoomTurnCoordinator` stop that seat's worker.
+     - Clicking **Stop** (`rooms.stop`) works both after dispatch (`sent ->
+       unknown`) and while a retry is waiting for approval (`retry-pending ->
+       unknown`, clearing the lease and bumping `roomRevision` so any late
+       approval is refused and the owner can click Retry again).
    - **Folderless room, local Ollama, per-job Test mock proxy, & no-history CLI
      enforcement:**
      - For `transport: "fenced-cli"`, whenever
@@ -377,7 +390,7 @@ real `~/.dpi/*`, or the real True Convo app):
   ([engine-helper-contract-v4.md](../engine-helper-contract-v4.md)) and 50
   pinned shared Contract v4 vectors
   ([engine-helper-v4.json](../engine-helper-v4.json), SHA-256
-  `5e22ce79585297ff4e0796859e1153e20ee660be6038fe44ee3d65aaa010335c`), leaving
+  `efe41088add33b0e8a15b6adb3afcc34cead1aec81be1a1cb8a04e72f50aae7a`), leaving
   Contract v1 (20 vectors), Contract v2 (48 vectors), and Contract v3 (64
   vectors + 4 SBPL parity vectors) unchanged.
 - `EngineHelperClient` Contract v4 cumulative Swift client and
@@ -489,15 +502,20 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
    `rooms.member.*`, `rooms.attach`, `rooms.readFirst.set`, `rooms.label.set`,
    `rooms.nest.set`, `rooms.lead.set`, `rooms.subthread.decide`, or
    `rooms.importLegacy` to WebView JavaScript.
-4. **Strict read-only fenced seat execution, atomic stored-revision interrupt,
-   single-winner `recorded: true` + `planRevision` claim, per-job Test mock
-   proxy, no-history CLI mode, Retry through real launcher, & local Ollama test
+4. **Strict read-only fenced seat execution, atomic stored-revision &
+   cross-process interrupt/removal, single-winner `recorded: true` +
+   `planRevision` claim, Stop during retry approval, per-job Test mock proxy,
+   no-history CLI mode, Retry through real launcher, & local Ollama test
    (PR 2b):**
    `RoomTurnCoordinator` must serialize turns per room, submit interrupting
-   `rooms.say` against the stored room revision **before** stopping an active
-   worker (tested with two windows so a stale send leaves the active turn
-   running untouched while a current send atomically marks the prior turn
-   `interrupted-by-owner` and kills the superseded worker), pass
+   `rooms.say` and `rooms.member.remove` against the stored room revision
+   **before** stopping an active worker (tested across both two windows and
+   two separate processes so stale sends/removals leave the active turn running
+   untouched, cross-process sends/removals refuse with `rooms-busy`, and
+   current same-process commands atomically close the superseded delivery and
+   stop the local worker only on `outcome: "ok"`), support `rooms.stop` during
+   both active runs (`sent -> unknown`) and pre-dispatch retry approval
+   (`retry-pending -> unknown`, invalidating any late approval), pass
    `planRevision: plan.roomRevision` on `rooms.delivery.record(status: "sent")`
    and dispatch a CLI or Ollama request **only when `recorded === true`**
    (tested with two coordinators racing for the same plan and with a folder
@@ -505,20 +523,22 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
    read-only directory when `fencePlan.needsIsolatedReadOnlyDir == true`,
    enforce a verified no-history launch mode on every supported CLI lane
    (refusing lanes without one and wiping scratch/ephemeral `toolHome` on
-   teardown), wire Slice 4's per-job loopback proxy sidecar targeting strictly
-   the local mock server (`strictAllowedTargets`) plus native Decision Inbox
-   host/spend/upload approvals for Test cloud seats, route `transport:
-   "local-ollama"` through OPEN-CONVO's toolless `OllamaClient`
-   (`127.0.0.1:11434`, tested with an actual local HTTP request against a fake
-   local Ollama server), pass `--rooms-dir` into `requiredProtectedStorePaths`
-   for Swift SBPL compilation, exercise `rooms.delivery.retry` through the real
-   `FencedAgentLauncher` proving the fresh per-attempt `jobId` succeeds after
-   an interrupted attempt, tear down workers on Stop / window close /
-   `NSWorkspace.willSleepNotification` / app quit / reply exceeding `MAX_BODY`
-   (20,000 chars), run `rooms.resume` on startup without auto-resending
-   (respecting `activeDeliveries` for both `sent` and `retry-pending` owned by
-   another live process), and enforce Slice 4's D5 provider host approval and
-   in-memory `MeteredRouteSpendConfirmation`.
+   teardown, with self-contained stateless prompts carrying the active task and
+   confirmed/corrected brief), wire Slice 4's per-job loopback proxy sidecar
+   targeting strictly the local mock server (`strictAllowedTargets`) plus
+   native Decision Inbox host/spend/upload approvals for Test cloud seats,
+   route `transport: "local-ollama"` through OPEN-CONVO's toolless
+   `OllamaClient` (`127.0.0.1:11434`, tested with an actual local HTTP request
+   against a fake local Ollama server), pass `--rooms-dir` into
+   `requiredProtectedStorePaths` for Swift SBPL compilation, exercise
+   `rooms.delivery.retry` through the real `FencedAgentLauncher` proving the
+   fresh per-attempt `jobId` succeeds after an interrupted attempt, tear down
+   workers on Stop / window close / `NSWorkspace.willSleepNotification` / app
+   quit / reply exceeding `MAX_BODY` (20,000 chars), run `rooms.resume` on
+   startup without auto-resending (respecting `activeDeliveries` for both
+   `sent` and `retry-pending` owned by another live process), and enforce
+   Slice 4's D5 provider host approval and in-memory
+   `MeteredRouteSpendConfirmation`.
 5. **Preserve v1 / v2 / v3 startup & half-configured v4 refusal (PR 2b):** Unit
    tests must verify that when `--rooms-dir` is `.notSet`,
    `EngineHelperConnection.startInOrder` preserves all three existing modes
@@ -531,7 +551,7 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
 1. **PR 1 — Plan, Contract v4, and pinned shared vectors (this pull request,
    zero `CODEOWNERS`):** Adds `docs/plans/engine-join-rooms.md`,
    `docs/engine-helper-contract-v4.md`, `docs/engine-helper-v4.json` (50 cases,
-   SHA-256 `5e22ce79585297ff4e0796859e1153e20ee660be6038fe44ee3d65aaa010335c`),
+   SHA-256 `efe41088add33b0e8a15b6adb3afcc34cead1aec81be1a1cb8a04e72f50aae7a`),
    and updates `STATUS.md`. Merges on the owner's quoted yes.
 2. **PR 2a — Contract v4 Swift client & rooms settings guards (zero
    `CODEOWNERS`):** Extends `EngineHelperClient` with cumulative Contract v4
@@ -578,7 +598,7 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
   existing room tests; `test:slice5-a3`: 6 live/unit Contract v4 helper tests +
   50 pinned v4 shared vectors; full `test:helper` confirming v1 20, v2 48, v3
   64, SBPL 4, and v4 50 all pass together), independently verified (`PASS`,
-  CONVO-CORE `main` `388d5d0`).
+  CONVO-CORE `main` `0341fa3`).
 - All 20 Contract v1 vectors, 48 Contract v2 vectors, 64 Contract v3 vectors,
   and 4 Seatbelt SBPL parity vectors unchanged and passing, plus all 50 Contract
   v4 vectors (`engine-helper-v4.json`) passing identically in Node (CONVO-CORE)
@@ -647,15 +667,18 @@ services only):
    `build-deferred-slice-6`, plain-English notice, zero log mutation, zero
    writable worker launched, and that the active turn is NOT interrupted by a
    refused `"build this"` message.
-7. **Stop / Force-Quit recovery, explicit Retry, & oversized reply:** Test
-   clicking **Stop** mid-turn, force-killing (`SIGKILL`) mid-turn, and a seat
-   returning a reply exceeding 20,000 characters (`reply-too-long`); confirm
-   worker process groups exit cleanly, relaunch reconciles dangling `"sent"` ->
-   `"unknown"` via `rooms.resume` without auto-resending (and leaves any
-   delivery owned by another live process untouched), oversized replies record
-   `"unknown"` without truncating, and clicking **Retry** re-dispatches cleanly
-   through `FencedAgentLauncher` with the same `deliveryRequestId` (no
-   double-counted turn budget) and a fresh per-attempt `jobId`.
+7. **Stop (during dispatch AND during retry approval) / Force-Quit recovery,
+   explicit Retry, & oversized reply:** Test clicking **Stop** mid-turn,
+   clicking **Stop** while a retry is waiting on approval (`retry-pending ->
+   unknown`, confirming Retry works again and any late approval is ignored),
+   force-killing (`SIGKILL`) mid-turn, and a seat returning a reply exceeding
+   20,000 characters (`reply-too-long`); confirm worker process groups exit
+   cleanly, relaunch reconciles dangling `"sent"` -> `"unknown"` via
+   `rooms.resume` without auto-resending (and leaves any delivery owned by
+   another live process untouched), oversized replies record `"unknown"`
+   without truncating, and clicking **Retry** re-dispatches cleanly through
+   `FencedAgentLauncher` with the same `deliveryRequestId` (no double-counted
+   turn budget) and a fresh per-attempt `jobId`.
 8. **Failure, consent, conflict, & isolation checks (covering every "When It
    Goes Wrong" outcome):**
    - **Unset `--rooms-dir`, half-configured v4, stuck helper, & version
@@ -670,10 +693,10 @@ services only):
      approval or metered-spend prompt; verify the seat pauses cleanly with a
      plain-English link to approve in native AppKit while earlier replies stay
      intact.
-   - **Stale revision (`revision-conflict`):** Trigger a stale
-     `expectedRevision` (e.g., two windows editing/sending); verify
-     `revision-conflict` refreshes state cleanly without clobbering or
-     interrupting an active turn.
+   - **Stale revision (`revision-conflict`) on send & seat removal:** Trigger a
+     stale `expectedRevision` on BOTH `rooms.say` and `rooms.member.remove`
+     while a turn is active (two windows); verify `revision-conflict` refreshes
+     state cleanly without clobbering or stopping the active turn.
    - **Locked (`rooms-locked`), busy (`rooms-busy`), & unreadable
      (`rooms-unreadable`) stores:** Remove/swap the test Keychain key ->
      *"Your room safe is locked"* (and `rooms.create` refuses without writing a
