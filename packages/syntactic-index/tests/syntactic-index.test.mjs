@@ -1896,6 +1896,8 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
   const afterBangComment = detectFirstUseFlags('<!-- note --!> SR (Stage Right)');
   assert.equal(afterBangComment.length, 1);
   assert.equal(afterBangComment[0].term, 'SR');
+  assert.deepEqual(detectFirstUseFlags('<!--!> SR (Stage Right) -->'), []);
+  assert.deepEqual(detectFirstUseFlags('<div>before <!--!> SR (Stage Right) --></div>'), []);
   // HTML <pre><code> masked across lines; <p> prose preserved
   assert.deepEqual(detectFirstUseFlags('<pre><code>\nSR (Stage Right)\n</code></pre>'), []);
   assert.deepEqual(detectFirstUseFlags('<pre>\n~~~\n</pre>\n\n~~~\nSR (Stage Right)\n~~~'), []);

@@ -743,9 +743,10 @@ function maskCodeAndUrls(text) {
       if (startInfo !== null) {
         const tagPos = pos + ws;
         if (startInfo.mask) {
-          const endM = startInfo.endRe ? startInfo.endRe.exec(trimmed) : null;
+          const skip = startInfo.endRe === HTML_COMMENT_END_RE ? 4 : 0;
+          const endM = startInfo.endRe ? startInfo.endRe.exec(trimmed.slice(skip)) : null;
           if (endM) {
-            const endPos = tagPos + endM.index + endM[0].length;
+            const endPos = tagPos + skip + endM.index + endM[0].length;
             lineOut = lineOut.slice(0, tagPos) + ' '.repeat(endPos - tagPos) + lineOut.slice(endPos);
             pos = endPos;
             continue;
@@ -770,11 +771,12 @@ function maskCodeAndUrls(text) {
         if (embedded) {
           const tagPos = pos + embedded.index;
           const sub = lineOut.slice(tagPos);
+          const skip = embedded[0] === '<!--' ? 4 : 0;
           const endRe =
             embedded[0] === '<!--' ? HTML_COMMENT_END_RE : HTML_CLOSE_RE[embedded[1].toLowerCase()];
-          const endM = endRe.exec(sub);
+          const endM = endRe.exec(sub.slice(skip));
           if (endM) {
-            const endPos = tagPos + endM.index + endM[0].length;
+            const endPos = tagPos + skip + endM.index + endM[0].length;
             lineOut = lineOut.slice(0, tagPos) + ' '.repeat(endPos - tagPos) + lineOut.slice(endPos);
             pos = endPos;
             continue;
