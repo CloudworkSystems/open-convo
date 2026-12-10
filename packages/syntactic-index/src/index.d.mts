@@ -150,6 +150,7 @@ export class SyntacticIndexError extends Error {
 }
 
 export function normalizeTerm(term: string): string;
+export function hasControlCharacters(text: string): boolean;
 export function containsSecret(text: string): boolean;
 export function emptyState(options?: { lastUpdated?: string | null }): SyntacticIndexState;
 export function parseSyntacticIndex(markdown: string): { state: SyntacticIndexState };

@@ -66,6 +66,7 @@ export interface DeskFoundationProps {
   onWorkCreate: (goalId: string, title: string) => void;
   onMemoryCommand: (command: MemoryCommand) => void;
   confirmedSyntacticIndex?: SyntacticIndexState;
+  hiddenActivityIds?: ReadonlySet<string>;
   siMutationPending?: boolean;
   siSaveBlockedReason?: string;
   onSyntacticIndexDraft: (command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>) => SyntacticIndexCommandResult;
@@ -106,33 +107,51 @@ export function DeskFoundation(props: DeskFoundationProps) {
     errorFromStorage: false,
     error: '',
     notice: '',
+    tune: null,
   });
   const prevConfirmedSiRev = useRef<number | undefined>(props.confirmedSyntacticIndex?.revision);
   useEffect(() => {
     const rev = props.confirmedSyntacticIndex?.revision;
     if (rev !== prevConfirmedSiRev.current) {
       prevConfirmedSiRev.current = rev;
-      // Clear pending capture draft when Retry/Reconcile confirms it, and clear any storage
-      // error (e.g. retried Remove) once storage confirms the new revision (F3), while
+      // Clear pending capture/tune state when Retry/Reconcile confirms it, and clear any storage
+      // error (e.g. retried Remove or Tune) once storage confirms the new revision (F3, F4), while
       // preserving an unsaved local size-refused draft when another term is removed (F6).
+      const confirmedEntries = props.confirmedSyntacticIndex?.entries ?? [];
       setSiFormState((prev) => {
+        let next = prev;
         if (prev.pendingSubmit) {
-          return {
+          next = {
+            ...next,
             draft: state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? { term: '', category: 'acronyms', definition: '' },
             unsavedLocal: false,
             pendingSubmit: false,
             errorFromStorage: false,
             error: '',
-            notice: prev.notice,
           };
+        } else if (prev.errorFromStorage) {
+          next = { ...next, errorFromStorage: false, error: '' };
         }
-        if (prev.errorFromStorage) {
-          return { ...prev, errorFromStorage: false, error: '' };
+        if (next.tune) {
+          if (next.tune.pendingSubmit) {
+            const updatedLabel = next.tune.newTerm.trim() || next.tune.originalTerm;
+            next = {
+              ...next,
+              tune: null,
+              error: next.errorFromStorage ? '' : next.error,
+              errorFromStorage: false,
+              notice: `Updated "${updatedLabel}" in Syntactic Index.`,
+            };
+          } else if (!confirmedEntries.some((entry) => entry.normalizedTerm === next.tune!.normalizedTerm)) {
+            next = { ...next, tune: null };
+          } else if (next.tune.errorFromStorage) {
+            next = { ...next, tune: { ...next.tune, errorFromStorage: false, error: '' } };
+          }
         }
-        return prev;
+        return next;
       });
     }
-  }, [props.confirmedSyntacticIndex?.revision, state.syntacticIndexDrafts]);
+  }, [props.confirmedSyntacticIndex, state.syntacticIndexDrafts]);
   const [initialLayout] = useState(() => runtime.layout.load());
   const [layout, setLayout] = useState(initialLayout.preferences);
   const [layoutWarning, setLayoutWarning] = useState(initialLayout.warning);
@@ -373,8 +392,12 @@ export function DeskFoundation(props: DeskFoundationProps) {
     : state.selection.route === 'memory' ? (continuityTab === 'syntactic-index' ? 'Syntactic Index' : 'Memories')
       : state.selection.route === 'setup' ? 'Workspace setup' : 'DATA';
   const moduleTitle = state.selection.route === 'memory' ? (continuityTab === 'syntactic-index' ? 'Syntactic Index' : 'Memories') : 'Cloudwork Data';
+  const visibleActivity =
+    props.hiddenActivityIds && props.hiddenActivityIds.size > 0
+      ? state.activity.filter((item) => !props.hiddenActivityIds!.has(item.id))
+      : state.activity;
   const panelProps = {
-    goal, session, sessions: state.sessions, activity: state.activity,
+    goal, session, sessions: state.sessions, activity: visibleActivity,
     onSessionSelect: props.onSessionSelect,
     purposeDraft, onPurposeDraftChange, onPurposeChange: props.onDomainPurposeChange,
     editPurposeRequest: noteRequest, onPurposeEditClose: closeDomainNote,
@@ -387,7 +410,9 @@ export function DeskFoundation(props: DeskFoundationProps) {
       className="desk-foundation"
       data-theme={theme}
       data-preview-refresh-hold={
-        siFormState.unsavedLocal || siFormState.pendingSubmit ? 'si-unsaved-draft' : undefined
+        siFormState.unsavedLocal || siFormState.pendingSubmit || siFormState.tune
+          ? 'si-unsaved-draft'
+          : undefined
       }
     >
       <a className="skip-link" href="#desk-main">Skip to main content</a>

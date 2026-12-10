@@ -69,8 +69,26 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
   const savedRevision = useRef<number | null>(null);
   const savedState = useRef<DeskState | null>(null);
   const [confirmedSyntacticIndex, setConfirmedSyntacticIndex] = useState<SyntacticIndexState | undefined>(undefined);
+  // Track Activity IDs added by unconfirmed Syntactic Index mutations by workspace revision (F2).
+  // Hidden from Activity until storage confirms that revision (initial save, Retry, or Reconcile).
+  const [pendingSiActivityByRev, setPendingSiActivityByRev] = useState<ReadonlyMap<number, readonly string[]>>(
+    () => new Map(),
+  );
   const pendingSiMutation = useRef<Promise<SyntacticIndexCommandResult> | null>(null);
   const [siMutationPending, setSiMutationPending] = useState(false);
+
+  function confirmSiActivityUpTo(confirmedRev: number) {
+    setPendingSiActivityByRev((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map<number, readonly string[]>();
+      for (const [rev, ids] of prev) {
+        if (rev <= confirmedRev) changed = true;
+        else next.set(rev, ids);
+      }
+      return changed ? next : prev;
+    });
+  }
   const writeProblem = useRef<Problem | null>(null);
   // A dictation save that has not landed: `sent` means the host may already have its commit.
   // Dictated words held only in this page (unplaced or unsaved) count as unsaved work.
@@ -119,6 +137,7 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
         savedRevision.current = result.state.revision;
         savedState.current = result.state;
         setConfirmedSyntacticIndex(result.state.syntacticIndex);
+        confirmSiActivityUpTo(result.state.revision);
         notifyRunSave.current(result.state);
         if (stateRef.current?.revision === result.state.revision && pending.current === 1) {
           setSaveStatus({ kind: 'saved', message: savedMessage });
@@ -233,7 +252,17 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
     }
     // Advance shared stateRef immediately so revisions stay strictly monotonic for
     // intervening edits/navigation and Retry/Reconcile, while the Syntactic Index view
-    // continues showing only `confirmedSyntacticIndex` until storage confirms persistence.
+    // and Activity panel wait for storage confirmation before displaying saved feedback (F2).
+    const addedActivityIds = next.activity
+      .slice(current.activity.length)
+      .map((item) => item.id);
+    if (addedActivityIds.length > 0) {
+      setPendingSiActivityByRev((prev) => {
+        const updated = new Map(prev);
+        updated.set(next.revision, addedActivityIds);
+        return updated;
+      });
+    }
     stateRef.current = next;
     setState(next);
     setCommandError('');
@@ -364,6 +393,7 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
         savedState.current = loaded.kind === 'ready' ? loaded.state : null;
         savedRevision.current = loaded.kind === 'ready' ? loaded.state.revision : null;
         setConfirmedSyntacticIndex(loaded.kind === 'ready' ? loaded.state.syntacticIndex : undefined);
+        setPendingSiActivityByRev(new Map());
         setState(view.state);
         setViewWarning(view.warning);
         setSaveStatus(loaded.kind === 'ready'
@@ -525,6 +555,7 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
       savedRevision.current = result.state.revision;
       savedState.current = result.state;
       setConfirmedSyntacticIndex(result.state.syntacticIndex);
+      confirmSiActivityUpTo(result.state.revision);
       const visible = stateRef.current;
       if (!visible || visible.revision < result.state.revision) {
         setWriteProblem({ kind: 'conflict', message: 'The native result does not match this visit. Keep the attempted work while resolving the difference.' });
@@ -698,6 +729,11 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
           onWorkCreate={(goalId, title) => dispatch({ type: 'add-work', goalId, title, roadmapColumn: 'suggested' })}
           onMemoryCommand={(command) => dispatch(command)}
           confirmedSyntacticIndex={confirmedSyntacticIndex}
+          hiddenActivityIds={
+            pendingSiActivityByRev.size > 0
+              ? new Set(Array.from(pendingSiActivityByRev.values()).flat())
+              : undefined
+          }
           siMutationPending={siMutationPending || retryPending}
           siSaveBlockedReason={problem ? SI_SAVE_BLOCKED_MESSAGE : undefined}
           onSyntacticIndexDraft={dispatchSyntacticIndexDraft}

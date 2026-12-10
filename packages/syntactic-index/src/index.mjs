@@ -137,6 +137,10 @@ function normalizeWhitespace(text) {
   return text.trim().replace(/\s+/g, ' ');
 }
 
+export function hasControlCharacters(text) {
+  return typeof text === 'string' && CONTROL_CHAR_RE.test(text);
+}
+
 export function containsSecret(text) {
   if (typeof text !== 'string' || text.length === 0) return false;
   for (const re of SECRET_PATTERNS) {
@@ -162,6 +166,7 @@ function validateTerm(rawTerm, label = 'Term') {
     refuse(`${label} exceeds the ${MAX_TERM_CHARS}-character limit.`, 'invalid-input');
   }
   assertNoSecret(clean);
+  assertNoSecret(normalizeTerm(clean));
   return clean;
 }
 
@@ -183,6 +188,7 @@ function validateDefinition(rawDef, { allowNewlines = true, label = 'Definition'
     refuse(`${label} exceeds the ${MAX_DEFINITION_CHARS}-character limit.`, 'invalid-input');
   }
   assertNoSecret(clean);
+  assertNoSecret(normalizeTerm(clean));
   return clean;
 }
 

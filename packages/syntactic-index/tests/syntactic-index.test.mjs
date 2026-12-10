@@ -23,6 +23,7 @@ import {
   DIGEST_HEADER,
   emptyState,
   fromClarityPreferredTerm,
+  hasControlCharacters,
   lookupTerm,
   MAX_FILE_BYTES,
   normalizeTerm,
@@ -2102,6 +2103,28 @@ test('Browser runtime compatibility: empty render, parse, and capture work with 
     const reparsed = parseSyntacticIndex(captured.markdown);
     assert.equal(reparsed.state.entries[0].term, 'Q2Q');
     assert.equal(lookupTerm(reparsed.state, 'q2q').exact?.term, 'Q2Q');
+
+    assert.equal(hasControlCharacters('Stage Right'), false);
+    assert.equal(hasControlCharacters('Line1\nLine2'), true);
+    assert.equal(hasControlCharacters('Bad\u2028Char'), true);
+
+    // Terms whose case-folded normalizedTerm matches a secret prefix (e.g. SK-STAGECUES -> sk-stagecues) are refused.
+    assert.throws(
+      () =>
+        applyOperation(empty, {
+          kind: 'capture',
+          opId: 'op-browser-secret',
+          now: '2026-12-10T12:00:01Z',
+          actor: 'person',
+          actorId: 'person',
+          term: 'SK-STAGECUES',
+          definition: 'Invented stage code.',
+          category: 'acronyms',
+          status: 'active',
+          source: 'manual',
+        }),
+      (err) => err?.code === 'secret-refused' && !String(err.message).includes('SK-STAGECUES'),
+    );
   } finally {
     Object.defineProperty(globalThis, 'Buffer', {
       value: savedBuffer,

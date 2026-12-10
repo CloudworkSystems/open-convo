@@ -13,10 +13,12 @@ import {
   filterSyntacticIndexEntries,
   hasSecretLikeText,
   hasTermControlChars,
+  hasTermSecretLikeText,
   latestUndoableOpForTerm,
   latestUndoableRemove,
   MAX_DEFINITION_CHARS,
   MAX_TERM_CHARS,
+  normalizeTerm,
   renderDeskSyntacticIndexMarkdown,
   SI_CATEGORY_LABELS,
   SI_CONTINUITY_SCOPE,
@@ -36,6 +38,21 @@ export type SyntacticIndexCommandResult =
   | { ok: true }
   | { ok: false; error: string; queued?: boolean };
 
+export interface SyntacticIndexTuneState {
+  normalizedTerm: string;
+  originalTerm: string;
+  /** Glossary revision when Tune opened, preventing silent overwrite of intervening Undo/edits (F11). */
+  openedRevision: number;
+  newTerm: string;
+  category: SiCategoryId;
+  definition: string;
+  /** True while a submitted Tune save awaits storage confirmation or Retry/Reconcile (F4). */
+  pendingSubmit: boolean;
+  /** True when `error` came from a queued storage failure that Retry/Reconcile can clear (F4). */
+  errorFromStorage: boolean;
+  error: string;
+}
+
 export interface SyntacticIndexFormState {
   draft: SyntacticIndexDraft;
   /** True when the form holds safe local text refused by 1 MiB workspace size limit (F6). */
@@ -46,6 +63,8 @@ export interface SyntacticIndexFormState {
   errorFromStorage: boolean;
   error: string;
   notice: string;
+  /** Active inline Tune editor lifted into Continuity state so refresh hold and Retry survive tab switches (F3, F4). */
+  tune: SyntacticIndexTuneState | null;
 }
 
 export interface SyntacticIndexPageProps {
@@ -63,17 +82,6 @@ export interface SyntacticIndexPageProps {
     command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>,
   ) => Promise<SyntacticIndexCommandResult>;
   storageMode?: 'browser' | 'native-proof';
-}
-
-interface TuneState {
-  normalizedTerm: string;
-  originalTerm: string;
-  /** Glossary revision when Tune opened, preventing silent overwrite of intervening Undo/edits (F11). */
-  openedRevision: number;
-  newTerm: string;
-  category: SiCategoryId;
-  definition: string;
-  error: string;
 }
 
 const DEFAULT_DRAFT: SyntacticIndexDraft = {
@@ -100,7 +108,18 @@ export function SyntacticIndexPage({
   const [busy, setBusy] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const [tuning, setTuning] = useState<TuneState | null>(null);
+  const tuning = formState.tune ?? null;
+  const setTuning = (
+    updater:
+      | SyntacticIndexTuneState
+      | null
+      | ((prev: SyntacticIndexTuneState | null) => SyntacticIndexTuneState | null),
+  ) => {
+    onFormStateChange((prev) => ({
+      ...prev,
+      tune: typeof updater === 'function' ? updater(prev.tune ?? null) : updater,
+    }));
+  };
 
   const blockedReason = saveBlockedReason ?? (readOnly ? SI_SAVE_BLOCKED_MESSAGE : undefined);
   const blocked = blockedReason !== undefined;
@@ -156,9 +175,11 @@ export function SyntacticIndexPage({
   const checkPasteForSecret = (
     event: ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>,
     onSecret: () => void,
+    isTerm = false,
   ): boolean => {
     const pasted = event.clipboardData?.getData('text') ?? '';
-    if (hasSecretLikeText(pasted)) {
+    const flagged = isTerm ? hasTermSecretLikeText(pasted) : hasSecretLikeText(pasted);
+    if (flagged) {
       event.preventDefault();
       onSecret();
       return true;
@@ -169,8 +190,8 @@ export function SyntacticIndexPage({
   const updateDraftField = (patch: Partial<SyntacticIndexDraft>) => {
     if (blocked || mutating) return;
     const candidate: SyntacticIndexDraft = { ...formDraft, ...patch };
-    // Plan Rule 3 (F1): reject secrets before any draft text enters form state, DeskState, or recovery downloads.
-    if (hasSecretLikeText(candidate.term) || hasSecretLikeText(candidate.definition)) {
+    // Plan Rule 3 (F1): reject secrets (including case-folded normalized terms) before entering form state or recovery downloads.
+    if (hasTermSecretLikeText(candidate.term) || hasSecretLikeText(candidate.definition)) {
       setError(SI_SECRET_REFUSAL_MESSAGE);
       return;
     }
@@ -235,7 +256,7 @@ export function SyntacticIndexPage({
     const term = formDraft.term.trim();
     const definition = formDraft.definition.trim();
     if (!term || !definition) return;
-    if (hasSecretLikeText(term) || hasSecretLikeText(definition)) {
+    if (hasTermSecretLikeText(term) || hasSecretLikeText(definition)) {
       setError(SI_SECRET_REFUSAL_MESSAGE);
       return;
     }
@@ -262,14 +283,15 @@ export function SyntacticIndexPage({
         })),
     );
     if (ok) {
-      onFormStateChange({
+      onFormStateChange((prev) => ({
+        ...prev,
         draft: DEFAULT_DRAFT,
         unsavedLocal: false,
         pendingSubmit: false,
         errorFromStorage: false,
         error: '',
         notice: `Saved "${term}" to Syntactic Index.`,
-      });
+      }));
     }
   };
 
@@ -292,8 +314,12 @@ export function SyntacticIndexPage({
       setTuning((prev) => (prev ? { ...prev, error: SI_INVALID_LENGTH_MESSAGE } : null));
       return;
     }
-    if (hasSecretLikeText(nextTerm) || hasSecretLikeText(nextDefinition)) {
-      setTuning((prev) => (prev ? { ...prev, error: SI_SECRET_REFUSAL_MESSAGE } : null));
+    if (hasTermSecretLikeText(nextTerm) || hasSecretLikeText(nextDefinition)) {
+      setTuning((prev) =>
+        prev
+          ? { ...prev, pendingSubmit: false, errorFromStorage: false, error: SI_SECRET_REFUSAL_MESSAGE }
+          : null,
+      );
       return;
     }
     if (
@@ -301,7 +327,11 @@ export function SyntacticIndexPage({
       hasTermControlChars(nextTerm) ||
       nextDefinition.length > MAX_DEFINITION_CHARS
     ) {
-      setTuning((prev) => (prev ? { ...prev, error: SI_INVALID_LENGTH_MESSAGE } : null));
+      setTuning((prev) =>
+        prev
+          ? { ...prev, pendingSubmit: false, errorFromStorage: false, error: SI_INVALID_LENGTH_MESSAGE }
+          : null,
+      );
       return;
     }
     const targetTerm = tuning.originalTerm;
@@ -316,11 +346,20 @@ export function SyntacticIndexPage({
         definition: nextDefinition,
       },
       `Updated "${nextTerm}" in Syntactic Index.`,
-      (message) => setTuning((prev) => (prev ? { ...prev, error: message } : null)),
+      (message, queued) =>
+        setTuning((prev) =>
+          prev
+            ? {
+                ...prev,
+                pendingSubmit: Boolean(queued),
+                errorFromStorage: Boolean(queued),
+                error: message,
+              }
+            : null,
+        ),
     );
     if (ok) {
-      const nextNorm = nextTerm.replace(/\s+/g, ' ').normalize('NFC').toLowerCase();
-      closeTuneAndRestoreFocus(nextNorm);
+      closeTuneAndRestoreFocus(normalizeTerm(nextTerm));
     }
   };
 
@@ -393,7 +432,7 @@ export function SyntacticIndexPage({
               disabled={blocked || mutating}
               placeholder="e.g. Q2Q or Green Room"
               onPaste={(event) => {
-                checkPasteForSecret(event, () => setError(SI_SECRET_REFUSAL_MESSAGE));
+                checkPasteForSecret(event, () => setError(SI_SECRET_REFUSAL_MESSAGE), true);
               }}
               onChange={(event) => updateDraftField({ term: event.target.value })}
             />
@@ -446,15 +485,24 @@ export function SyntacticIndexPage({
               className="text-button"
               disabled={blocked || mutating}
               onClick={() => {
-                onFormStateChange({
+                const res = onDraftCommand({
+                  type: 'set-si-draft',
+                  scope: SI_CONTINUITY_SCOPE,
+                  draft: null,
+                });
+                if (!res.ok) {
+                  setError(res.error);
+                  return;
+                }
+                onFormStateChange((prev) => ({
+                  ...prev,
                   draft: DEFAULT_DRAFT,
                   unsavedLocal: false,
                   pendingSubmit: false,
                   errorFromStorage: false,
                   error: '',
                   notice: '',
-                });
-                onDraftCommand({ type: 'set-si-draft', scope: SI_CONTINUITY_SCOPE, draft: null });
+                }));
               }}
             >
               Discard draft
@@ -597,6 +645,7 @@ export function SyntacticIndexPage({
                         className="si-tune-form"
                         aria-label={`Tune ${entry.term}`}
                         data-si-tune-form
+                        data-preview-refresh-hold="si-tune-form"
                         onKeyDown={(event) => {
                           if (event.key === 'Escape') {
                             event.preventDefault();
@@ -623,22 +672,48 @@ export function SyntacticIndexPage({
                               maxLength={MAX_TERM_CHARS}
                               disabled={blocked || mutating}
                               onPaste={(event) => {
-                                checkPasteForSecret(event, () => {
-                                  setTuning((prev) =>
-                                    prev ? { ...prev, error: SI_SECRET_REFUSAL_MESSAGE } : null,
-                                  );
-                                });
+                                checkPasteForSecret(
+                                  event,
+                                  () => {
+                                    setTuning((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            pendingSubmit: false,
+                                            errorFromStorage: false,
+                                            error: SI_SECRET_REFUSAL_MESSAGE,
+                                          }
+                                        : null,
+                                    );
+                                  },
+                                  true,
+                                );
                               }}
                               onChange={(event) => {
                                 const val = event.target.value;
-                                if (hasSecretLikeText(val)) {
+                                if (hasTermSecretLikeText(val)) {
                                   setTuning((prev) =>
-                                    prev ? { ...prev, error: SI_SECRET_REFUSAL_MESSAGE } : null,
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          pendingSubmit: false,
+                                          errorFromStorage: false,
+                                          error: SI_SECRET_REFUSAL_MESSAGE,
+                                        }
+                                      : null,
                                   );
                                   return;
                                 }
                                 setTuning((prev) =>
-                                  prev ? { ...prev, newTerm: val, error: '' } : null,
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        newTerm: val,
+                                        pendingSubmit: false,
+                                        errorFromStorage: false,
+                                        error: '',
+                                      }
+                                    : null,
                                 );
                               }}
                             />
@@ -750,16 +825,23 @@ export function SyntacticIndexPage({
                           disabled={blocked || mutating}
                           data-si-tune-trigger={entry.normalizedTerm}
                           onClick={() => {
-                            setError('');
-                            setTuning({
-                              normalizedTerm: entry.normalizedTerm,
-                              originalTerm: entry.term,
-                              openedRevision: si.revision,
-                              newTerm: entry.term,
-                              category: entry.category,
-                              definition: entry.definition,
+                            onFormStateChange((prev) => ({
+                              ...prev,
                               error: '',
-                            });
+                              errorFromStorage: false,
+                              notice: '',
+                              tune: {
+                                normalizedTerm: entry.normalizedTerm,
+                                originalTerm: entry.term,
+                                openedRevision: si.revision,
+                                newTerm: entry.term,
+                                category: entry.category,
+                                definition: entry.definition,
+                                pendingSubmit: false,
+                                errorFromStorage: false,
+                                error: '',
+                              },
+                            }));
                           }}
                         >
                           Tune

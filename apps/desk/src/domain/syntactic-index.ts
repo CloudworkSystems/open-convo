@@ -3,6 +3,7 @@ import {
   CATEGORIES,
   containsSecret,
   emptyState,
+  hasControlCharacters,
   lookupTerm,
   MAX_DEFINITION_CHARS,
   MAX_ENTRIES,
@@ -71,7 +72,6 @@ const SOURCE_VALUES = new Set<SiSource>([
   'manual',
 ]);
 const LOG_KINDS = new Set<SiLogRecord['kind']>(['capture', 'tune', 'remove', 'undo']);
-const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_LOG_RECORDS = 5000;
 const UTF8_ENCODER = new TextEncoder();
@@ -136,8 +136,14 @@ export function hasSecretLikeText(value: string): boolean {
   return typeof value === 'string' && value.length > 0 && containsSecret(value);
 }
 
+/** Check both the raw term and its case-folded normalized form so inputs like `SK-STAGECUES` never slip past validation (F1). */
+export function hasTermSecretLikeText(value: string): boolean {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  return containsSecret(value) || containsSecret(normalizeTerm(value));
+}
+
 export function hasTermControlChars(value: string): boolean {
-  return CONTROL_CHAR_RE.test(value);
+  return hasControlCharacters(value);
 }
 
 export function utf8JsonBytes(value: unknown): number {
@@ -195,7 +201,7 @@ function validEntryObject(value: unknown, maxUpdatedAt: string): value is SiEntr
   }
   if (typeof value.term !== 'string' || typeof value.normalizedTerm !== 'string') return false;
   const trimmedTerm = value.term.trim();
-  if (!trimmedTerm || trimmedTerm.length > MAX_TERM_CHARS || CONTROL_CHAR_RE.test(value.term)) return false;
+  if (!trimmedTerm || trimmedTerm.length > MAX_TERM_CHARS || hasControlCharacters(value.term)) return false;
   if (containsSecret(value.term)) return false;
   let expectedNormalized: string;
   try {
@@ -203,11 +209,11 @@ function validEntryObject(value: unknown, maxUpdatedAt: string): value is SiEntr
   } catch {
     return false;
   }
-  if (value.normalizedTerm !== expectedNormalized) return false;
+  if (value.normalizedTerm !== expectedNormalized || containsSecret(expectedNormalized)) return false;
   if (!isSiCategoryId(value.category)) return false;
   if (typeof value.definition !== 'string') return false;
   const trimmedDef = value.definition.trim();
-  if (!trimmedDef || trimmedDef.length > MAX_DEFINITION_CHARS || CONTROL_CHAR_RE.test(value.definition)) {
+  if (!trimmedDef || trimmedDef.length > MAX_DEFINITION_CHARS || hasControlCharacters(value.definition)) {
     return false;
   }
   if (containsSecret(value.definition)) return false;
@@ -220,7 +226,7 @@ function validEntryObject(value: unknown, maxUpdatedAt: string): value is SiEntr
     typeof value.updatedBy !== 'string' ||
     !value.updatedBy.trim() ||
     value.updatedBy.length > 64 ||
-    CONTROL_CHAR_RE.test(value.updatedBy) ||
+    hasControlCharacters(value.updatedBy) ||
     containsSecret(value.updatedBy)
   ) {
     return false;
@@ -260,7 +266,7 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
     typeof value.opId !== 'string' ||
     !value.opId.trim() ||
     value.opId.length > 120 ||
-    CONTROL_CHAR_RE.test(value.opId) ||
+    hasControlCharacters(value.opId) ||
     containsSecret(value.opId)
   ) {
     return false;
@@ -272,7 +278,7 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
     typeof value.actorId !== 'string' ||
     !value.actorId.trim() ||
     value.actorId.length > 64 ||
-    CONTROL_CHAR_RE.test(value.actorId) ||
+    hasControlCharacters(value.actorId) ||
     containsSecret(value.actorId)
   ) {
     return false;
@@ -284,7 +290,7 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
       typeof value.targetOpId !== 'string' ||
       !value.targetOpId.trim() ||
       value.targetOpId.length > 120 ||
-      CONTROL_CHAR_RE.test(value.targetOpId) ||
+      hasControlCharacters(value.targetOpId) ||
       containsSecret(value.targetOpId)
     ) {
       return false;
@@ -353,7 +359,7 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
       typeof value.undoneBy !== 'string' ||
       !value.undoneBy.trim() ||
       value.undoneBy.length > 120 ||
-      CONTROL_CHAR_RE.test(value.undoneBy) ||
+      hasControlCharacters(value.undoneBy) ||
       containsSecret(value.undoneBy)
     ) {
       return false;
@@ -364,12 +370,12 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
 
 function validDraftObject(value: unknown): value is SyntacticIndexDraft {
   if (!isRecord(value) || !hasKeys(value, ['term', 'category', 'definition'])) return false;
-  if (typeof value.term !== 'string' || value.term.length > MAX_TERM_CHARS || CONTROL_CHAR_RE.test(value.term)) {
+  if (typeof value.term !== 'string' || value.term.length > MAX_TERM_CHARS || hasControlCharacters(value.term)) {
     return false;
   }
   if (!isSiCategoryId(value.category)) return false;
   if (typeof value.definition !== 'string' || value.definition.length > MAX_DEFINITION_CHARS) return false;
-  if (containsSecret(value.term) || containsSecret(value.definition)) return false;
+  if (hasTermSecretLikeText(value.term) || containsSecret(value.definition)) return false;
   return true;
 }
 
@@ -529,7 +535,7 @@ export function mutateSyntacticIndex(
       category: command.draft.category,
       definition: command.draft.definition,
     };
-    if (hasSecretLikeText(draft.term) || hasSecretLikeText(draft.definition)) {
+    if (hasTermSecretLikeText(draft.term) || hasSecretLikeText(draft.definition)) {
       throw new DeskSyntacticIndexError(SI_SECRET_REFUSAL_MESSAGE, 'secret-refused');
     }
     if (
@@ -588,6 +594,9 @@ export function mutateSyntacticIndex(
   }
 
   if (command.type === 'si-capture') {
+    if (hasTermSecretLikeText(command.term) || hasSecretLikeText(command.definition)) {
+      throw new DeskSyntacticIndexError(SI_SECRET_REFUSAL_MESSAGE, 'secret-refused');
+    }
     try {
       const applied = applyOperation(current, {
         kind: 'capture',
@@ -629,6 +638,12 @@ export function mutateSyntacticIndex(
   }
 
   if (command.type === 'si-tune') {
+    if (
+      (command.newTerm !== undefined && hasTermSecretLikeText(command.newTerm)) ||
+      (command.definition !== undefined && hasSecretLikeText(command.definition))
+    ) {
+      throw new DeskSyntacticIndexError(SI_SECRET_REFUSAL_MESSAGE, 'secret-refused');
+    }
     try {
       const applied = applyOperation(current, {
         kind: 'tune',
@@ -752,10 +767,10 @@ export function filterSyntacticIndexEntries(
       seen.add(match.normalizedTerm);
     }
   }
-  const needle = trimmed.replace(/\s+/g, ' ').normalize('NFC').toLowerCase();
+  const needle = normalizeTerm(trimmed);
   for (const entry of inCategory) {
     if (seen.has(entry.normalizedTerm)) continue;
-    const defNormalized = entry.definition.replace(/\s+/g, ' ').normalize('NFC').toLowerCase();
+    const defNormalized = normalizeTerm(entry.definition);
     if (defNormalized.includes(needle) || entry.normalizedTerm.includes(needle)) {
       ranked.push(entry);
       seen.add(entry.normalizedTerm);

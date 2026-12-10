@@ -450,3 +450,103 @@ test('F6: crossing 1 MiB workspace size limit keeps safe pasted text editable ev
     await context.close();
   }
 });
+
+test('Round 4 regressions (F1-F5): case-folded secret refusal, Activity gating, Tune refresh hold & Retry recovery, and Discard draft refusal', async () => {
+  const { context, page, verify } = await isolatedPage();
+  try {
+    await installNativeWriteFailure(context);
+    await openSyntacticIndex(page);
+    await page.getByRole('button', { name: 'Load sample glossary' }).click();
+    await expect(page.locator('[data-si-term="sr"]')).toBeVisible();
+    await expect(page.locator('.save-status')).toContainText('saved');
+
+    // F1: typing SK-STAGECUES (normalizes to sk-stagecues) is refused before state and never blocks subsequent saves.
+    await page.getByLabel('Term', { exact: true }).fill('SK-STAGECUES');
+    await expect(page.locator('[data-si-error]')).toContainText(
+      'That text looks like a password, token, or private key, so it was not saved.',
+    );
+    await expect(page.getByLabel('Term', { exact: true })).toHaveValue('');
+
+    // F2: failed capture hides its "Saved Syntactic Index term ..." entry in Activity until Retry confirms it.
+    await page.getByLabel('Term', { exact: true }).fill('Stage Cue');
+    await page.getByLabel('Definition', { exact: true }).fill('Cue called from prompt desk.');
+    await expect(page.locator('.save-status')).toContainText('saved');
+    await page.evaluate(() => {
+      window.__deskFailWrites = true;
+    });
+    await page.getByRole('button', { name: 'Save term' }).click();
+    await expect(page.locator('[data-si-term="stage cue"]')).toHaveCount(0);
+
+    // Open ungrouped Activity in Navigator Details rail — failed capture must NOT appear there.
+    await page.getByRole('button', { name: 'NEXUS' }).click();
+    await page.getByRole('button', { name: 'Ungrouped sessions', exact: true }).click();
+    const detailsToggle = page.getByRole('button', { name: 'Show session details' });
+    if (await detailsToggle.isVisible()) await detailsToggle.click();
+    const activitySummary = page.locator('.session-activity summary');
+    await activitySummary.click();
+    await expect(page.locator('.session-activity')).not.toContainText('Saved Syntactic Index term "Stage Cue".');
+
+    // Retry save confirms it — now Activity shows the entry!
+    await page.evaluate(() => {
+      window.__deskFailWrites = false;
+    });
+    await page.getByRole('button', { name: 'Retry save' }).click();
+    await expect(page.locator('.save-status')).toContainText('saved');
+    await expect(page.locator('.session-activity')).toContainText('Saved Syntactic Index term "Stage Cue".');
+
+    // Return to Syntactic Index for F3 & F4: open Tune with empty Add form, edit definition, blur & switch tabs -> refresh hold stays mounted.
+    await page.getByRole('button', { name: 'CONTINUITY' }).click();
+    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
+    const srCard = page.locator('[data-si-term="sr"]');
+    await srCard.getByRole('button', { name: 'Tune' }).click();
+    const tuneDef = srCard.getByLabel('Definition', { exact: true });
+    await tuneDef.fill('Stage Right updated definition.');
+    await tuneDef.blur();
+    await expect(page.locator('[data-preview-refresh-hold]').first()).toBeVisible();
+    await page.getByRole('tab', { name: 'Chosen memories' }).click();
+    await expect(page.locator('[data-preview-refresh-hold]')).toHaveCount(1);
+    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
+
+    // F4: fail Tune save, then Retry save -> closes Tune, clears error, updates card, and re-opening Tune saves cleanly with no revision conflict.
+    await page.evaluate(() => {
+      window.__deskFailWrites = true;
+    });
+    await srCard.getByRole('button', { name: 'Save changes' }).click();
+    await expect(srCard.locator('[data-si-tune-error]')).toBeVisible();
+    await page.evaluate(() => {
+      window.__deskFailWrites = false;
+    });
+    await page.getByRole('button', { name: 'Retry save' }).click();
+    await expect(page.locator('.save-status')).toContainText('saved');
+    await expect(srCard.locator('[data-si-tune-form]')).toHaveCount(0);
+    await expect(srCard).toContainText('Stage Right updated definition.');
+    await srCard.getByRole('button', { name: 'Tune' }).click();
+    await srCard.getByLabel('Definition', { exact: true }).fill('Stage Right second edit.');
+    await srCard.getByRole('button', { name: 'Save changes' }).click();
+    await expect(srCard.locator('[data-si-tune-form]')).toHaveCount(0);
+    await expect(srCard).toContainText('Stage Right second edit.');
+
+    // F5: on a >1 MiB workspace with a saved glossary draft, Discard draft keeps draft visible & shows error when Desk refuses discard.
+    await page.getByLabel('Term', { exact: true }).fill('LX');
+    await page.getByLabel('Definition', { exact: true }).fill('Lighting cue.');
+    await expect(page.locator('.save-status')).toContainText('saved');
+    const oversized = await readNativeRecord(page);
+    const firstSessionId = oversized.sessions[0].id;
+    oversized.drafts[firstSessionId] = 'z'.repeat(1_050_000);
+    await writeNativeRecordRaw(page, WORKSPACE_DATABASE_NAME, JSON.stringify(oversized), { notify: false });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: 'CONTINUITY' }).click();
+    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
+    await expect(page.getByLabel('Term', { exact: true })).toHaveValue('LX');
+    await page.getByRole('button', { name: 'Discard draft' }).click();
+    await expect(page.locator('[data-si-error]')).toContainText(
+      'This workspace is at its size limit, so that glossary change was not saved.',
+    );
+    await expect(page.getByLabel('Term', { exact: true })).toHaveValue('LX');
+    await expect(page.getByLabel('Definition', { exact: true })).toHaveValue('Lighting cue.');
+
+    verify();
+  } finally {
+    await context.close();
+  }
+});

@@ -450,4 +450,53 @@ test('validateState refuses tampered syntacticIndex, corrupt undo logs, future d
     },
   };
   assert.equal(validateState(orphanScope).valid, false);
+
+  // F1: uppercase term whose case-folded normalized form matches a secret pattern (SK-STAGECUES -> sk-stagecues)
+  // must be refused before entering draft, capture, tune, or persisted state.
+  assert.throws(
+    () =>
+      applyCommand(
+        base,
+        {
+          type: 'set-si-draft',
+          scope: SI_CONTINUITY_SCOPE,
+          draft: { term: 'SK-STAGECUES', category: 'acronyms', definition: 'Invented stage code.' },
+        },
+        options,
+      ),
+    (error: unknown) => error instanceof Error && error.message === SI_SECRET_REFUSAL_MESSAGE,
+  );
+  assert.throws(
+    () =>
+      applyCommand(
+        base,
+        {
+          type: 'si-capture',
+          term: 'SK-STAGECUES',
+          category: 'acronyms',
+          definition: 'Invented stage code.',
+        },
+        options,
+      ),
+    (error: unknown) => error instanceof Error && error.message === SI_SECRET_REFUSAL_MESSAGE,
+  );
+  assert.throws(
+    () =>
+      applyCommand(
+        base,
+        {
+          type: 'si-tune',
+          term: 'SR',
+          expectedRevision: base.syntacticIndex!.revision,
+          newTerm: 'SK-STAGECUES',
+        },
+        options,
+      ),
+    (error: unknown) => error instanceof Error && error.message === SI_SECRET_REFUSAL_MESSAGE,
+  );
+  const forgedNormalizedSecret = structuredClone(base);
+  forgedNormalizedSecret.syntacticIndexDrafts = {
+    continuity: { term: 'SK-STAGECUES', category: 'acronyms', definition: 'Invented stage code.' },
+  };
+  assert.equal(validateState(forgedNormalizedSecret).valid, false);
 });
