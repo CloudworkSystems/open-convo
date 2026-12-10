@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
+import { chromium, expect } from '@playwright/test';
+import { readNativeRecordRaw, returningTab } from './browser-persistence.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const workspaceKey = 'true-convo:desk:synthetic:v1';
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+let server;
+let browser;
+let origin;
+
+before(async () => {
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise((done) => probe.close(done));
+  origin = `http://127.0.0.1:${port}`;
+  server = spawn(
+    process.execPath,
+    ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
+    { cwd: root, detached: true, stdio: 'ignore' },
+  );
+  let available = false;
+  for (let i = 0; i < 100; i += 1) {
+    try {
+      if ((await fetch(origin)).ok) {
+        available = true;
+        break;
+      }
+    } catch { /* startup */ }
+    await pause(100);
+  }
+  assert.ok(available, 'Focused Atlas dev fixture failed to start.');
+  browser = await chromium.launch({
+    headless: true,
+    executablePath:
+      process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+      || ['/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync),
+  });
+}, { timeout: 20_000 });
+
+after(async () => {
+  await browser?.close();
+  if (server?.exitCode === null) {
+    const ended = once(server, 'exit');
+    try { process.kill(-server.pid, 'SIGTERM'); } catch { server.kill('SIGTERM'); }
+    await ended;
+  }
+});
+
+async function openAtlas(init) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+  const externalRequests = [];
+  context.on('request', (request) => {
+    const url = request.url();
+    if (!url.startsWith(origin) && !url.startsWith('data:') && !url.startsWith('blob:')) {
+      externalRequests.push(url);
+    }
+  });
+  await context.addInitScript(() => {
+    window.__atlasCspViolations = [];
+    document.addEventListener('securitypolicyviolation', (event) => {
+      window.__atlasCspViolations.push({
+        directive: event.violatedDirective,
+        blocked: event.blockedURI,
+      });
+    });
+  });
+  if (init) await init(context);
+  await returningTab(context);
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.goto(origin);
+  await page.getByRole('button', { name: 'CLOUDWORK NEXUS', exact: true }).click();
+  await page.getByRole('button', { name: 'Cloudwork Atlas', exact: true }).click();
+  const atlas = page.locator('section.nexus-atlas[data-atlas-ready="true"]');
+  await expect(atlas).toHaveCount(1);
+  return { context, page, atlas, errors, externalRequests };
+}
+
+test('Cloudwork Atlas mounts Sigma v4 WebGL2 graph with zero CSP violations, zero external requests, health filters, and empty-filter reset', { timeout: 30_000 }, async () => {
+  const { context, page, atlas, errors, externalRequests } = await openAtlas();
+  try {
+    await expect(atlas.getByRole('heading', { name: 'Interactive knowledge graph (2D-first, 3D-ready)', exact: true })).toBeVisible();
+    await expect(atlas).toHaveAttribute('data-atlas-mode', 'webgl');
+    await expect(atlas.locator('.atlas-sigma-container canvas').first()).toBeVisible();
+
+    // Camera toolbar buttons work cleanly without errors.
+    await atlas.getByRole('button', { name: 'Zoom in Atlas', exact: true }).click();
+    await atlas.getByRole('button', { name: 'Zoom out Atlas', exact: true }).click();
+    await atlas.getByRole('button', { name: 'Fit', exact: true }).click();
+
+    // Health filters narrow results cleanly and never crash Sigma.
+    await atlas.getByRole('button', { name: /^Broken links \(2\)$/ }).click();
+    await expect(atlas.locator('.atlas-footer')).toContainText('Showing 4 of');
+
+    await atlas.getByRole('button', { name: /^Orphans \(1\)$/ }).click();
+    await expect(atlas.locator('.atlas-footer')).toContainText('Showing 1 of');
+
+    // Zero-match filter shows plain empty state with one-click Reset filters.
+    await atlas.getByRole('searchbox', { name: 'Filter Atlas items', exact: true }).fill('no-such-invented-term');
+    await expect(atlas.getByText('No notes match your current filter.', { exact: true })).toBeVisible();
+    await atlas.getByRole('button', { name: 'Reset filters', exact: true }).click();
+    await expect(atlas.locator('.atlas-sigma-container canvas').first()).toBeVisible();
+
+    // Switch to List & health view to inspect broken-link repair hints and open a Desk session without mutating DeskState.
+    const beforeWorkspace = await readNativeRecordRaw(page, workspaceKey);
+    await atlas.getByRole('button', { name: 'List & health', exact: true }).click();
+    await atlas.locator('[data-atlas-node-id="wiki-note:garden/plan.md"] button.atlas-list-select').click();
+    await expect(atlas.getByText('Repairable → garden/seeds.md', { exact: true })).toBeVisible();
+
+    await atlas.getByRole('button', { name: /^Desk \(/ }).click();
+    const sessionRow = atlas.locator('[data-atlas-node-id^="session:"]').first();
+    await sessionRow.getByRole('button', { name: /^Open session / }).click();
+    await expect(page.locator('.nexus-atlas')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Nexus Navigator', exact: true })).toHaveAttribute('aria-current', 'page');
+    assert.equal(await readNativeRecordRaw(page, workspaceKey), beforeWorkspace);
+
+    assert.deepEqual(await page.evaluate(() => window.__atlasCspViolations), []);
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('Cloudwork Atlas automatically falls back to the accessible DOM list and health view when WebGL2 is unavailable and recovers on Retry', { timeout: 30_000 }, async () => {
+  const { context, page, atlas, errors, externalRequests } = await openAtlas(async (ctx) => {
+    await ctx.addInitScript(() => {
+      window.__blockAtlasWebGL2 = true;
+      const original = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function patchedGetContext(type, ...rest) {
+        if (type === 'webgl2' && window.__blockAtlasWebGL2) return null;
+        return original.call(this, type, ...rest);
+      };
+    });
+  });
+  try {
+    await expect(atlas).toHaveAttribute('data-atlas-mode', 'fallback');
+    await expect(
+      atlas.getByText('Interactive graph view is unavailable on this screen. Showing the list and link health view instead.', { exact: true }),
+    ).toBeVisible();
+    await expect(atlas.getByRole('region', { name: 'Atlas list and link health view', exact: true })).toBeVisible();
+
+    // Missing-target ghost, orphan, duplicate, and conflict items are all inspectable in fallback view.
+    await expect(atlas.locator('[data-atlas-node-id="wiki-note:notes/rain-barrel-idea.md"]')).toContainText('Orphan');
+    await expect(atlas.locator('[data-atlas-node-id="wiki-note:INDEX.md"]')).toContainText('Conflict');
+
+    // Re-enable WebGL2 and click Retry graph view -> recovers cleanly back to WebGL2 Sigma canvas.
+    await page.evaluate(() => { window.__blockAtlasWebGL2 = false; });
+    await atlas.getByRole('button', { name: 'Retry graph view', exact: true }).click();
+    await expect(atlas).toHaveAttribute('data-atlas-mode', 'webgl');
+    await expect(atlas.locator('.atlas-sigma-container canvas').first()).toBeVisible();
+
+    assert.deepEqual(await page.evaluate(() => window.__atlasCspViolations), []);
+    assert.deepEqual(externalRequests, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('Cloudwork Atlas switches cleanly to the accessible DOM fallback on webglcontextlost', { timeout: 30_000 }, async () => {
+  const { context, page, atlas, errors } = await openAtlas();
+  try {
+    await expect(atlas).toHaveAttribute('data-atlas-mode', 'webgl');
+    await atlas.locator('.atlas-sigma-container canvas').first().evaluate((canvas) => {
+      canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    });
+    await expect(atlas).toHaveAttribute('data-atlas-mode', 'fallback');
+    await expect(
+      atlas.getByText('Interactive graph view is unavailable on this screen. Showing the list and link health view instead.', { exact: true }),
+    ).toBeVisible();
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+});
