@@ -228,6 +228,8 @@ function validEntryObject(value: unknown, maxUpdatedAt: string): value is SiEntr
   return true;
 }
 
+const MAX_NORMALIZED_TERM_CHARS = MAX_TERM_CHARS * 2;
+
 function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRecord {
   if (
     !isRecord(value) ||
@@ -277,19 +279,35 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
     return false;
   }
   for (const term of value.affectedTerms) {
-    if (typeof term !== 'string' || !term.trim() || term.length > MAX_TERM_CHARS || containsSecret(term)) {
+    if (
+      typeof term !== 'string' ||
+      !term.trim() ||
+      term.length > MAX_NORMALIZED_TERM_CHARS ||
+      containsSecret(term)
+    ) {
       return false;
     }
   }
   if (value.before !== null && !validEntryObject(value.before, maxUpdatedAt)) return false;
   if (value.after !== null && !validEntryObject(value.after, maxUpdatedAt)) return false;
-  // Require valid before/after/targetOpId invariants per operation kind so Undo never fails on corrupt logs.
+  // Require valid before/after/targetOpId invariants and exact snapshot term matching (F4).
   if (value.kind === 'capture' && (value.before !== null || value.after === null)) return false;
   if (value.kind === 'tune' && (value.before === null || value.after === null)) return false;
   if (value.kind === 'remove' && (value.before === null || value.after !== null)) return false;
   if (
     value.kind === 'undo' &&
     (typeof value.targetOpId !== 'string' || (value.before === null && value.after === null))
+  ) {
+    return false;
+  }
+  const snapshotTerms: string[] = [];
+  if (value.before !== null) snapshotTerms.push(value.before.normalizedTerm);
+  if (value.after !== null && !snapshotTerms.includes(value.after.normalizedTerm)) {
+    snapshotTerms.push(value.after.normalizedTerm);
+  }
+  if (
+    value.affectedTerms.length !== snapshotTerms.length ||
+    !snapshotTerms.every((term) => (value.affectedTerms as string[]).includes(term))
   ) {
     return false;
   }
@@ -304,7 +322,12 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
     if (list !== undefined) {
       if (!Array.isArray(list) || list.length > MAX_ENTRIES) return false;
       for (const item of list) {
-        if (typeof item !== 'string' || !item.trim() || item.length > MAX_TERM_CHARS || containsSecret(item)) {
+        if (
+          typeof item !== 'string' ||
+          !item.trim() ||
+          item.length > MAX_NORMALIZED_TERM_CHARS ||
+          containsSecret(item)
+        ) {
           return false;
         }
       }
@@ -364,11 +387,39 @@ export function validateSyntacticIndexFields(
       seen.add(entry.normalizedTerm);
     }
     if (!Array.isArray(si.log) || si.log.length > MAX_LOG_RECORDS) return false;
-    const seenOps = new Set<string>();
-    for (const record of si.log) {
+    const seenOps = new Map<string, { index: number; record: SiLogRecord }>();
+    for (let index = 0; index < si.log.length; index += 1) {
+      const record = si.log[index];
       if (!validLogRecord(record, stateUpdatedAt)) return false;
       if (seenOps.has(record.opId)) return false;
-      seenOps.add(record.opId);
+      seenOps.set(record.opId, { index, record });
+    }
+    // Cross-record undo integrity (F4): every undo must reverse an earlier non-undo record,
+    // and every undoneBy pointer must point to a later undo targeting that exact record.
+    for (let index = 0; index < si.log.length; index += 1) {
+      const record = si.log[index] as SiLogRecord;
+      if (record.kind === 'undo') {
+        const target = record.targetOpId ? seenOps.get(record.targetOpId) : undefined;
+        if (!target || target.index >= index || target.record.kind === 'undo') return false;
+        if (target.record.undoneBy !== record.opId) return false;
+        if (
+          JSON.stringify(record.before) !== JSON.stringify(target.record.after) ||
+          JSON.stringify(record.after) !== JSON.stringify(target.record.before)
+        ) {
+          return false;
+        }
+      }
+      if (record.undoneBy !== null) {
+        const undoing = seenOps.get(record.undoneBy);
+        if (
+          !undoing ||
+          undoing.index <= index ||
+          undoing.record.kind !== 'undo' ||
+          undoing.record.targetOpId !== record.opId
+        ) {
+          return false;
+        }
+      }
     }
     try {
       renderSyntacticIndex(si as unknown as SyntacticIndexState);

@@ -1,6 +1,6 @@
 import type { NativeParticipantConfirmation } from '../adapters/native-participant-codec';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import type { DeskRoute, DeskState, GoalDraftField, MemoryCommand, NexusView, SyntacticIndexCommand, ThemePreference } from '../domain/types';
+import type { DeskRoute, DeskState, GoalDraftField, MemoryCommand, NexusView, SyntacticIndexCommand, SyntacticIndexDraft, ThemePreference } from '../domain/types';
 import { snapWidth, type LayoutPreferences } from '../adapters/browser-layout';
 import { Icon } from '../ui/Icon';
 import { FolderIcon } from '../ui/FolderIcon';
@@ -21,8 +21,8 @@ import { NexusPrimitives } from './NexusPrimitives';
 import { Data, Setup, Work, type SaveStatus } from './Modules';
 import { HistoryReader } from './HistoryReader';
 import { MemoryPage } from './MemoryPage';
-import { SyntacticIndexPage, type SyntacticIndexCommandResult } from './SyntacticIndexPage';
-import type { SyntacticIndexState } from '../domain/syntactic-index';
+import { SyntacticIndexPage, type SyntacticIndexCommandResult, type SyntacticIndexFormState } from './SyntacticIndexPage';
+import { SI_CONTINUITY_SCOPE, type SyntacticIndexState } from '../domain/syntactic-index';
 import './workspace-layout.css';
 import { useDeskRuntime } from '../app/runtime';
 import { shownMessageText } from '../domain/side-chat';
@@ -66,6 +66,7 @@ export interface DeskFoundationProps {
   onWorkCreate: (goalId: string, title: string) => void;
   onMemoryCommand: (command: MemoryCommand) => void;
   confirmedSyntacticIndex?: SyntacticIndexState;
+  siMutationPending?: boolean;
   siSaveBlockedReason?: string;
   onSyntacticIndexDraft: (command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>) => SyntacticIndexCommandResult;
   onSyntacticIndexMutate: (command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>) => Promise<SyntacticIndexCommandResult>;
@@ -92,6 +93,40 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const [optionsPage, setOptionsPage] = useState<'help' | 'appearance' | 'user' | null>(null);
   const [historyReaderOpen, setHistoryReaderOpen] = useState(false);
   const [continuityTab, setContinuityTab] = useState<'memories' | 'syntactic-index'>('memories');
+  // Persist Add-form draft/error across Continuity tab switches (F3, F6).
+  const initialSiDraft: SyntacticIndexDraft = state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? {
+    term: '',
+    category: 'acronyms',
+    definition: '',
+  };
+  const [siFormState, setSiFormState] = useState<SyntacticIndexFormState>({
+    draft: initialSiDraft,
+    unsavedLocal: false,
+    pendingSubmit: false,
+    error: '',
+    notice: '',
+  });
+  const prevConfirmedSiRev = useRef<number | undefined>(props.confirmedSyntacticIndex?.revision);
+  useEffect(() => {
+    const rev = props.confirmedSyntacticIndex?.revision;
+    if (rev !== prevConfirmedSiRev.current) {
+      prevConfirmedSiRev.current = rev;
+      // Only clear pending capture form/error once Retry/Reconcile or Save actually confirmed it (F3),
+      // while preserving an unsaved local size-refused draft when another term is removed (F6).
+      setSiFormState((prev) => {
+        if (prev.pendingSubmit) {
+          return {
+            draft: state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? { term: '', category: 'acronyms', definition: '' },
+            unsavedLocal: false,
+            pendingSubmit: false,
+            error: '',
+            notice: prev.notice,
+          };
+        }
+        return prev;
+      });
+    }
+  }, [props.confirmedSyntacticIndex?.revision, state.syntacticIndexDrafts]);
   const [initialLayout] = useState(() => runtime.layout.load());
   const [layout, setLayout] = useState(initialLayout.preferences);
   const [layoutWarning, setLayoutWarning] = useState(initialLayout.warning);
@@ -455,7 +490,9 @@ export function DeskFoundation(props: DeskFoundationProps) {
               </div>
               {continuityTab === 'memories'
                 ? <MemoryPage state={state} onCommand={props.onMemoryCommand} readOnly={readOnly} createId={runtime.createId} storageMode={runtime.mode} />
-                : <SyntacticIndexPage state={state} confirmedSyntacticIndex={props.confirmedSyntacticIndex} readOnly={readOnly} saveBlockedReason={props.siSaveBlockedReason}
+                : <SyntacticIndexPage state={state} confirmedSyntacticIndex={props.confirmedSyntacticIndex} mutationPending={props.siMutationPending}
+                    formState={siFormState} onFormStateChange={setSiFormState}
+                    readOnly={readOnly} saveBlockedReason={props.siSaveBlockedReason}
                     onDraftCommand={props.onSyntacticIndexDraft} onMutateCommand={props.onSyntacticIndexMutate}
                     storageMode={runtime.mode} />}
             </div>}

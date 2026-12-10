@@ -354,6 +354,37 @@ test('validateState refuses tampered syntacticIndex, corrupt undo logs, future d
   badCaptureLog.syntacticIndex!.log[0].after = null;
   assert.equal(validateState(badCaptureLog).valid, false);
 
+  // F4: capture record whose affectedTerms disagrees with after.normalizedTerm must fail.
+  const mismatchedSnapshot = structuredClone(base);
+  mismatchedSnapshot.syntacticIndex!.log[0].affectedTerms = ['sr'];
+  assert.equal(validateState(mismatchedSnapshot).valid, false);
+
+  // F4: undo record targeting a nonexistent opId must fail load validation.
+  const danglingUndo = structuredClone(base);
+  danglingUndo.syntacticIndex!.log.push({
+    opId: '99999999-9999-4999-8999-000000000111',
+    kind: 'undo',
+    at: base.updatedAt,
+    actor: 'person',
+    actorId: 'person',
+    targetOpId: '99999999-9999-4999-8999-000000000999',
+    affectedTerms: ['q2q'],
+    before: base.syntacticIndex!.entries[0],
+    after: null,
+    undoneBy: null,
+  });
+  assert.equal(validateState(danglingUndo).valid, false);
+
+  // F13: 120-character term starting with İ (lowercases to 121 code units) must pass validation.
+  const istanbulTerm = `İ${'a'.repeat(119)}`;
+  assert.equal(istanbulTerm.length, 120);
+  const withIstanbul = applyCommand(
+    base,
+    { type: 'si-capture', term: istanbulTerm, category: 'proper-nouns', definition: 'Invented 120-char term.' },
+    options,
+  );
+  assert.equal(validateState(withIstanbul).valid, true);
+
   // F4: lastUpdated in the future relative to workspace updatedAt must fail load validation.
   const futureDate = structuredClone(base);
   futureDate.syntacticIndex!.lastUpdated = '2099-01-01';

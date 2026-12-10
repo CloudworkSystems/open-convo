@@ -215,15 +215,24 @@ test('Continuity Syntactic Index: first-run search, sample load, confirm tentati
     await expect(asmCard.locator('[data-si-tune-form]')).toHaveCount(0);
     await expect(tuneButton).toBeFocused();
 
-    // Tune -> Save changes -> Undo restores prior definition.
+    // Tune -> Save changes -> F11: open Tune, run Undo while Tune is open, then Save changes is refused instead of overwriting Undo.
     await tuneButton.click();
     await asmCard.getByLabel('Definition', { exact: true }).fill('Assistant Stage Manager calling standby cues.');
     await asmCard.getByRole('button', { name: 'Save changes' }).click();
     await expect(page.locator('[data-si-notice]')).toContainText('Updated "ASM"');
     await expect(asmCard).toContainText('Assistant Stage Manager calling standby cues.');
+
+    await tuneButton.click();
+    await asmCard.getByLabel('Category', { exact: true }).selectOption('conventions');
     await asmCard.getByRole('button', { name: 'Undo' }).click();
     await expect(page.locator('[data-si-notice]')).toContainText('Undid last change to "ASM".');
     await expect(asmCard).toContainText(longDef);
+    await asmCard.getByRole('button', { name: 'Save changes' }).click();
+    await expect(asmCard.locator('[data-si-tune-error]')).toContainText(
+      'The Syntactic Index changed before this edit ran.',
+    );
+    await expect(asmCard).toContainText(longDef);
+    await asmCard.getByRole('button', { name: 'Cancel' }).click();
 
     // Remove -> Undo removal restores the card.
     await asmCard.getByRole('button', { name: 'Remove' }).click();
@@ -353,14 +362,22 @@ test('F3 & Rule 4: storage failure hides unconfirmed entry and "Saved", preserve
     await page.locator('[data-si-markdown-preview] summary').click();
     await expect(page.getByRole('button', { name: 'Copy Markdown' })).toBeEnabled();
 
-    // F3: Clear storage failure and press Retry save — recovers cleanly and commits "SL"!
+    // F3: Switch to Chosen memories and back while failed — form still keeps "SL" / "Stage Left."!
+    await page.getByRole('tab', { name: 'Chosen memories' }).click();
+    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
+    await expect(page.getByLabel('Term', { exact: true })).toHaveValue('SL');
+    await expect(page.getByLabel('Definition', { exact: true })).toHaveValue('Stage Left.');
+
+    // F3: Clear storage failure and press Retry save — recovers cleanly, commits "SL", clears error and form!
     await page.evaluate(() => {
       window.__deskFailWrites = false;
     });
     await page.getByRole('button', { name: 'Retry save' }).click();
     await expect(page.locator('.save-status')).toContainText('saved');
     await expect(page.locator('[data-si-blocked-reason]')).toHaveCount(0);
+    await expect(page.locator('[data-si-error]')).toHaveCount(0);
     await expect(page.locator('[data-si-term="sl"]')).toBeVisible();
+    await expect(page.getByLabel('Term', { exact: true })).toHaveValue('');
 
     verify();
   } finally {
@@ -368,13 +385,15 @@ test('F3 & Rule 4: storage failure hides unconfirmed entry and "Saved", preserve
   }
 });
 
-test('F6: crossing 1 MiB workspace size limit shows plain refusal while keeping safe pasted text editable in the form', async () => {
+test('F6: crossing 1 MiB workspace size limit keeps safe pasted text editable even after removing another term', async () => {
   const { context, page, verify } = await isolatedPage();
   try {
     await openSyntacticIndex(page);
+    await page.getByRole('button', { name: 'Load sample glossary' }).click();
+    await expect(page.locator('[data-si-term="q2q"]')).toBeVisible();
     await expect(page.locator('.save-status')).toContainText('saved');
 
-    // Seed the workspace strictly under 1 MiB so typing a 600-char definition crosses 1 MiB.
+    // Seed the workspace strictly under 1 MiB so typing a 900-char definition crosses 1 MiB.
     const existing = await readNativeRecord(page);
     const goalId = existing.goals[0].id;
     const filler = 'n'.repeat(50_000);
@@ -387,7 +406,7 @@ test('F6: crossing 1 MiB workspace size limit shows plain refusal while keeping 
       });
     }
     const baseBytes = Buffer.byteLength(JSON.stringify(existing), 'utf8');
-    const padLen = 1_048_576 - baseBytes - 420;
+    const padLen = 1_048_576 - baseBytes - 850;
     assert.ok(padLen > 0);
     existing.notes.push({
       id: '44444444-4444-4444-8444-000000000099',
@@ -403,18 +422,18 @@ test('F6: crossing 1 MiB workspace size limit shows plain refusal while keeping 
     await page.getByRole('button', { name: 'CONTINUITY' }).click();
     await page.getByRole('tab', { name: 'Syntactic Index' }).click();
 
-    const longSafeDef = 'Safe theater definition text. '.repeat(22).trim();
-    await page.getByLabel('Term', { exact: true }).fill('Q2Q');
+    const longSafeDef = 'Safe theater definition text. '.repeat(32).trim();
+    await page.getByLabel('Term', { exact: true }).fill('LX');
     await page.getByLabel('Definition', { exact: true }).fill(longSafeDef);
 
     await expect(page.locator('[data-si-error]')).toContainText(
       'This workspace is at its size limit, so that glossary change was not saved.',
     );
-    // Safe pasted text stays editable in the form so the owner can shorten it in place.
+    // Safe pasted text stays editable in the form even after removing another term (F6).
     await expect(page.getByLabel('Definition', { exact: true })).toHaveValue(longSafeDef);
-    // Saved workspace stayed valid and uncorrupted.
-    const storedAfter = await readNativeRecord(page);
-    assert.equal(storedAfter.syntacticIndex, undefined);
+    await page.locator('[data-si-term="sr"]').getByRole('button', { name: 'Remove' }).click();
+    await expect(page.locator('[data-si-term="sr"]')).toHaveCount(0);
+    await expect(page.getByLabel('Definition', { exact: true })).toHaveValue(longSafeDef);
 
     verify();
   } finally {

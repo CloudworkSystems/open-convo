@@ -69,6 +69,8 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
   const savedRevision = useRef<number | null>(null);
   const savedState = useRef<DeskState | null>(null);
   const [confirmedSyntacticIndex, setConfirmedSyntacticIndex] = useState<SyntacticIndexState | undefined>(undefined);
+  const pendingSiMutation = useRef<Promise<SyntacticIndexCommandResult> | null>(null);
+  const [siMutationPending, setSiMutationPending] = useState(false);
   const writeProblem = useRef<Problem | null>(null);
   // A dictation save that has not landed: `sent` means the host may already have its commit.
   // Dictated words held only in this page (unplaced or unsaved) count as unsaved work.
@@ -208,7 +210,12 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'The Syntactic Index change could not be applied.' };
     }
-    if (next === current) return { ok: true };
+    if (next === current) {
+      // F12: if a prior sample load or glossary write is still awaiting storage confirmation,
+      // wait for its real outcome rather than returning success prematurely.
+      if (pendingSiMutation.current) return pendingSiMutation.current;
+      return { ok: true };
+    }
     if (next.schemaVersion === 2 && !runs.canSaveEdits(next)) {
       return { ok: false, error: SI_WORKSPACE_SIZE_REFUSAL_MESSAGE };
     }
@@ -219,12 +226,25 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
     setState(next);
     setCommandError('');
     setViewWarning(tabView.save(next));
-    const attempt = await save(next);
-    if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.' };
-    if (attempt.kind !== 'saved') {
-      return { ok: false, error: attempt.error };
-    }
-    return { ok: true };
+    setSiMutationPending(true);
+    let pendingPromise: Promise<SyntacticIndexCommandResult> | null = null;
+    pendingPromise = (async () => {
+      try {
+        const attempt = await save(next);
+        if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.' };
+        if (attempt.kind !== 'saved') {
+          return { ok: false, error: attempt.error };
+        }
+        return { ok: true };
+      } finally {
+        if (pendingSiMutation.current === pendingPromise) {
+          pendingSiMutation.current = null;
+          if (isCurrent()) setSiMutationPending(false);
+        }
+      }
+    })();
+    pendingSiMutation.current = pendingPromise;
+    return pendingPromise;
   }
 
   const runs = useConversationRuns({ runtime, state, current: () => stateRef.current, saved: () => savedState.current,
@@ -666,6 +686,7 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
           onWorkCreate={(goalId, title) => dispatch({ type: 'add-work', goalId, title, roadmapColumn: 'suggested' })}
           onMemoryCommand={(command) => dispatch(command)}
           confirmedSyntacticIndex={confirmedSyntacticIndex}
+          siMutationPending={siMutationPending}
           siSaveBlockedReason={problem ? SI_SAVE_BLOCKED_MESSAGE : undefined}
           onSyntacticIndexDraft={dispatchSyntacticIndexDraft}
           onSyntacticIndexMutate={dispatchSyntacticIndexMutate}
