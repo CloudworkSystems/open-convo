@@ -1,6 +1,6 @@
 # Engine Join, Slice 5: One Set of Meeting Rooms (Desk Sessions & Engine Rooms Become One)
 
-Status: Draft (Dec 10, 2026): proposed, not approved.
+Status: Approved (Dec 10, 2026): approved by the owner; not started.
 
 Builder: an Antigravity building session from the owner's CONVO-CORE project
 (`cloudwork-agents[bot]` through `packages/push-gate`), starting code pull
