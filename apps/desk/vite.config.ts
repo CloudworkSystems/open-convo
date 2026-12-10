@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -9,6 +10,7 @@ import react from '@vitejs/plugin-react';
 // A fresh value is generated per server/build process, never a stored secret.
 const nonce = randomBytes(24).toString('base64');
 const appRoot = fileURLToPath(new URL('.', import.meta.url));
+const syntacticIndexEngineFile = resolve(appRoot, '../../packages/syntactic-index/src/index.mjs');
 const cloudPreview = process.env.DESK_CLOUD_PREVIEW === '1';
 
 function allowPreviewAnnotationStyles(html: string): string {
@@ -101,7 +103,8 @@ export default defineConfig(({ command, mode }) => {
     fs: {
       strict: true,
       // Do not inherit access to a surrounding workspace or neighboring repos.
-      allow: [appRoot],
+      // Allow only apps/desk plus the exact single reviewed engine file (never its parent directory).
+      allow: [appRoot, syntacticIndexEngineFile],
       deny: [
         // Preserve Vite 8's defaults before adding the product's private paths.
         '.env', '.env.*', '*.{crt,pem,key,p12,pfx,cer,der}',

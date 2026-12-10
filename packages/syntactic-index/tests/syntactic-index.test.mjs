@@ -2068,3 +2068,45 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+
+test('Browser runtime compatibility: empty render, parse, and capture work with Buffer unavailable', () => {
+  const src = readFileSync(new URL('../src/index.mjs', import.meta.url), 'utf8');
+  assert.equal(/\bBuffer\b/.test(src), false, 'src/index.mjs must not reference Node-only Buffer');
+
+  const savedBuffer = globalThis.Buffer;
+  Object.defineProperty(globalThis, 'Buffer', {
+    value: undefined,
+    writable: true,
+    configurable: true,
+  });
+  try {
+    const empty = emptyState({ lastUpdated: '2026-12-10' });
+    const renderedEmpty = renderSyntacticIndex(empty);
+    const parsedEmpty = parseSyntacticIndex(renderedEmpty);
+    assert.equal(parsedEmpty.state.entries.length, 0);
+
+    const captured = applyOperation(empty, {
+      kind: 'capture',
+      opId: 'op-browser-1',
+      now: '2026-12-10T12:00:00Z',
+      actor: 'person',
+      actorId: 'person',
+      term: 'Q2Q',
+      definition: 'Cue-to-Cue rehearsal running lighting and sound cues.',
+      category: 'acronyms',
+      status: 'active',
+      source: 'manual',
+    });
+    assert.equal(captured.state.entries.length, 1);
+    const reparsed = parseSyntacticIndex(captured.markdown);
+    assert.equal(reparsed.state.entries[0].term, 'Q2Q');
+    assert.equal(lookupTerm(reparsed.state, 'q2q').exact?.term, 'Q2Q');
+  } finally {
+    Object.defineProperty(globalThis, 'Buffer', {
+      value: savedBuffer,
+      writable: true,
+      configurable: true,
+    });
+  }
+});

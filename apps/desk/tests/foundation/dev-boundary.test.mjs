@@ -10,9 +10,15 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, expect } from '@playwright/test';
-import { copyAllowedSourceFiles, DEVELOPMENT_SOURCE_FILES } from '../../scripts/development-source.mjs';
+import {
+  copyAllowedPackageSourceFiles,
+  copyAllowedSourceFiles,
+  DEVELOPMENT_PACKAGE_SOURCE_FILES,
+  DEVELOPMENT_SOURCE_FILES,
+} from '../../scripts/development-source.mjs';
 
 const source = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const repoRoot = resolve(source, '../..');
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 async function freePort() {
@@ -28,25 +34,29 @@ test('development server confines files to the app and keeps loopback HMR workin
   // Vite checks physical paths. macOS temp aliases must not make an outside
   // canary look outside the workspace for a reason unrelated to fs.allow.
   const workspace = await realpath(await mkdtemp(join(tmpdir(), 'true-convo-dev-boundary-')));
-  const destination = join(workspace, 'desk');
+  const destination = join(workspace, 'apps', 'desk');
   const sibling = join(workspace, 'elsewhere');
   let child;
   let browser;
   let output = '';
   try {
-    await mkdir(destination);
+    await mkdir(destination, { recursive: true });
     await mkdir(sibling);
     // A realistic enclosing workspace would otherwise widen Vite's default
     // fs.allow to the parent. Every record here is an invented test fixture.
-    await writeFile(join(workspace, 'package.json'), JSON.stringify({ name: 'invented-workspace', private: true, workspaces: ['desk', 'elsewhere'] }));
+    await writeFile(join(workspace, 'package.json'), JSON.stringify({ name: 'invented-workspace', private: true, workspaces: ['apps/desk', 'elsewhere'] }));
     copyAllowedSourceFiles(source, destination, DEVELOPMENT_SOURCE_FILES);
+    copyAllowedPackageSourceFiles(repoRoot, workspace, DEVELOPMENT_PACKAGE_SOURCE_FILES);
     // Dependencies are read through this symlink. No canary is ever created in
     // the real repo, its prior owner store, or the shared installed packages.
     await symlink(join(source, 'node_modules'), join(destination, 'node_modules'), 'dir');
     const canary = `invented-private-canary-${randomUUID()}`;
     const outsideCanary = `invented-outside-app-canary-${randomUUID()}`;
+    const engineSiblingCanary = `invented-engine-sibling-canary-${randomUUID()}`;
     const outsideFile = join(sibling, 'ordinary-notes.txt');
+    const engineSiblingFile = join(workspace, 'packages', 'syntactic-index', 'src', 'sample.mjs');
     await writeFile(outsideFile, outsideCanary);
+    await writeFile(engineSiblingFile, `export const sibling = ${JSON.stringify(engineSiblingCanary)};\n`);
     const paths = [
       '.true-convo-local/lifecycle.json', 'runtime-state/owner.json', 'auth.json',
       '.npmrc', '.yarnrc.yml', '.env', '.env.local', '.git/config',
@@ -70,28 +80,33 @@ test('development server confines files to the app and keeps loopback HMR workin
       await pause(100);
     }
     assert.ok(available, `Isolated development server did not start: ${output}`);
-    for (const query of ['', '?raw', '?import', '?url']) {
-      const response = await fetch(`${origin}/@fs${outsideFile}${query}`);
-      const body = await response.text();
-      assert.equal(body.includes(outsideCanary), false, 'The sibling workspace canary was exposed.');
-      if (response.status === 200 && ['?import', '?url'].includes(query)) {
-        // Vite may produce an inert asset-URL module before checking fs.allow.
-        // Its code and source map must contain only that URL, never file bytes;
-        // following the exported URL must still hit the filesystem boundary.
-        const code = `export default ${JSON.stringify(`/@fs${outsideFile}`)}`;
-        const lines = body.trim().split('\n');
-        assert.equal(lines[0], code, 'An outside-app asset proxy contains more than its URL.');
-        assert.equal(lines.length, 2, 'Unexpected content in an outside-app asset proxy.');
-        const map = lines[1].match(/^\/\/# sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)$/)?.[1];
-        assert.ok(map, 'Unexpected outside-app asset proxy source map.');
-        const decoded = JSON.parse(Buffer.from(map, 'base64').toString('utf8'));
-        assert.deepEqual(decoded.sourcesContent, [code], 'The asset proxy source map contains file bytes.');
-        assert.equal(JSON.stringify(decoded).includes(outsideCanary), false, 'The asset proxy source map exposes the canary.');
-        const target = await fetch(`${origin}/@fs${outsideFile}`);
-        assert.ok([403, 404].includes(target.status), 'The asset proxy target was not refused.');
-        assert.equal((await target.text()).includes(outsideCanary), false, 'The asset proxy target exposes the canary.');
-      } else {
-        assert.ok([403, 404].includes(response.status), `An outside-app file was not refused (${response.status}) for ${query || 'normal'} URL.`);
+    for (const [blockedFile, blockedCanary, label] of [
+      [outsideFile, outsideCanary, 'sibling workspace canary'],
+      [engineSiblingFile, engineSiblingCanary, 'sibling engine file beside index.mjs'],
+    ]) {
+      for (const query of ['', '?raw', '?import', '?url']) {
+        const response = await fetch(`${origin}/@fs${blockedFile}${query}`);
+        const body = await response.text();
+        assert.equal(body.includes(blockedCanary), false, `The ${label} was exposed.`);
+        if (response.status === 200 && ['?import', '?url'].includes(query)) {
+          // Vite may produce an inert asset-URL module before checking fs.allow.
+          // Its code and source map must contain only that URL, never file bytes;
+          // following the exported URL must still hit the filesystem boundary.
+          const code = `export default ${JSON.stringify(`/@fs${blockedFile}`)}`;
+          const lines = body.trim().split('\n');
+          assert.equal(lines[0], code, `An outside-app asset proxy (${label}) contains more than its URL.`);
+          assert.equal(lines.length, 2, `Unexpected content in an outside-app asset proxy (${label}).`);
+          const map = lines[1].match(/^\/\/# sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)$/)?.[1];
+          assert.ok(map, `Unexpected outside-app asset proxy source map (${label}).`);
+          const decoded = JSON.parse(Buffer.from(map, 'base64').toString('utf8'));
+          assert.deepEqual(decoded.sourcesContent, [code], `The asset proxy source map (${label}) contains file bytes.`);
+          assert.equal(JSON.stringify(decoded).includes(blockedCanary), false, `The asset proxy source map (${label}) exposes the canary.`);
+          const target = await fetch(`${origin}/@fs${blockedFile}`);
+          assert.ok([403, 404].includes(target.status), `The asset proxy target (${label}) was not refused.`);
+          assert.equal((await target.text()).includes(blockedCanary), false, `The asset proxy target (${label}) exposes the canary.`);
+        } else {
+          assert.ok([403, 404].includes(response.status), `An outside-app file (${label}) was not refused (${response.status}) for ${query || 'normal'} URL.`);
+        }
       }
     }
     for (const path of paths) {

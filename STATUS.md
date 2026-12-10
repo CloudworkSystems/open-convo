@@ -234,6 +234,8 @@ thumbs up and down, reactions, reply with a quote, a side chat and any standard 
 
 **Desk opens on a blank session** (Desk; owner asked November 2), Claude builds, GrokBot or a fresh Claude reviews; no plan (a small screen change he asked to build directly). A newly opened Desk shows the session list (unless he has chosen to hide it) and a fresh blank session in the middle; the session is saved, and gets its row, only when he starts typing. The Nexus view names sit in one compact row, and the details rail starts closed when a new tab opens, so the chat has the room (after that it stays as he leaves it). Known gap: Mac dictation needs a saved session to aim at, so on a blank session it works once the first word is typed; the box says so. Letting dictation start a session needs a change in the Mac app and is a follow-up. In review.
 
+**Syntactic Index** (Personal / Continuity), Antigravity builds, Codex and fresh Claude review: Plan 1 ([docs/plans/syntactic-index-engine.md](docs/plans/syntactic-index-engine.md), #370) and engine (`packages/syntactic-index/`, #371) merged. Plan 2 ([docs/plans/desk-syntactic-index-ui.md](docs/plans/desk-syntactic-index-ui.md), #374) merged; PR 2 (browser-safe `TextEncoder` engine update, exact-file Vite allow, `package_app.sh` dirty check, Desk `syntacticIndex`/`syntacticIndexDrafts` state, and Continuity Syntactic Index viewer) in progress.
+
 **Merge gate**: pull requests merge themselves once tests pass and Codex's
 review is clean; protected paths still need the owner. Plan:
 [docs/plans/merge-gate.md](docs/plans/merge-gate.md). Switched on for `main`

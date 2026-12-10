@@ -118,8 +118,10 @@ function clone(value) {
   return structuredClone(value);
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 function utf8Bytes(str) {
-  return Buffer.byteLength(str, 'utf8');
+  return UTF8_ENCODER.encode(str).byteLength;
 }
 
 function compareCodeUnits(a, b) {

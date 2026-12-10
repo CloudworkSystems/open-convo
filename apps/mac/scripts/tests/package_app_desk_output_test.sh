@@ -1270,6 +1270,22 @@ run_package desk-plain-no-commit
 check "Desk build without --install or signing: unchanged, no TCSourceCommit" \
   eval '[ "${STATUS}" -eq 0 ] && ! /usr/bin/plutil -extract TCSourceCommit raw -o - "${WORK}/desk-plain-no-commit/repo/apps/true-convo-mac/dist/True Convo.app/Contents/Info.plist" >/dev/null 2>&1'
 
+# 33. Desk syntactic-index engine dirty check: editing only packages/syntactic-index/src/index.mjs
+#     must refuse Desk packaging so TCDeskSourceCommit never labels uncommitted glossary code.
+make_case desk-si-engine-dirty
+mkdir -p "${WORK}/desk-si-engine-dirty/repo/packages/syntactic-index/src"
+printf 'export const version = 1;\n' > "${WORK}/desk-si-engine-dirty/repo/packages/syntactic-index/src/index.mjs"
+git -C "${WORK}/desk-si-engine-dirty/repo" add packages/syntactic-index/src/index.mjs
+GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+  git -C "${WORK}/desk-si-engine-dirty/repo" -c user.name=Invented -c user.email=invented@example.invalid commit -qm "add invented syntactic-index engine"
+printf 'export const version = 2;\n' > "${WORK}/desk-si-engine-dirty/repo/packages/syntactic-index/src/index.mjs"
+run_package desk-si-engine-dirty
+check "Desk build with uncommitted packages/syntactic-index/src/index.mjs only: refused (exit 1)" [ "${STATUS}" -eq 1 ]
+check "Desk build with uncommitted packages/syntactic-index/src/index.mjs only: plain message" \
+  said desk-si-engine-dirty "Desk: apps/desk or packages/syntactic-index/src/index.mjs has local changes; refusing to bundle them. Save or set them aside first."
+check "Desk build with uncommitted packages/syntactic-index/src/index.mjs only: nothing was built" \
+  eval '! swift_ran desk-si-engine-dirty'
+
 # 21. Unknown options are still refused.
 make_case unknown-option
 SCRIPT_ARGS=(--test)

@@ -1,5 +1,11 @@
 import type { FolderIconName } from './folder-icons';
 import type { ConversationRun, ParticipantIdentity } from './conversation-run-types';
+import type {
+  SiCategoryId,
+  SiSource,
+  SiStatus,
+  SyntacticIndexState,
+} from '../../../../packages/syntactic-index/src/index.mjs';
 
 export type DeskRoute = 'setup' | 'sessions' | 'work' | 'memory' | 'data';
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -149,6 +155,37 @@ export type MessageMarkCommand =
   | { type: 'toggle-message-reaction'; messageId: string; reaction: MessageReaction }
   | { type: 'toggle-message-emoji'; messageId: string; emoji: string };
 
+/** Recoverable unsent Syntactic Index capture form (keyed by "continuity" or sessionId). */
+export interface SyntacticIndexDraft {
+  term: string;
+  category: SiCategoryId;
+  definition: string;
+}
+
+export type SyntacticIndexCommand =
+  | { type: 'set-si-draft'; scope: string; draft: SyntacticIndexDraft | null }
+  | {
+      type: 'si-capture';
+      scope?: string;
+      term: string;
+      category: SiCategoryId;
+      definition: string;
+      source?: SiSource;
+    }
+  | { type: 'si-load-sample' }
+  | { type: 'si-confirm'; term: string; expectedRevision: number }
+  | {
+      type: 'si-tune';
+      term: string;
+      expectedRevision: number;
+      newTerm?: string;
+      category?: SiCategoryId;
+      definition?: string;
+      status?: SiStatus;
+    }
+  | { type: 'si-remove'; term: string; expectedRevision: number }
+  | { type: 'si-undo'; opId: string; expectedRevision: number };
+
 export interface Activity {
   id: string;
   goalId: string | null;
@@ -176,6 +213,10 @@ export interface DeskState {
   memories?: MemoryEntry[];
   /** Recoverable unsent teaching forms, kept separately from usable memories. */
   memoryDrafts?: Record<string, MemoryDraft>;
+  /** Absent in earlier saves; invented-data Syntactic Index state matching packages/syntactic-index. */
+  syntacticIndex?: SyntacticIndexState;
+  /** Recoverable unsent Syntactic Index drafts keyed by "continuity" or sessionId (secret-checked before entry). */
+  syntacticIndexDrafts?: Record<string, SyntacticIndexDraft>;
   activity: Activity[];
   /** Absent in earlier saves; a mark exists only while it holds a rating or reaction. */
   messageMarks?: MessageMark[];
@@ -195,6 +236,7 @@ export interface DomainOptions {
 export type DeskCommand =
   | MemoryCommand
   | MessageMarkCommand
+  | SyntacticIndexCommand
   | { type: 'create-goal'; title: string; nextStep?: string; parentId?: string | null; empty?: boolean }
   | { type: 'rename-domain'; domainId: string; title: string }
   | { type: 'set-domain-pinned'; domainId: string; pinned: boolean }

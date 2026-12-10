@@ -5,11 +5,13 @@ import { defaultLocalChoice } from '../domain/local-participant';
 import { sameParticipantIdentity } from '../domain/participant-choices';
 import { applyCommand, isViewCommand } from '../domain/commands';
 import { createDemoState } from '../domain/demo';
-import type { DeskCommand, DeskState } from '../domain/types';
+import type { DeskCommand, DeskState, SyntacticIndexCommand } from '../domain/types';
 import { DeskFoundation } from '../features/DeskFoundation';
 import { MessageActionsContext } from '../features/MessageActions';
+import type { SyntacticIndexCommandResult } from '../features/SyntacticIndexPage';
 import { draftWithReplyQuote } from '../domain/reply-quote';
 import { reactionSharingOn, reactionsNoteEdited, splitReactionsNote } from '../domain/shared-reactions';
+import { SI_SAVE_BLOCKED_MESSAGE, SI_WORKSPACE_SIZE_REFUSAL_MESSAGE } from '../domain/syntactic-index';
 import { parsePreviewBuild, retireAnnotationDiagnostics, watchPreviewUpdates } from './preview-updates';
 import type { PreviewUpdateNotice } from './preview-updates';
 import { useConversationRuns, type WorkspaceAttemptResult } from './use-conversation-runs';
@@ -163,6 +165,61 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
     } catch (error) {
       refuse(error instanceof Error ? error.message : 'The change could not be applied.');
     }
+  }
+
+  function dispatchSyntacticIndexDraft(
+    command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>,
+  ): SyntacticIndexCommandResult {
+    const current = stateRef.current;
+    if (!current || !isCurrent()) return { ok: false, error: 'The workspace connection is closed.' };
+    if (writeProblem.current) return { ok: false, error: SI_SAVE_BLOCKED_MESSAGE };
+    try {
+      const next = applyCommand(current, command, runtime.createId ? { id: runtime.createId } : undefined);
+      if (next === current) return { ok: true };
+      if (next.schemaVersion === 2 && !runs.canSaveEdits(next)) {
+        return { ok: false, error: SI_WORKSPACE_SIZE_REFUSAL_MESSAGE };
+      }
+      stateRef.current = next;
+      setState(next);
+      setCommandError('');
+      setViewWarning(tabView.save(next));
+      save(next);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'The Syntactic Index draft could not be saved.' };
+    }
+  }
+
+  async function dispatchSyntacticIndexMutate(
+    command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>,
+  ): Promise<SyntacticIndexCommandResult> {
+    const current = stateRef.current;
+    if (!current || !isCurrent()) return { ok: false, error: 'The workspace connection is closed.' };
+    if (writeProblem.current) return { ok: false, error: SI_SAVE_BLOCKED_MESSAGE };
+    let next: DeskState;
+    try {
+      next = applyCommand(current, command, runtime.createId ? { id: runtime.createId } : undefined);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'The Syntactic Index change could not be applied.' };
+    }
+    if (next === current) return { ok: true };
+    if (next.schemaVersion === 2 && !runs.canSaveEdits(next)) {
+      return { ok: false, error: SI_WORKSPACE_SIZE_REFUSAL_MESSAGE };
+    }
+    // Plan Rule 4: confirm persistence before updating visible glossary or announcing "Saved".
+    const attempt = await save(next);
+    if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.' };
+    if (attempt.kind !== 'saved') {
+      return { ok: false, error: attempt.error };
+    }
+    stateRef.current = attempt.state;
+    setState(attempt.state);
+    setCommandError('');
+    setViewWarning(tabView.save(attempt.state));
+    if (savedRevision.current === attempt.state.revision && !writeProblem.current) {
+      setSaveStatus({ kind: 'saved', message: savedMessage });
+    }
+    return { ok: true };
   }
 
   const runs = useConversationRuns({ runtime, state, current: () => stateRef.current, saved: () => savedState.current,
@@ -601,6 +658,9 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
           onGoalDraftChange={(goalId, field, value) => dispatch({ type: 'set-goal-draft', goalId, field, value })}
           onWorkCreate={(goalId, title) => dispatch({ type: 'add-work', goalId, title, roadmapColumn: 'suggested' })}
           onMemoryCommand={(command) => dispatch(command)}
+          siSaveBlockedReason={problem ? SI_SAVE_BLOCKED_MESSAGE : undefined}
+          onSyntacticIndexDraft={dispatchSyntacticIndexDraft}
+          onSyntacticIndexMutate={dispatchSyntacticIndexMutate}
           onThemeChange={(theme) => dispatch({ type: 'set-theme', theme })}
           onNexusViewChange={(view) => dispatch({ type: 'set-nexus-view', view })}
         />
