@@ -344,6 +344,195 @@ struct EngineHelperRoomsContractTests {
             Issue.record("expected .badReply for writable: true delivery plan, got \(decoded)")
             return
         }
+
+        // Codec MUST reject fencePlan.network == "on" (Slice 5 permits only "none" or "proxy").
+        var tamperedNet = sayCase["expect"] as! [String: Any]
+        var planNet = tamperedNet["nextDeliveryPlan"] as! [String: Any]
+        var fenceNet = planNet["fencePlan"] as! [String: Any]
+        fenceNet["network"] = "on"
+        planNet["fencePlan"] = fenceNet
+        tamperedNet["nextDeliveryPlan"] = planNet
+        let badNetBytes = try JSONSerialization.data(withJSONObject: tamperedNet)
+        let decodedNet = EngineHelperCodecV4.decode(
+            EngineHelperRoomSayReply.self,
+            badNetBytes,
+            id: tamperedNet["requestId"] as! String,
+            operation: "rooms.say"
+        )
+        guard case .failure(.helper(.badReply)) = decodedNet else {
+            Issue.record("expected .badReply for network: on delivery plan, got \(decodedNet)")
+            return
+        }
+
+        // Codec MUST enforce cumulative v2 memory invariants (vaultStatus: missing requires empty collections).
+        let badOverview: [String: Any] = [
+            "v": 4,
+            "requestId": "req-mem",
+            "operation": "memory.overview",
+            "outcome": "ok",
+            "vaultStatus": "missing",
+            "spaces": [["id": "p", "name": "Personal", "kind": "personal"]],
+            "projects": [],
+            "counts": ["memories": 0, "inbox": 0, "trash": 0, "records": 0],
+        ]
+        let badOverviewBytes = try JSONSerialization.data(withJSONObject: badOverview)
+        guard case .failure(.helper(.badReply)) = EngineHelperCodecV4.decode(
+            EngineHelperMemoryOverview.self,
+            badOverviewBytes,
+            id: "req-mem",
+            operation: "memory.overview"
+        ) else {
+            Issue.record("expected .badReply for missing vault with non-empty spaces")
+            return
+        }
+
+        // Hex64 accepts uppercase A-F (matching CodecV3) and requestId enforces UTF-16 length <= 128.
+        #expect(EngineHelperCodecV4.isValidHex64(String(repeating: "A", count: 64)))
+        #expect(EngineHelperCodecV4.requestLine(id: String(repeating: "😀", count: 65), operation: "hello", payload: [:]) == nil)
+        #expect(EngineHelperCodecV4.requestLine(id: String(repeating: "😀", count: 64), operation: "hello", payload: [:]) != nil)
+    }
+
+    @Test("EngineHelperRoomEvent decodes polymorphic to ([String] on message, String on delivery and delivery-retry)")
+    func polymorphicRoomEventDecoding() throws {
+        let reply: [String: Any] = [
+            "v": 4,
+            "requestId": "req-events",
+            "operation": "rooms.get",
+            "outcome": "ok",
+            "roomId": "ops",
+            "roomRevision": 4,
+            "title": "Ops",
+            "agentsMayAddress": false,
+            "turnBudget": 3,
+            "turnsUsed": 1,
+            "lead": "oc",
+            "domains": [],
+            "readFirst": [],
+            "members": [
+                ["name": "owner", "kind": "owner"],
+                ["name": "oc", "kind": "lane", "lane": "claude"],
+            ],
+            "pendingDeliveries": [],
+            "unknownDeliveries": [],
+            "pendingSubthreads": [],
+            "events": [
+                [
+                    "seq": 1,
+                    "id": "e1",
+                    "at": "2026-12-10T00:00:00.000Z",
+                    "type": "message",
+                    "from": ["name": "owner", "kind": "owner"],
+                    "to": ["oc", "loc"],
+                    "body": "@oc @loc status",
+                ],
+                [
+                    "seq": 2,
+                    "id": "e2",
+                    "at": "2026-12-10T00:00:01.000Z",
+                    "type": "delivery",
+                    "message": 1,
+                    "to": "oc",
+                    "status": "sent",
+                    "requestId": "dr-1",
+                ],
+                [
+                    "seq": 3,
+                    "id": "e3",
+                    "at": "2026-12-10T00:00:02.000Z",
+                    "type": "delivery-retry",
+                    "message": 1,
+                    "to": "oc",
+                    "requestId": "dr-1",
+                ],
+            ],
+            "truncated": false,
+        ]
+        let bytes = try JSONSerialization.data(withJSONObject: reply)
+        let decoded = EngineHelperCodecV4.decode(EngineHelperRoomGetReply.self, bytes, id: "req-events", operation: "rooms.get")
+        guard case .success(let room) = decoded else {
+            Issue.record("expected rooms.get with delivery + delivery-retry events to decode, got \(decoded)")
+            return
+        }
+        #expect(room.events.count == 3)
+        #expect(room.events[0].to == ["oc", "loc"])
+        #expect(room.events[1].type == "delivery" && room.events[1].to == ["oc"] && room.events[1].requestId == "dr-1")
+        #expect(room.events[2].type == "delivery-retry" && room.events[2].to == ["oc"] && room.events[2].message == 1)
+
+        // Malformed numeric `to` must still fail closed.
+        var badReply = reply
+        badReply["events"] = [
+            [
+                "seq": 2,
+                "id": "e2",
+                "at": "2026-12-10T00:00:01.000Z",
+                "type": "delivery",
+                "message": 1,
+                "to": 42,
+                "status": "sent",
+                "requestId": "dr-1",
+            ],
+        ]
+        let badBytes = try JSONSerialization.data(withJSONObject: badReply)
+        guard case .failure(.helper(.badReply)) = EngineHelperCodecV4.decode(
+            EngineHelperRoomGetReply.self,
+            badBytes,
+            id: "req-events",
+            operation: "rooms.get"
+        ) else {
+            Issue.record("expected malformed numeric `to` to fail decoding")
+            return
+        }
+    }
+
+    @Test("EngineHelperV4Error.plainWords maps all 9 new v4 refusals and EngineHelperRoomsClient covers cumulative v3 ops")
+    func v4ErrorsAndCumulativeOps() async throws {
+        let newV4Reasons: [EngineHelperRefusalReasonV4] = [
+            .roomsMissing, .roomsLocked, .roomsUnreadable, .roomsBusy,
+            .roomNotFound, .roomExists, .buildDeferredSlice6, .replyTooLong, .invalidTransition,
+        ]
+        for reason in newV4Reasons {
+            let err = EngineHelperV4Error.helper(.refused(reason.rawValue))
+            #expect(err.plainWords == reason.plainWords)
+            #expect(err.plainWords != "The engine refused that request.")
+        }
+
+        // Verify cumulative v3 ops on EngineHelperRoomsClient send v: 4 with proper timeouts and throw EngineHelperV4Error.
+        let pruneReply: [String: Any] = [
+            "v": 4, "requestId": "req-1", "operation": "fence.snapshots.prune", "outcome": "ok",
+            "removed": [], "removedCount": 0, "kept": 0, "truncated": false,
+        ]
+        let keysReply: [String: Any] = [
+            "v": 4, "requestId": "req-2", "operation": "fence.keys.list", "outcome": "ok",
+            "jobId": "job-1", "keys": [],
+        ]
+        let refusedReply: [String: Any] = [
+            "v": 4, "requestId": "req-3", "operation": "rooms.say", "outcome": "refused",
+            "reason": "build-deferred-slice-6",
+        ]
+        let transport = RecordingV4Transport(replies: [
+            try JSONSerialization.data(withJSONObject: pruneReply),
+            try JSONSerialization.data(withJSONObject: keysReply),
+            try JSONSerialization.data(withJSONObject: refusedReply),
+        ])
+        let client = EngineHelperRoomsClient(transport: transport)
+
+        let pruned = try await client.pruneSnapshots(retentionDays: 14)
+        #expect(pruned.removed.isEmpty && pruned.kept == 0)
+        let keys = try await client.listJobKeys(jobId: "job-1")
+        #expect(keys.jobId == "job-1" && keys.keys.isEmpty)
+
+        do {
+            _ = try await client.sayInRoom(roomId: "ops", body: "build this", expectedRevision: 1)
+            Issue.record("expected EngineHelperV4Error refusal for build-deferred-slice-6")
+        } catch let error as EngineHelperV4Error {
+            #expect(error == .helper(.refused("build-deferred-slice-6")))
+            #expect(error.plainWords == EngineHelperRefusalReasonV4.buildDeferredSlice6.plainWords)
+        }
+
+        #expect(transport.recordedRequests.count == 3)
+        #expect(transport.recordedRequests[0].request["v"] as? Int == 4)
+        #expect(transport.recordedRequests[0].timeout == EngineHelperContractV4.filesystemTimeout)
+        #expect(transport.recordedRequests[1].timeout == EngineHelperContractV4.defaultTimeout)
     }
 
     @Test("EngineHelperRoomsSettings enforces Test isolation, cumulative v4 startup, disjoint folders, and readFirst rules")
@@ -370,10 +559,13 @@ struct EngineHelperRoomsContractTests {
             try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
 
-        // Unset roomsDir returns .notSet so existing v1/v2/v3 startup is preserved (F7).
+        // Unset roomsDir returns .notSet so existing v1/v2/v3 startup is preserved (F7),
+        // while still rejecting invalid Test-mode key settings even when roomsDir is empty.
         let unset = EngineHelperRoomsSettings(roomsDir: "")
         #expect(unset.refusal(home: fakeHome.path) == .notSet)
         #expect(unset.validateCumulativeV4Startup(memorySettings: nil, fenceSettings: nil, home: fakeHome.path) == .notSet)
+        #expect(EngineHelperRoomsSettings(roomsDir: "", roomsKeyServiceName: "convo-core.rooms-key")
+            .validateCumulativeV4Startup(memorySettings: nil, fenceSettings: nil, home: fakeHome.path) == .refusedInvalidTestKeyService)
 
         // Half-configured v4 (roomsDir set without memory/fence settings) fails closed instead of silently downgrading.
         let valid = EngineHelperRoomsSettings(roomsDir: roomsDir.path)
@@ -412,22 +604,48 @@ struct EngineHelperRoomsContractTests {
         try FileManager.default.createSymbolicLink(atPath: symRooms, withDestinationPath: roomsDir.path)
         #expect(EngineHelperRoomsSettings(roomsDir: symRooms).refusal(home: fakeHome.path) == .refusedSymlinkStore)
 
-        // Broad roots, cloud-synced folders, protected home dirs, and sibling store overlap refused.
+        // Broad roots (including trailing slash), cloud-synced folders, protected home dirs, and sibling store overlap refused.
+        #expect(EngineHelperRoomsSettings.isBroadRoot("/private/tmp/", canonicalHome: fakeHome.path))
         #expect(EngineHelperRoomsSettings(roomsDir: "/").refusal(home: fakeHome.path) == .refusedBroadRoomsRoot)
         #expect(EngineHelperRoomsSettings(roomsDir: "/private/tmp").refusal(home: fakeHome.path) == .refusedBroadRoomsRoot)
         #expect(EngineHelperRoomsSettings(roomsDir: fakeHome.path).refusal(home: fakeHome.path) == .refusedBroadRoomsRoot)
         #expect(EngineHelperRoomsSettings(roomsDir: fakeHome.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/rooms").path).refusal(home: fakeHome.path) == .refusedCloudSyncedRooms)
         #expect(EngineHelperRoomsSettings(roomsDir: fakeHome.appendingPathComponent("Dropbox/rooms").path).refusal(home: fakeHome.path) == .refusedCloudSyncedRooms)
         #expect(EngineHelperRoomsSettings(roomsDir: sshDir.appendingPathComponent("rooms").path).refusal(home: fakeHome.path) == .refusedProtectedHomeDir)
+        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent(".claude.json").path, home: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent(".local/share/muse/sessions").path, home: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Cookies/data").path, home: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Application Support/Google/Chrome/Default").path, home: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Application Support/Claude/config").path, home: fakeHome.path))
         #expect(EngineHelperRoomsSettings(roomsDir: vaultDir.appendingPathComponent("nested-rooms").path).refusal(home: fakeHome.path, otherProtectedStorePaths: [vaultDir.path]) == .overlappingStores)
 
-        // F1: Pairwise disjointness between room folder and private seat folders.
+        // Non-.json decisionsStorePath journal sidecar is still protected in cumulative v4 startup.
+        let extlessDecStore = root.appendingPathComponent("decisions-store").path
+        let extlessFence = EngineHelperFenceSettings(
+            decisionsDir: decDir.path,
+            decisionsStorePath: extlessDecStore,
+            snapshotsDir: snapDir.path,
+            keysMode: .testKeychain
+        )
+        #expect(EngineHelperRoomsSettings(roomsDir: extlessDecStore + ".journal.json")
+            .validateCumulativeV4Startup(memorySettings: memSettings, fenceSettings: extlessFence, home: fakeHome.path) == .overlappingStores)
+
+        // F1: Pairwise disjointness between room folder and private seat folders, failing closed on bad existingRoomFolder.
         #expect(valid.validateRoomOrSeatFolder(projB.path, existingRoomFolder: projA.path, home: fakeHome.path) == nil)
         #expect(valid.validateRoomOrSeatFolder(nestedInA.path, existingRoomFolder: projA.path, home: fakeHome.path) == .overlappingRoomOrSeatFolders)
         #expect(valid.validateRoomOrSeatFolder(projA.path, existingSeatFolders: [nestedInA.path], home: fakeHome.path) == .overlappingRoomOrSeatFolders)
+        #expect(valid.validateRoomOrSeatFolder(projB.path, existingRoomFolder: "relative/not-canonical", home: fakeHome.path) == .invalidPath)
         #expect(valid.validateRoomOrSeatFolder(roomsDir.path, home: fakeHome.path) == .overlappingStores)
 
-        // readFirst validation: regular brief inside roomFolder passes; .env, symlink, private seat file, outside file, and >20 files fail.
+        // Secret filename parity with tools/fence/profile.mjs PROTECTED_NAMES.
+        for secretName in ["prod.env", ".envrc", "vault.kdbx", "id_rsa.pub", "id_ed25519.pub",
+                           "login.keychain", "login.keychain-db", ".pgpass", ".git-credentials",
+                           "secrets.json", "secrets.yaml", "secrets.yml", "service-account-prod.json",
+                           "app.mobileprovision"] {
+            #expect(EngineHelperRoomsSettings.isProtectedSecretFileName(projA.appendingPathComponent(secretName).path))
+        }
+
+        // readFirst validation: regular brief inside roomFolder passes; roomFolder itself, directories, .env, symlink, private seat file, outside file, and >20 files fail.
         let brief = projA.appendingPathComponent("BRIEF.md").path
         let secretEnv = projA.appendingPathComponent(".env").path
         let seatFile = projB.appendingPathComponent("SEAT-B.md").path
@@ -438,6 +656,8 @@ struct EngineHelperRoomsContractTests {
         try FileManager.default.createSymbolicLink(atPath: symBrief, withDestinationPath: brief)
 
         #expect(valid.validateReadFirstFiles([brief], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == nil)
+        #expect(valid.validateReadFirstFiles([projA.path], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
+        #expect(valid.validateReadFirstFiles([nestedInA.path], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
         #expect(valid.validateReadFirstFiles([secretEnv], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
         #expect(valid.validateReadFirstFiles([symBrief], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedSymlinkStore)
         #expect(valid.validateReadFirstFiles([seatFile], roomFolder: nil, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)

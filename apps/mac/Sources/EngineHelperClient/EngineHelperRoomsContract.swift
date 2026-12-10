@@ -316,6 +316,8 @@ public struct EngineHelperRoomEvent: Equatable, Sendable, Decodable, Identifiabl
     public let files: [String]?
     public let parent: String?
     public let from: EngineHelperRoomAuthor?
+    /// Normalized recipient list: `message` events send `to: [String]`, while `delivery` and
+    /// `delivery-retry` events send a single seat name `to: String`, normalized here to `[seat]`.
     public let to: [String]?
     public let body: String?
     public let replyTo: Int?
@@ -331,6 +333,55 @@ public struct EngineHelperRoomEvent: Equatable, Sendable, Decodable, Identifiabl
     public let by: String?
     public let verdict: EngineHelperRoomSubthreadVerdict?
     public let note: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case seq, id, at, type, title, agentsMayAddress, turnBudget, member, name
+        case folder, domains, files, parent, from, to, body, replyTo, unavailable
+        case lead, message, status, requestId, error, reason, pending, child, by
+        case verdict, note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.seq = try c.decode(Int.self, forKey: .seq)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.at = try c.decode(String.self, forKey: .at)
+        self.type = try c.decode(String.self, forKey: .type)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.agentsMayAddress = try c.decodeIfPresent(Bool.self, forKey: .agentsMayAddress)
+        self.turnBudget = try c.decodeIfPresent(Int.self, forKey: .turnBudget)
+        self.member = try c.decodeIfPresent(EngineHelperRoomMember.self, forKey: .member)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.folder = try c.decodeIfPresent(String.self, forKey: .folder)
+        self.domains = try c.decodeIfPresent([String].self, forKey: .domains)
+        self.files = try c.decodeIfPresent([String].self, forKey: .files)
+        self.parent = try c.decodeIfPresent(String.self, forKey: .parent)
+        self.from = try c.decodeIfPresent(EngineHelperRoomAuthor.self, forKey: .from)
+        if c.contains(.to), !(try c.decodeNil(forKey: .to)) {
+            if let list = try? c.decode([String].self, forKey: .to) {
+                self.to = list
+            } else {
+                let single = try c.decode(String.self, forKey: .to)
+                self.to = [single]
+            }
+        } else {
+            self.to = nil
+        }
+        self.body = try c.decodeIfPresent(String.self, forKey: .body)
+        self.replyTo = try c.decodeIfPresent(Int.self, forKey: .replyTo)
+        self.unavailable = try c.decodeIfPresent([String].self, forKey: .unavailable)
+        self.lead = try c.decodeIfPresent(String.self, forKey: .lead)
+        self.message = try c.decodeIfPresent(Int.self, forKey: .message)
+        self.status = try c.decodeIfPresent(String.self, forKey: .status)
+        self.requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.pending = try c.decodeIfPresent([String].self, forKey: .pending)
+        self.child = try c.decodeIfPresent(String.self, forKey: .child)
+        self.by = try c.decodeIfPresent(String.self, forKey: .by)
+        self.verdict = try c.decodeIfPresent(EngineHelperRoomSubthreadVerdict.self, forKey: .verdict)
+        self.note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
 }
 
 public struct EngineHelperRoomSeatFencePlan: Equatable, Sendable, Decodable {
@@ -504,13 +555,37 @@ public struct EngineHelperRoomImportLegacyReply: Equatable, Sendable, Decodable 
     public let skipped: [String]
 }
 
+// MARK: - Contract v4 Error
+
+/// Typed error surface for Contract v4 calls, preserving structured `undo-conflict`
+/// refusal details alongside standard `EngineHelperError` transport/protocol errors
+/// and routing all 35 Contract v4 refusal reasons through `EngineHelperRefusalReasonV4.plainWords`.
+public enum EngineHelperV4Error: Error, Equatable, Sendable {
+    case helper(EngineHelperError)
+    case undoConflict(EngineHelperUndoConflictDetails)
+
+    public var plainWords: String {
+        switch self {
+        case .undoConflict(let details):
+            if let warning = details.warning, !warning.isEmpty {
+                return warning
+            }
+            return EngineHelperRefusalReasonV4.undoConflict.plainWords
+        case .helper(.refused(let raw)):
+            return EngineHelperRefusalReasonV4.plainWords(for: raw)
+        case .helper(let err):
+            return err.plainWords
+        }
+    }
+}
+
 // MARK: - Strict Contract v4 Codec
 
 enum EngineHelperCodecV4 {
     static func isValidHex64(_ value: String) -> Bool {
-        guard value.count == 64 else { return false }
-        return value.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 48 && scalar.value <= 57) || (scalar.value >= 97 && scalar.value <= 102)
+        guard value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
         }
     }
 
@@ -531,7 +606,7 @@ enum EngineHelperCodecV4 {
     }
 
     static func requestLine(id: String, operation: String, payload: [String: Any]) -> Data? {
-        guard !id.isEmpty, id.count <= 128 else { return nil }
+        guard !id.isEmpty, id.utf16.count <= 128 else { return nil }
         guard EngineHelperContractV4.operations.contains(operation) else { return nil }
         guard !payload.keys.contains("actor"), !payload.keys.contains("source") else { return nil }
         let object: [String: Any] = [
@@ -560,7 +635,7 @@ enum EngineHelperCodecV4 {
         return head.v
     }
 
-    static func head(_ line: Data, id: String, operation: String) -> Result<EngineHelperReplyHead, EngineHelperV3Error> {
+    static func head(_ line: Data, id: String, operation: String) -> Result<EngineHelperReplyHead, EngineHelperV4Error> {
         guard line.count <= EngineHelperContractV4.maxReplyBytes,
               let head = try? JSONDecoder().decode(EngineHelperReplyHead.self, from: line),
               head.v == EngineHelperContractV4.version,
@@ -590,7 +665,7 @@ enum EngineHelperCodecV4 {
         }
     }
 
-    static func decode<T: Decodable>(_ type: T.Type, _ line: Data, id: String, operation: String) -> Result<T, EngineHelperV3Error> {
+    static func decode<T: Decodable>(_ type: T.Type, _ line: Data, id: String, operation: String) -> Result<T, EngineHelperV4Error> {
         switch head(line, id: id, operation: operation) {
         case .failure(let error):
             return .failure(error)
@@ -616,6 +691,7 @@ enum EngineHelperCodecV4 {
               plan.jobId.count <= 80,
               plan.fencePlan.jobId == plan.jobId,
               plan.fencePlan.writable == false,
+              plan.fencePlan.network != .on,
               plan.fencePlan.needsIsolatedReadOnlyDir == plan.fencePlan.readOnly.isEmpty else {
             return false
         }
@@ -679,7 +755,7 @@ enum EngineHelperCodecV4 {
             guard decided.roomRevision >= 1 else { return false }
             if let plan = decided.nextDeliveryPlan, !Self.isValidDeliveryPlan(plan) { return false }
             return true
-        // Cumulative v3 & v2 invariants
+        // Cumulative v3 invariants
         case let inbox as EngineHelperDecisionsInbox:
             guard inbox.status != .unreadable else { return false }
             if inbox.status == .missing {
@@ -703,10 +779,47 @@ enum EngineHelperCodecV4 {
         case let planned as EngineHelperFenceProfileReply:
             return planned.profile.protectedNamesCount == planned.profile.protectedNames.count
                 && planned.profile.protectedDirsCount == planned.profile.protectedDirs.count
+        // Cumulative v2 memory invariants (1:1 with EngineHelperCodecV3)
         case let overview as EngineHelperMemoryOverview:
-            return Self.validVaultStatusAndRevision(overview.vaultStatus, overview.vaultRevision)
+            guard Self.validVaultStatusAndRevision(overview.vaultStatus, overview.vaultRevision) else { return false }
+            if overview.vaultStatus == .missing {
+                return overview.spaces.isEmpty && overview.projects.isEmpty
+                    && overview.counts.memories == 0 && overview.counts.inbox == 0
+                    && overview.counts.trash == 0 && overview.counts.records == 0
+            }
+            return true
         case let list as EngineHelperMemoryList:
-            return Self.validVaultStatusAndRevision(list.vaultStatus, list.vaultRevision)
+            guard Self.validVaultStatusAndRevision(list.vaultStatus, list.vaultRevision) else { return false }
+            if list.vaultStatus == .missing { return list.memories.isEmpty && !list.truncated }
+            return true
+        case let inbox as EngineHelperMemoryInbox:
+            guard Self.validVaultStatusAndRevision(inbox.vaultStatus, inbox.vaultRevision) else { return false }
+            if inbox.vaultStatus == .missing { return inbox.proposals.isEmpty && !inbox.truncated }
+            return true
+        case let trash as EngineHelperMemoryTrash:
+            guard Self.validVaultStatusAndRevision(trash.vaultStatus, trash.vaultRevision) else { return false }
+            if trash.vaultStatus == .missing { return trash.items.isEmpty && !trash.truncated }
+            return trash.items.allSatisfy { (0...30).contains($0.daysRemaining) }
+        case let search as EngineHelperMemorySearch:
+            guard Self.validVaultStatusAndRevision(search.vaultStatus, search.vaultRevision) else { return false }
+            if search.vaultStatus == .missing { return search.abstained && search.hits.isEmpty && !search.truncated }
+            return true
+        case let detail as EngineHelperMemoryDetail:
+            return detail.vaultRevision >= 0
+        case let decide as EngineHelperMemoryDecideReply:
+            return decide.vaultRevision >= 0
+        case let mutation as EngineHelperMemoryMutationReply:
+            return mutation.vaultRevision >= 0
+        case let forget as EngineHelperMemoryForgetReply:
+            return forget.vaultRevision >= 0
+        case let undo as EngineHelperMemoryUndoReply:
+            return undo.vaultRevision >= 0
+        case let pin as EngineHelperMemoryPinReply:
+            return pin.vaultRevision >= 0
+        case let spaceAdd as EngineHelperMemorySpaceAddReply:
+            return spaceAdd.vaultRevision >= 0
+        case let projectAssign as EngineHelperMemoryProjectAssignReply:
+            return projectAssign.vaultRevision >= 0
         default:
             return true
         }
@@ -757,7 +870,7 @@ public actor EngineHelperRoomsClient {
 
         let id = idGenerator()
         guard let line = EngineHelperCodecV4.requestLine(id: id, operation: "hello", payload: [:]) else {
-            throw EngineHelperV3Error.helper(.badReply)
+            throw EngineHelperV4Error.helper(.badReply)
         }
         let replyLine = try await exchangeMapped(line, operation: "hello")
         if let seenVersion = EngineHelperCodecV4.envelopeVersion(replyLine, id: id, operation: "hello"),
@@ -773,7 +886,7 @@ public actor EngineHelperRoomsClient {
             return .versionMismatch(seen: reply.contractVersion)
         }
         guard Set(EngineHelperContractV4.operations).isSubset(of: Set(reply.operations)) else {
-            throw EngineHelperV3Error.helper(.badReply)
+            throw EngineHelperV4Error.helper(.badReply)
         }
         return .ready(reply)
     }
@@ -781,7 +894,7 @@ public actor EngineHelperRoomsClient {
     public func hello() async throws -> EngineHelperHelloV4 {
         switch try await handshake() {
         case .ready(let reply): return reply
-        case .versionMismatch: throw EngineHelperV3Error.helper(.badReply)
+        case .versionMismatch: throw EngineHelperV4Error.helper(.badReply)
         }
     }
 
@@ -797,7 +910,7 @@ public actor EngineHelperRoomsClient {
         try await ask(EngineHelperByeReply.self, "bye", [:])
     }
 
-    // MARK: Cumulative Memory & Fence/Decisions Pass-Throughs (33 ops)
+    // MARK: Cumulative Memory (17 ops)
 
     public func memoryOverview() async throws -> EngineHelperMemoryOverview {
         try await ask(EngineHelperMemoryOverview.self, "memory.overview", [:])
@@ -810,12 +923,192 @@ public actor EngineHelperRoomsClient {
         return try await ask(EngineHelperMemoryList.self, "memory.list", payload)
     }
 
+    public func getMemory(id memoryId: String) async throws -> EngineHelperMemoryDetail {
+        try await ask(EngineHelperMemoryDetail.self, "memory.get", ["memoryId": memoryId])
+    }
+
+    public func memoryInbox(limit: Int? = nil) async throws -> EngineHelperMemoryInbox {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperMemoryInbox.self, "memory.inbox", payload)
+    }
+
+    public func memoryTrash(limit: Int? = nil) async throws -> EngineHelperMemoryTrash {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperMemoryTrash.self, "memory.trash", payload)
+    }
+
+    public func searchMemories(query: String, space: String? = nil, limit: Int? = nil) async throws -> EngineHelperMemorySearch {
+        var payload: [String: Any] = ["query": query]
+        if let space { payload["space"] = space }
+        if let limit { payload["limit"] = max(1, min(50, limit)) }
+        return try await ask(EngineHelperMemorySearch.self, "memory.search", payload)
+    }
+
+    public func decideMemory(expectedRevision: Int,
+                             proposalId: String,
+                             action: EngineHelperDecideAction,
+                             text: String? = nil,
+                             space: String? = nil,
+                             subject: String? = nil,
+                             save: Bool? = nil) async throws -> EngineHelperMemoryDecideReply {
+        var payload: [String: Any] = [
+            "expectedRevision": expectedRevision,
+            "proposalId": proposalId,
+            "action": action.rawValue,
+        ]
+        if let text { payload["text"] = text }
+        if let space { payload["space"] = space }
+        if let subject { payload["subject"] = subject }
+        if let save { payload["save"] = save }
+        return try await ask(EngineHelperMemoryDecideReply.self, "memory.decide", payload)
+    }
+
+    public func correctMemory(expectedRevision: Int, memoryId: String, text: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.correct", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "text": text,
+        ])
+    }
+
+    public func forgetMemory(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryForgetReply {
+        try await ask(EngineHelperMemoryForgetReply.self, "memory.forget", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func restoreMemory(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.restore", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func undoMemory(expectedRevision: Int, opId: String) async throws -> EngineHelperMemoryUndoReply {
+        try await ask(EngineHelperMemoryUndoReply.self, "memory.undo", [
+            "expectedRevision": expectedRevision,
+            "opId": opId,
+        ])
+    }
+
+    public func allowMemoryCloud(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.allowCloud", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func shareMemory(expectedRevision: Int, memoryId: String, spaceId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.share", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "spaceId": spaceId,
+        ])
+    }
+
+    public func moveMemory(expectedRevision: Int, memoryId: String, spaceId: String, subject: String? = nil) async throws -> EngineHelperMemoryMutationReply {
+        var payload: [String: Any] = [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "spaceId": spaceId,
+        ]
+        if let subject { payload["subject"] = subject }
+        return try await ask(EngineHelperMemoryMutationReply.self, "memory.move", payload)
+    }
+
+    public func pinMemory(expectedRevision: Int, memoryId: String, pinned: Bool) async throws -> EngineHelperMemoryPinReply {
+        try await ask(EngineHelperMemoryPinReply.self, "memory.pin", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "pinned": pinned,
+        ])
+    }
+
+    public func addMemorySpace(expectedRevision: Int, id: String, name: String, kind: EngineHelperAddableSpaceKind) async throws -> EngineHelperMemorySpaceAddReply {
+        try await ask(EngineHelperMemorySpaceAddReply.self, "memory.spaceAdd", [
+            "expectedRevision": expectedRevision,
+            "id": id,
+            "name": name,
+            "kind": kind.rawValue,
+        ])
+    }
+
+    public func assignMemoryProject(expectedRevision: Int, project: String, spaceId: String?) async throws -> EngineHelperMemoryProjectAssignReply {
+        let spaceValue: Any = spaceId ?? NSNull()
+        return try await ask(EngineHelperMemoryProjectAssignReply.self, "memory.projectAssign", [
+            "expectedRevision": expectedRevision,
+            "project": project,
+            "spaceId": spaceValue,
+        ])
+    }
+
+    // MARK: Cumulative Decision Inbox (7 ops)
+
     public func decisionsInbox(limit: Int? = nil, afterCursor: String? = nil) async throws -> EngineHelperDecisionsInbox {
         var payload: [String: Any] = [:]
         if let limit { payload["limit"] = max(1, min(200, limit)) }
         if let afterCursor { payload["afterCursor"] = afterCursor }
         return try await ask(EngineHelperDecisionsInbox.self, "decisions.inbox", payload)
     }
+
+    public func decisionsHistory(fromSeq: Int? = nil, toSeq: Int? = nil, limit: Int? = nil) async throws -> EngineHelperDecisionsHistory {
+        var payload: [String: Any] = [:]
+        if let fromSeq { payload["fromSeq"] = fromSeq }
+        if let toSeq { payload["toSeq"] = toSeq }
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperDecisionsHistory.self, "decisions.history", payload)
+    }
+
+    public func decisionStatus(decisionId: String) async throws -> EngineHelperDecisionStatusReply {
+        try await ask(EngineHelperDecisionStatusReply.self, "decisions.status", ["decisionId": decisionId])
+    }
+
+    public func askDecision(decisionId: String,
+                            actionId: String,
+                            description: String,
+                            details: EngineHelperDecisionAskDetails) async throws -> EngineHelperDecisionAskReply {
+        try await ask(EngineHelperDecisionAskReply.self, "decisions.ask", [
+            "decisionId": decisionId,
+            "actionId": actionId,
+            "fenceKind": details.fenceKind.rawValue,
+            "description": description,
+            "details": details.toPayload(),
+        ])
+    }
+
+    public func decide(decisionId: String,
+                       decision: EngineHelperDecisionAction,
+                       deferMode: EngineHelperDecisionDeferMode? = nil) async throws -> EngineHelperDecisionDecideReply {
+        var payload: [String: Any] = [
+            "decisionId": decisionId,
+            "decision": decision.rawValue,
+        ]
+        if let deferMode { payload["deferMode"] = deferMode.rawValue }
+        return try await ask(EngineHelperDecisionDecideReply.self, "decisions.decide", payload)
+    }
+
+    public func claimDecision(decisionId: String, actionId: String, digest: String) async throws -> EngineHelperDecisionClaimReply {
+        try await ask(EngineHelperDecisionClaimReply.self, "decisions.claim", [
+            "decisionId": decisionId,
+            "actionId": actionId,
+            "digest": digest,
+        ])
+    }
+
+    public func finishDecision(decisionId: String,
+                               claimId: String,
+                               outcome: EngineHelperDecisionCompletionOutcome) async throws -> EngineHelperDecisionFinishReply {
+        try await ask(EngineHelperDecisionFinishReply.self, "decisions.finish", [
+            "decisionId": decisionId,
+            "claimId": claimId,
+            "outcome": outcome.rawValue,
+        ])
+    }
+
+    // MARK: Cumulative Fence & Snapshots (9 ops)
 
     public func planFenceProfile(jobId: String,
                                  workDir: String,
@@ -835,6 +1128,67 @@ public actor EngineHelperRoomsClient {
         if let denySubprocessExec { payload["denySubprocessExec"] = denySubprocessExec }
         if let allowedExecBinary { payload["allowedExecBinary"] = allowedExecBinary }
         return try await ask(EngineHelperFenceProfileReply.self, "fence.profile.plan", payload)
+    }
+
+    public func createSnapshot(jobId: String, workDir: String, retentionDays: Int? = nil) async throws -> EngineHelperSnapshotCreateReply {
+        var payload: [String: Any] = ["jobId": jobId, "workDir": workDir]
+        if let retentionDays { payload["retentionDays"] = retentionDays }
+        return try await ask(EngineHelperSnapshotCreateReply.self, "fence.snapshots.create", payload)
+    }
+
+    public func finishSnapshot(jobId: String,
+                               status: EngineHelperSnapshotCompletionStatus = .completed) async throws -> EngineHelperSnapshotFinishReply {
+        try await ask(EngineHelperSnapshotFinishReply.self, "fence.snapshots.finish", [
+            "jobId": jobId,
+            "status": status.rawValue,
+        ])
+    }
+
+    public func listSnapshots(limit: Int? = nil, afterCursor: String? = nil) async throws -> EngineHelperSnapshotListReply {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        if let afterCursor { payload["afterCursor"] = afterCursor }
+        return try await ask(EngineHelperSnapshotListReply.self, "fence.snapshots.list", payload)
+    }
+
+    public func inspectSnapshot(jobId: String,
+                                afterPath: String? = nil,
+                                expectedConflictStateHash: String? = nil,
+                                limit: Int? = nil) async throws -> EngineHelperSnapshotInspectReply {
+        var payload: [String: Any] = ["jobId": jobId]
+        if let afterPath { payload["afterPath"] = afterPath }
+        if let expectedConflictStateHash { payload["expectedConflictStateHash"] = expectedConflictStateHash }
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperSnapshotInspectReply.self, "fence.snapshots.inspect", payload)
+    }
+
+    public func undoSnapshot(jobId: String,
+                             confirmConflictOverwrite: Bool = false,
+                             expectedConflictStateHash: String? = nil) async throws -> EngineHelperSnapshotUndoReply {
+        var payload: [String: Any] = [
+            "jobId": jobId,
+            "confirmConflictOverwrite": confirmConflictOverwrite,
+        ]
+        if let expectedConflictStateHash { payload["expectedConflictStateHash"] = expectedConflictStateHash }
+        return try await ask(EngineHelperSnapshotUndoReply.self, "fence.snapshots.undo", payload)
+    }
+
+    public func pruneSnapshots(retentionDays: Int? = nil) async throws -> EngineHelperSnapshotPruneReply {
+        var payload: [String: Any] = [:]
+        if let retentionDays { payload["retentionDays"] = retentionDays }
+        return try await ask(EngineHelperSnapshotPruneReply.self, "fence.snapshots.prune", payload)
+    }
+
+    public func listJobKeys(jobId: String) async throws -> EngineHelperJobKeysListReply {
+        try await ask(EngineHelperJobKeysListReply.self, "fence.keys.list", ["jobId": jobId])
+    }
+
+    public func toggleJobKey(jobId: String, keyName: String, enabled: Bool) async throws -> EngineHelperJobKeyToggleReply {
+        try await ask(EngineHelperJobKeyToggleReply.self, "fence.keys.toggle", [
+            "jobId": jobId,
+            "keyName": keyName,
+            "enabled": enabled,
+        ])
     }
 
     // MARK: Meeting Rooms (16 ops)
@@ -1090,7 +1444,7 @@ public actor EngineHelperRoomsClient {
 
         let id = idGenerator()
         guard let line = EngineHelperCodecV4.requestLine(id: id, operation: operation, payload: payload) else {
-            throw EngineHelperV3Error.helper(.badReply)
+            throw EngineHelperV4Error.helper(.badReply)
         }
         let replyLine = try await exchangeMapped(line, operation: operation)
         switch EngineHelperCodecV4.decode(type, replyLine, id: id, operation: operation) {
@@ -1103,14 +1457,21 @@ public actor EngineHelperRoomsClient {
         let deadline = EngineHelperContractV4.timeout(for: operation, fast: fastTimeout, filesystem: filesystemTimeout)
         do {
             return try await transport.exchange(line, timeout: deadline)
-        } catch let error as EngineHelperV3Error {
+        } catch let error as EngineHelperV4Error {
             throw error
+        } catch let error as EngineHelperV3Error {
+            switch error {
+            case .helper(let helperError):
+                throw EngineHelperV4Error.helper(helperError)
+            case .undoConflict(let details):
+                throw EngineHelperV4Error.undoConflict(details)
+            }
         } catch let error as EngineHelperError {
-            throw EngineHelperV3Error.helper(error)
+            throw EngineHelperV4Error.helper(error)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw EngineHelperV3Error.helper(.stopped)
+            throw EngineHelperV4Error.helper(.stopped)
         }
     }
 

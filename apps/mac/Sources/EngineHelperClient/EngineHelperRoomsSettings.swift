@@ -114,24 +114,35 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         ".password-store",
         ".config",
         ".claude",
+        ".claude.json",
         ".codex",
         ".gemini",
         ".grok",
+        ".local/share/muse",
         "Library/Keychains",
+        "Library/Cookies",
         "Library/Preferences",
+        "Library/Application Support/Google/Chrome",
+        "Library/Application Support/Claude",
     ]
 
     private static let protectedSecretFileNames: Set<String> = [
         ".env",
+        ".envrc",
         ".npmrc",
         ".netrc",
         ".pypirc",
+        ".pgpass",
+        ".git-credentials",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",
         "id_dsa",
         "credentials",
         "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
     ]
 
     private static let protectedSecretExtensions: Set<String> = [
@@ -141,6 +152,10 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         "pfx",
         "keystore",
         "jks",
+        "kdbx",
+        "keychain",
+        "keychain-db",
+        "mobileprovision",
     ]
 
     public init(roomsDir: String,
@@ -184,11 +199,15 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
     /// True when `canonicalPath` is a broad system root (`/`, `/Users`, `/tmp`, `/private/tmp`, `/var`, etc.)
     /// or equals/contains `canonicalHome`.
     public static func isBroadRoot(_ canonicalPath: String, canonicalHome: String) -> Bool {
-        let lower = canonicalPath.precomposedStringWithCanonicalMapping.lowercased()
+        var normalized = canonicalPath.precomposedStringWithCanonicalMapping
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        let lower = normalized.lowercased()
         if broadSystemRoots.contains(lower) {
             return true
         }
-        return EngineHelperMemorySettings.isSameOrInside(canonicalHome, directory: canonicalPath)
+        return EngineHelperMemorySettings.isSameOrInside(canonicalHome, directory: normalized)
     }
 
     /// True when `candidate` overlaps a sensitive protected home folder (`~/.ssh`, `~/.gnupg`, `~/.aws`,
@@ -218,10 +237,17 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         return false
     }
 
-    /// True when a file's basename looks like a protected secret file (`.env`, `.env.*`, `*.pem`, `*.key`, etc.).
+    /// True when a file's basename matches `PROTECTED_NAMES` from the engine fence profile
+    /// (`.env`, `.env.*`, `*.env`, `.envrc`, `*.pem`, `*.key`, `*.kdbx`, `id_rsa*`, `id_ed25519*`,
+    /// `*.keychain`, `*.keychain-db`, `secrets.*`, `service-account*.json`, `*.mobileprovision`, etc.).
     public static func isProtectedSecretFileName(_ path: String) -> Bool {
         let name = URL(fileURLWithPath: path).lastPathComponent.precomposedStringWithCanonicalMapping.lowercased()
-        if protectedSecretFileNames.contains(name) || name.hasPrefix(".env.") {
+        if protectedSecretFileNames.contains(name)
+            || name.hasPrefix(".env.")
+            || name.hasSuffix(".env")
+            || name.hasPrefix("id_rsa.")
+            || name.hasPrefix("id_ed25519.")
+            || (name.hasPrefix("service-account") && name.hasSuffix(".json")) {
             return true
         }
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
@@ -326,6 +352,9 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             if !allowRealKeychain && keysMode == .keychain {
                 return .refusedRealKeyMode
             }
+            if !allowRealKeychain && !EngineHelperFenceSettings.isValidTestKeyService(roomsKeyServiceName) {
+                return .refusedInvalidTestKeyService
+            }
             return .notSet
         }
         guard let memorySettings, let fenceSettings else {
@@ -336,6 +365,7 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             memorySettings.memoryDbPath,
             fenceSettings.decisionsDir,
             fenceSettings.decisionsStorePath,
+            fenceSettings.decisionsStorePath + ".journal.json",
             fenceSettings.snapshotsDir,
         ]
         if let toolHome = fenceSettings.toolHome, !toolHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -413,10 +443,13 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         for store in protectedStores where EngineHelperFenceSettings.pathsOverlap(canonicalFolder, store) {
             return .overlappingStores
         }
-        if let roomFolder = existingRoomFolder,
-           let canonicalRoom = EngineHelperMemorySettings.resolveCanonical(roomFolder),
-           EngineHelperFenceSettings.pathsOverlap(canonicalFolder, canonicalRoom) {
-            return .overlappingRoomOrSeatFolders
+        if let roomFolder = existingRoomFolder {
+            guard let canonicalRoom = EngineHelperMemorySettings.resolveCanonical(roomFolder) else {
+                return .invalidPath
+            }
+            if EngineHelperFenceSettings.pathsOverlap(canonicalFolder, canonicalRoom) {
+                return .overlappingRoomOrSeatFolders
+            }
         }
         for seatFolder in existingSeatFolders {
             guard let canonicalSeat = EngineHelperMemorySettings.resolveCanonical(seatFolder) else {
@@ -490,9 +523,17 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             for store in protectedStores where EngineHelperFenceSettings.pathsOverlap(canonical, store) {
                 return .overlappingStores
             }
-            if let canonicalRoomFolder,
-               !EngineHelperMemorySettings.isSameOrInside(canonical, directory: canonicalRoomFolder) {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: canonical, isDirectory: &isDirectory),
+               isDirectory.boolValue {
                 return .refusedReadFirstPath
+            }
+            if let canonicalRoomFolder {
+                if canonical.precomposedStringWithCanonicalMapping.lowercased()
+                    == canonicalRoomFolder.precomposedStringWithCanonicalMapping.lowercased()
+                    || !EngineHelperMemorySettings.isSameOrInside(canonical, directory: canonicalRoomFolder) {
+                    return .refusedReadFirstPath
+                }
             }
             for seatFolder in canonicalSeatFolders where EngineHelperMemorySettings.isSameOrInside(canonical, directory: seatFolder) {
                 return .refusedReadFirstPath
