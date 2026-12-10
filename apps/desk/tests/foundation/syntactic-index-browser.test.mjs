@@ -507,7 +507,13 @@ test('Round 4 regressions (F1-F5): case-folded secret refusal, Activity gating, 
     await expect(page.locator('[data-preview-refresh-hold]')).toHaveCount(1);
     await page.getByRole('tab', { name: 'Syntactic Index' }).click();
 
-    // F4: fail Tune save, then Retry save -> closes Tune, clears error, updates card, and re-opening Tune saves cleanly with no revision conflict.
+    // F4: trigger an Add-form duplicate error while Tune is open, then fail Tune save & Retry save ->
+    // closes Tune, clears Tune storage error, renders the "Updated" notice independently of the Add error,
+    // and re-opening Tune saves cleanly with no revision conflict.
+    await page.getByLabel('Term', { exact: true }).fill('SR');
+    await page.getByLabel('Definition', { exact: true }).fill('Duplicate stage right.');
+    await page.getByRole('button', { name: 'Save term' }).click();
+    await expect(page.locator('[data-si-error]')).toContainText('already in your Syntactic Index');
     await page.evaluate(() => {
       window.__deskFailWrites = true;
     });
@@ -519,6 +525,7 @@ test('Round 4 regressions (F1-F5): case-folded secret refusal, Activity gating, 
     await page.getByRole('button', { name: 'Retry save' }).click();
     await expect(page.locator('.save-status')).toContainText('saved');
     await expect(srCard.locator('[data-si-tune-form]')).toHaveCount(0);
+    await expect(page.locator('[data-si-notice]')).toContainText('Updated "SR" in Syntactic Index.');
     await expect(srCard).toContainText('Stage Right updated definition.');
     await srCard.getByRole('button', { name: 'Tune' }).click();
     await srCard.getByLabel('Definition', { exact: true }).fill('Stage Right second edit.');

@@ -400,15 +400,16 @@ export function SyntacticIndexPage({
       )}
 
       <div className="si-status-region" aria-live="polite" aria-atomic="true">
-        {formError ? (
+        {formError && (
           <p className="si-error" role="alert" data-si-error>
             {formError}
           </p>
-        ) : notice ? (
+        )}
+        {notice && (
           <p className="si-notice" role="status" data-si-notice>
             {notice}
           </p>
-        ) : null}
+        )}
       </div>
 
       <form

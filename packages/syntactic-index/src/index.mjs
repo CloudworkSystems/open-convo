@@ -188,7 +188,6 @@ function validateDefinition(rawDef, { allowNewlines = true, label = 'Definition'
     refuse(`${label} exceeds the ${MAX_DEFINITION_CHARS}-character limit.`, 'invalid-input');
   }
   assertNoSecret(clean);
-  assertNoSecret(normalizeTerm(clean));
   return clean;
 }
 

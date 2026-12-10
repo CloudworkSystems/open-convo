@@ -2108,7 +2108,8 @@ test('Browser runtime compatibility: empty render, parse, and capture work with 
     assert.equal(hasControlCharacters('Line1\nLine2'), true);
     assert.equal(hasControlCharacters('Bad\u2028Char'), true);
 
-    // Terms whose case-folded normalizedTerm matches a secret prefix (e.g. SK-STAGECUES -> sk-stagecues) are refused.
+    // Terms whose case-folded normalizedTerm matches a secret prefix (e.g. SK-STAGECUES -> sk-stagecues) are refused,
+    // while uppercase non-secret codes inside definitions remain allowed and round-trip cleanly.
     assert.throws(
       () =>
         applyOperation(empty, {
@@ -2125,6 +2126,19 @@ test('Browser runtime compatibility: empty render, parse, and capture work with 
         }),
       (err) => err?.code === 'secret-refused' && !String(err.message).includes('SK-STAGECUES'),
     );
+    const uppercaseDefCapture = applyOperation(empty, {
+      kind: 'capture',
+      opId: 'op-browser-def-code',
+      now: '2026-12-10T12:00:02Z',
+      actor: 'person',
+      actorId: 'person',
+      term: 'Cue',
+      definition: 'Refers to SK-STAGECUES lighting sheet.',
+      category: 'conventions',
+      status: 'active',
+      source: 'manual',
+    });
+    assert.equal(parseSyntacticIndex(uppercaseDefCapture.markdown).state.entries[0].term, 'Cue');
   } finally {
     Object.defineProperty(globalThis, 'Buffer', {
       value: savedBuffer,
