@@ -510,9 +510,10 @@ test('Round 4 regressions (F1-F5): case-folded secret refusal, Activity gating, 
     // F4: trigger an Add-form duplicate error while Tune is open, then fail Tune save & Retry save ->
     // closes Tune, clears Tune storage error, renders the "Updated" notice independently of the Add error,
     // and re-opening Tune saves cleanly with no revision conflict.
-    await page.getByLabel('Term', { exact: true }).fill('SR');
-    await page.getByLabel('Definition', { exact: true }).fill('Duplicate stage right.');
-    await page.getByRole('button', { name: 'Save term' }).click();
+    const addForm = page.locator('.si-add-form');
+    await addForm.getByLabel('Term', { exact: true }).fill('SR');
+    await addForm.getByLabel('Definition', { exact: true }).fill('Duplicate stage right.');
+    await addForm.getByRole('button', { name: 'Save term' }).click();
     await expect(page.locator('[data-si-error]')).toContainText('already in your Syntactic Index');
     await page.evaluate(() => {
       window.__deskFailWrites = true;
