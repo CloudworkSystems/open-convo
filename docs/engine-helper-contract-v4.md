@@ -75,9 +75,10 @@ Nothing here connects the Mac app or Desk to the v4 helper. Pull requests 2a,
 - Multi-process concurrency uses an exclusive lock (`rooms.lock`, `O_CREAT |
   O_EXCL`) with dead-PID reaping on write operations and a read-only `"busy"`
   probe on `hello`, plus a `0600` `O_NOFOLLOW` `.delivery-leases.json` lease
-  file recording the owning coordinator PID for each active `"sent"` delivery
-  so a second process calling `rooms.resume` never hijacks another live
-  process's healthy turn.
+  file recording the owning coordinator PID on both `rooms.delivery.retry`
+  (`retry-pending`) and `rooms.delivery.record(status: "sent")` (`sent`) so a
+  second process calling `rooms.resume` never hijacks another live process's
+  healthy retry or in-flight turn.
 - Standard input / standard output framing, UTF-8 NDJSON, exit code `2` on bad
   CLI flags, sequential in-order reply queuing, `bye` teardown, tiered 5s /
   60s operation timeouts (60s for the five filesystem-scanning
@@ -160,9 +161,9 @@ All room IDs, member names, and domain labels match
 | --- | --- | --- | --- |
 | `rooms.list` | Native + WebView (read) | `{domain?, parent?, cursor?, limit?}` (`limit`: safe int `1..100`, default `50`; `parent`: roomId or `null`; `cursor`: opaque base64url keyset cursor from previous `nextCursor`) | `rooms` (array of `{roomId, roomRevision, title, lead, memberCount, domains, parent, hasFolder, pendingSubthread}` — metadata only, no message bodies), `truncated` (boolean), `nextCursor` (string or `null`) |
 | `rooms.get` | Native + WebView (read) | `{roomId, afterSeq?, limit?}` (`afterSeq`: safe int `>= 0`, default `0`; `limit`: safe int `1..100`, default `50`) | `roomId`, `roomRevision`, `title`, `agentsMayAddress`, `turnBudget`, `turnsUsed`, `lead`, `folder`, `domains`, `parent`, `readFirst`, `origin`, `intent`, `members`, `halted`, `pendingDeliveries`, `unknownDeliveries`, `pendingSubthreads`, `events`, `truncated`, `nextAfterSeq` (integer or `null`) |
-| `rooms.say` | Native + WebView (owner text) | `{roomId, body, expectedRevision}` (`body`: non-empty `<= 20_000` chars) | `roomRevision`, `message` (appended owner message event), `unavailable` (unknown/missing `@name` strings), `unrouted` (boolean), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (pending seat names array or `null`). Refuses `"build this"` with `build-deferred-slice-6` and zero log mutation; refuses unconfirmed lead-opened subthreads (`origin && !intent`) with `rule-refused` and zero log mutation; never assigns or overwrites the room's lead from chat mentions |
-| `rooms.delivery.record` | Native `RoomTurnCoordinator` only | `{roomId, deliveryRequestId, messageSeq, seat, status: "sent" \| "delivered" \| "unknown", body?, error?}` | `roomRevision`, `recorded` (boolean), `replyMessage` (message event or `null`), `subthreadProposed` (`{childId, title, by}` or `null`), `subthreadRefusedReason` (string or `null`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (string array or `null`). Refuses `body.length > 20_000` with `reply-too-long` without truncating; records/clears `.delivery-leases.json` PID lease on `sent` / terminal states |
-| `rooms.delivery.retry` | Native + WebView (explicit owner Retry) | `{roomId, deliveryRequestId, expectedRevision}` (delivery must currently be in `"unknown"` state) | `roomRevision`, `nextDeliveryPlan` (`RoomDeliveryPlan` reusing the exact `deliveryRequestId` without double-counting the turn budget, incrementing `attempt` and emitting a fresh `jobId` for the new launch attempt) |
+| `rooms.say` | Native + WebView (owner text) | `{roomId, body, expectedRevision}` (`body`: non-empty `<= 20_000` chars) | `roomRevision`, `message` (appended owner message event), `unavailable` (unknown/missing `@name` strings), `unrouted` (boolean), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (pending seat names array or `null`). Validates `expectedRevision` against the stored room under `rooms.lock` first; refuses `"build this"` with `build-deferred-slice-6`, unconfirmed subthreads with `rule-refused`, and stale revisions with `revision-conflict` with zero log mutation. On a valid send, atomically marks any dangling `"sent"`/`"retry-pending"` delivery from the prior turn `"unknown"` (`error: "interrupted-by-owner"`) and clears its lease in the same transaction; never assigns or overwrites the room's lead from chat mentions |
+| `rooms.delivery.record` | Native `RoomTurnCoordinator` only | `{roomId, deliveryRequestId, messageSeq, seat, status: "sent" \| "delivered" \| "unknown", planRevision?, body?, error?}` (`planRevision`: positive safe integer, **required** when `status === "sent"`, forbidden on `"delivered"`/`"unknown"`) | `roomRevision`, `recorded` (boolean — coordinators MUST launch a worker or Ollama request **only** when `recorded === true`), `replyMessage` (message event or `null`), `subthreadProposed` (`{childId, title, by}` or `null`), `subthreadRefusedReason` (string or `null`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (string array or `null`). On `status: "sent"`, atomically verifies `planRevision === stored roomRevision` (refusing stale plans after folder detach or seat removal with `revision-conflict`); on `"delivered"`/`"unknown"`, tolerates benign metadata bumps; refuses `body.length > 20_000` with `reply-too-long` without truncating; records/clears `.delivery-leases.json` PID lease |
+| `rooms.delivery.retry` | Native + WebView (explicit owner Retry) | `{roomId, deliveryRequestId, expectedRevision}` (delivery must currently be in `"unknown"` state) | `roomRevision`, `nextDeliveryPlan` (`RoomDeliveryPlan` reusing the exact `deliveryRequestId` without double-counting the turn budget, incrementing `attempt` and emitting a fresh `jobId` for the new launch attempt, and registering the caller's live PID lease in `.delivery-leases.json` immediately so another process's `rooms.resume` cannot cancel the retry while it awaits approval) |
 | `rooms.resume` | Native `RoomTurnCoordinator` only | `{roomId?}` (optional single room; omit to reconcile all rooms; opens with `createIfMissing: false`) | `reconciled` (array of `{roomId, messageSeq, seat, deliveryRequestId}` transitioned from dangling `"sent"` or `"retry-pending"` -> `"unknown"` with `error: "interrupted-before-completion"` when owned by a dead or same process), `activeDeliveries` (array of `{roomId, messageSeq, seat, deliveryRequestId}` still owned by another live process PID and left untouched), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`: returned only for genuinely unstarted `"none"` deliveries within budget in rooms with no `activeDeliveries`; always `null` for dangling or `"unknown"` deliveries — never auto-resends) |
 | `rooms.create` | Native AppKit only | `{roomId, title?, agentsMayAddress?, turnBudget?, domains?, parent?}` (`turnBudget`: safe int `1..5`, default `3`) | `roomId`, `roomRevision`, `title`, `turnBudget`, `domains`, `parent`, `members` |
 | `rooms.member.add` | Native AppKit only | `{roomId, expectedRevision, name, lane, model?, folder?, speaksFor?}` (`name` != `"owner"`; optional `folder` must be pairwise disjoint from `room.folder` and every other seat's `member.folder`) | `roomId`, `roomRevision`, `members` (rejoining bumps `generation` so returning seats get a fresh brief) |
@@ -256,9 +257,14 @@ CLIs, `rooms.say`, `rooms.delivery.record`, `rooms.delivery.retry`, and
   - `sent` -> `delivered` | `unknown`
   - `unknown` -> `retry-pending` (ONLY via explicit owner `rooms.delivery.retry`)
   - `retry-pending` -> `sent`
-- `rooms.delivery.record` accepts benign metadata `roomRevision` bumps while an
-  active `sent` `deliveryRequestId` is in flight, without dropping the active
-  turn.
+- `rooms.delivery.record(status: "sent")` requires `planRevision` matching the
+  stored `roomRevision` under `rooms.lock` (refusing stale plans with
+  `revision-conflict` if another window detached a folder or changed seats
+  while approval was open) and returns `recorded: true` only for the winning
+  claim (`recorded: false` if already `"sent"` — coordinators MUST NOT launch
+  unless `recorded === true`). Once `"sent"` is claimed, later `"delivered"`
+  and `"unknown"` calls accept benign metadata `roomRevision` bumps without
+  dropping the active turn.
 - Turn budget (`turnBudget`, `1..5`, default `3`) counts **distinct
   `deliveryRequestId`s** across all delivery states within the current owner
   turn window, so retrying an `"unknown"` delivery never double-counts and
@@ -419,7 +425,7 @@ CONVO-CORE's `room-encrypted-store-unit.mts`, `room-planner-unit.mts`, and
 `helper-v4-unit.mts` suites.
 
 - Pinned SHA-256 of [engine-helper-v4.json](engine-helper-v4.json):
-  `fa74a3a246eb32eccb044cb59bbebd613bc0015a97a11de6c284226171ac3753`
+  `5e22ce79585297ff4e0796859e1153e20ee660be6038fe44ee3d65aaa010335c`
   (byte-identical to CONVO-CORE
   `tca/bridge/scripts/fixtures/engine-helper-v4.json`, verified by
   `tca/bridge/scripts/helper-vectors-v4.mts`).

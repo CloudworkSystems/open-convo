@@ -734,7 +734,7 @@
     {
       "name": "rooms.delivery.record marks @oc sent",
       "target": "sample",
-      "send": "{\"v\":4,\"requestId\":\"v4-28\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"fit\",\"deliveryRequestId\":\"room-fit-10-oc\",\"messageSeq\":10,\"seat\":\"oc\",\"status\":\"sent\"}}",
+      "send": "{\"v\":4,\"requestId\":\"v4-28\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"fit\",\"deliveryRequestId\":\"room-fit-10-oc\",\"messageSeq\":10,\"seat\":\"oc\",\"status\":\"sent\",\"planRevision\":8}}",
       "expect": {
         "v": 4,
         "requestId": "v4-28",
@@ -831,7 +831,7 @@
     {
       "name": "rooms.delivery.record marks @tc sent",
       "target": "sample",
-      "send": "{\"v\":4,\"requestId\":\"v4-31\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"fit\",\"deliveryRequestId\":\"room-fit-13-tc\",\"messageSeq\":13,\"seat\":\"tc\",\"status\":\"sent\"}}",
+      "send": "{\"v\":4,\"requestId\":\"v4-31\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"fit\",\"deliveryRequestId\":\"room-fit-13-tc\",\"messageSeq\":13,\"seat\":\"tc\",\"status\":\"sent\",\"planRevision\":11}}",
       "expect": {
         "v": 4,
         "requestId": "v4-31",
@@ -911,7 +911,7 @@
     {
       "name": "rooms.delivery.record marks @cc sent",
       "target": "sample",
-      "send": "{\"v\":4,\"requestId\":\"v4-33\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"fit\",\"deliveryRequestId\":\"room-fit-17-cc\",\"messageSeq\":17,\"seat\":\"cc\",\"status\":\"sent\"}}",
+      "send": "{\"v\":4,\"requestId\":\"v4-33\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"fit\",\"deliveryRequestId\":\"room-fit-17-cc\",\"messageSeq\":17,\"seat\":\"cc\",\"status\":\"sent\",\"planRevision\":13}}",
       "expect": {
         "v": 4,
         "requestId": "v4-33",
@@ -1351,7 +1351,7 @@
     {
       "name": "rooms.delivery.record marks @loc sent (then app force-quits)",
       "target": "sample",
-      "send": "{\"v\":4,\"requestId\":\"v4-40\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"ops\",\"deliveryRequestId\":\"room-ops-7-loc\",\"messageSeq\":7,\"seat\":\"loc\",\"status\":\"sent\"}}",
+      "send": "{\"v\":4,\"requestId\":\"v4-40\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"ops\",\"deliveryRequestId\":\"room-ops-7-loc\",\"messageSeq\":7,\"seat\":\"loc\",\"status\":\"sent\",\"planRevision\":6}}",
       "expect": {
         "v": 4,
         "requestId": "v4-40",
@@ -1392,7 +1392,7 @@
     {
       "name": "rooms.delivery.record refuses direct unknown -> sent without owner retry",
       "target": "sample",
-      "send": "{\"v\":4,\"requestId\":\"v4-42\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"ops\",\"deliveryRequestId\":\"room-ops-7-loc\",\"messageSeq\":7,\"seat\":\"loc\",\"status\":\"sent\"}}",
+      "send": "{\"v\":4,\"requestId\":\"v4-42\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"ops\",\"deliveryRequestId\":\"room-ops-7-loc\",\"messageSeq\":7,\"seat\":\"loc\",\"status\":\"sent\",\"planRevision\":8}}",
       "expect": {
         "v": 4,
         "requestId": "v4-42",
@@ -1444,7 +1444,7 @@
     {
       "name": "rooms.delivery.record completes retried delivery (sent)",
       "target": "sample",
-      "send": "{\"v\":4,\"requestId\":\"v4-44\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"ops\",\"deliveryRequestId\":\"room-ops-7-loc\",\"messageSeq\":7,\"seat\":\"loc\",\"status\":\"sent\"}}",
+      "send": "{\"v\":4,\"requestId\":\"v4-44\",\"operation\":\"rooms.delivery.record\",\"payload\":{\"roomId\":\"ops\",\"deliveryRequestId\":\"room-ops-7-loc\",\"messageSeq\":7,\"seat\":\"loc\",\"status\":\"sent\",\"planRevision\":9}}",
       "expect": {
         "v": 4,
         "requestId": "v4-44",
@@ -1474,7 +1474,7 @@
         "replyMessage": {
           "seq": 13,
           "id": "ev-0043",
-          "at": "2026-01-15T12:00:34.000Z",
+          "at": "2026-01-15T12:00:35.000Z",
           "type": "message",
           "from": {
             "name": "loc",
