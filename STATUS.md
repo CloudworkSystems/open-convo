@@ -77,7 +77,7 @@ chats only). Scope:
 
 - The Claude Code adapter (started; see Now).
 - Then a thin Canvas/Atlas/Navigator knowledge view.
-  - **Cloudwork Canvas & Cloudwork Atlas (neutral scene contract and viewers):** Plan merged (#366, December 10, 2026; [docs/plans/cloudwork-canvas-atlas-scene.md](docs/plans/cloudwork-canvas-atlas-scene.md)) with owner choices D1–D4. PR 1 (in review): adds zero-dependency `CanvasScene` and `AtlasScene` builders in `apps/desk/src/domain/`, adds backwards-compatible `extractAtlasGraph` in `packages/atlas-index`, and refactors the existing SVG `Canvas` view onto `CanvasScene` with zero new dependencies.
+  - **Cloudwork Canvas & Cloudwork Atlas (neutral scene contract and viewers):** Plan merged (#366, December 10, 2026; [docs/plans/cloudwork-canvas-atlas-scene.md](docs/plans/cloudwork-canvas-atlas-scene.md)) with owner choices D1–D4. PR 1 merged (#372: `CanvasScene`, `AtlasScene`, `packages/atlas-index` `extractAtlasGraph`). PR 2 (in review): replaces the SVG Canvas surface with a lazy-loaded `@xyflow/react` adapter (`ReactFlowCanvas` chunk ~87.6 kB gzip JS / ~2.8 kB gzip CSS, 0 KB added to Nexus Composer initial load), preserves all 4 shapes/locks/CAS/keyboard/fullscreen guarantees, adds `nodrag`/`nopan` clickable actions, emits MIT/ISC/BSD license notices in `dist/licenses/`, and updates `.github/risk-allowlist.json` (waiting on owner approval).
 - Engine join, slices 1 and 2: built. True Convo Test starts the engine's
   read-only helper, shows the "Engine:" line and the read-only Runs screen
   (#335, #337, #343, #344, #345); the real app is unchanged. The owner's

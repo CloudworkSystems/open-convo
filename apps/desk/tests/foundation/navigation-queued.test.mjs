@@ -181,10 +181,11 @@ test('hidden navigation stays closed during a captured Canvas pan past an overla
     await expect(page.locator('.canvas-save-status')).toHaveText(/^Canvas layout (?:ready|saved in this browser)$/);
     const canvasBytes = await readNativeRecordRaw(page, 'true-convo:desk:canvas-layout:v1');
     await coverNavigationEdge(page);
+    await expect(page.locator('.canvas-map .react-flow')).toHaveCount(1);
     const viewport = page.getByLabel('Canvas viewport', { exact: true });
-    const transform = page.locator('.canvas-map > svg > g');
+    const transform = page.locator('.canvas-map .react-flow__viewport');
     const view = () => transform.evaluate((element) => {
-      const matrix = element.transform.baseVal.consolidate().matrix;
+      const matrix = new DOMMatrixReadOnly(getComputedStyle(element).transform);
       return { x: matrix.e, y: matrix.f, scale: matrix.a };
     });
     const initial = await view();

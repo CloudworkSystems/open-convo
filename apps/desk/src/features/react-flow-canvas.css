@@ -1,0 +1,158 @@
+/* Ember integration styles for the lazy-loaded React Flow Canvas surface. */
+.canvas-flow-host {
+  position: absolute;
+  inset: 0;
+}
+
+.canvas-map .react-flow {
+  position: absolute;
+  inset: 0;
+  background-color: transparent;
+  --xy-background-color: transparent;
+  --xy-node-border-default: none;
+  --xy-node-border-selected-default: none;
+  --xy-edge-stroke-default: var(--tca-border-strong);
+  --xy-edge-stroke-width-default: 2;
+}
+
+.canvas-map .react-flow__node {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.canvas-map .react-flow__node.selected,
+.canvas-map .react-flow__node:focus,
+.canvas-map .react-flow__node:focus-visible {
+  box-shadow: none;
+  outline: none;
+}
+
+.canvas-map .react-flow__handle.canvas-hidden-handle {
+  width: 1px;
+  height: 1px;
+  min-width: 1px;
+  min-height: 1px;
+  border: 0;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.canvas-map .react-flow__edges {
+  pointer-events: none;
+  overflow: visible;
+}
+
+.canvas-map .react-flow__edge-path {
+  fill: none;
+  stroke: var(--tca-border-strong);
+  stroke-width: 2;
+}
+
+.canvas-map .canvas-links path[data-link-kind="inside"] {
+  stroke: var(--tca-accent-strong);
+}
+
+.canvas-map .canvas-links path[data-link-kind="side-chat-of"] {
+  stroke-dasharray: 4 4;
+}
+
+.canvas-map .canvas-links path[data-link-kind="status-edge"] {
+  stroke: var(--tca-accent-strong);
+  stroke-width: 2.2;
+}
+
+.canvas-item {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+.canvas-node-shape-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.canvas-item .canvas-node {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  cursor: move;
+  justify-content: center;
+}
+
+.canvas-item .canvas-node.domain-node {
+  background: transparent;
+}
+
+.canvas-item[data-position-locked="true"] .canvas-node {
+  cursor: pointer;
+}
+
+.canvas-item .canvas-resize {
+  position: absolute;
+  z-index: 3;
+}
+
+.canvas-node-actions {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 6px);
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px;
+  border: 1px solid var(--tca-border-default);
+  border-radius: 8px;
+  background: var(--tca-surface-0);
+  box-shadow: 0 4px 14px var(--tca-border-subtle);
+  white-space: nowrap;
+}
+
+.canvas-action-btn {
+  border: 0;
+  border-radius: 5px;
+  background: var(--tca-surface-2);
+  color: var(--tca-text-primary);
+  padding: 3px 8px;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.canvas-action-btn:hover:not(:disabled),
+.canvas-action-btn:focus-visible:not(:disabled) {
+  background: var(--tca-accent-gradient-soft);
+}
+
+.canvas-action-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background: transparent;
+  color: var(--tca-text-muted);
+}
+
+.canvas-map.canvas-hand .react-flow__pane,
+.canvas-map.canvas-hand .react-flow__node,
+.canvas-map.canvas-hand .canvas-node,
+.canvas-map.canvas-hand .canvas-resize {
+  cursor: grab;
+}
+
+.canvas-map.canvas-hand:active .react-flow__pane,
+.canvas-map.canvas-hand:active .canvas-node {
+  cursor: grabbing;
+}
