@@ -228,3 +228,11 @@ auto-merge once the plan check passes. Done when the tests pass with one
 command, Codex has no open P1 or P2 on the latest commit (or the Codex
 triage judge passes it, [codex-triage.md](codex-triage.md)), and the plan
 check finds nothing missing.
+
+## Revision, December 10, 2026: Additive `extractAtlasGraph` Export
+
+Added under [docs/plans/cloudwork-canvas-atlas-scene.md](cloudwork-canvas-atlas-scene.md) (PR 1) so Cloudwork Atlas reuses `packages/atlas-index` as the single markdown and `[[wiki]]` link parser rather than duplicating link resolution in `apps/desk`:
+
+- `extractAtlasGraph(notes, options)` in `packages/atlas-index/src/index.mjs` shares the exact path validation, front-matter `aboutNote`, `refsIn`, Unicode NFC lookup, and health rules of `buildAtlas(notes, options)` with zero dependencies and zero disk/network access.
+- Returns `{ nodes, edges, health, counts }` in deterministic UTF-16 order (`nodes`: `{ path, folder, about, isIndex, isMap, lines }`; `edges`: `{ source, target, kind, resolved, detail }` with `target: null` and `resolved: false` for broken links).
+- `buildAtlas(notes, options)` and the CLI (`src/atlas.mjs`) keep their exact existing contracts and byte-identical JSON outputs.

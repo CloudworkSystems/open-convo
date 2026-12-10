@@ -23,6 +23,8 @@ Without `--write` it changes nothing. `--json` prints the result. Otherwise it p
 
 `buildAtlas(notes, options?)` is the same rebuild as a function. It returns the object, prints nothing, and never calls `process.exit`.
 
+`extractAtlasGraph(notes, options?)` runs the exact same link resolution and health rules as `buildAtlas` and returns `{ nodes, edges, health, counts }` (`nodes`: `{ path, folder, about, isIndex, isMap, lines }`, `edges`: `{ source, target, kind, resolved, detail }`, where unresolved links have `target: null` and `resolved: false`) in deterministic UTF-16 order without changing `buildAtlas`'s output.
+
 ## Input
 
 `notes` is a list of `{ path, text }`. `path` is relative, uses `/`, and ends in `.md`. `options` may be omitted.

@@ -18,7 +18,7 @@ export const DEVELOPMENT_SOURCE_FILES = Object.freeze([
   'src/adapters/browser-repository.ts', 'src/adapters/browser-tab-view.ts', 'src/adapters/fresh-open.ts', 'src/adapters/browser-layout.ts', 'src/domain/types.ts',
   'src/adapters/browser-roadmap.ts', 'src/adapters/indexeddb-record.ts', 'src/domain/recovery-roadmap.ts', 'src/content/recovery-roadmap.json',
   'src/adapters/browser-identity.ts', 'src/features/useBrowserIdentity.ts',
-  'src/adapters/browser-canvas.ts', 'src/domain/canvas-layout.ts', 'src/domain/folder-icons.ts', 'src/domain/folder-paths.ts',
+  'src/adapters/browser-canvas.ts', 'src/domain/canvas-layout.ts', 'src/domain/canvas-scene.ts', 'src/domain/atlas-scene.ts', 'src/domain/folder-icons.ts', 'src/domain/folder-paths.ts',
   'src/features/AvatarCrop.tsx', 'src/features/avatar-crop.ts', 'src/features/user-options.css',
   'src/content/nexus-primitives.ts', 'src/features/NexusPrimitives.tsx', 'src/features/nexus-primitives.css',
   'src/domain/commands.ts', 'src/domain/demo.ts', 'src/domain/validation.ts', 'src/domain/session-naming.ts',

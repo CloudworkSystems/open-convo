@@ -483,6 +483,24 @@ function refsIn(notePath, text) {
  * @param {{ indexName?: string, rootMapName?: string, indexThreshold?: number, maxLines?: number }} [options]
  */
 export function buildAtlas(notes, options) {
+  const { writes, removes, unchanged, conflicts, health, counts } = analyzeAtlas(notes, options);
+  return { writes, removes, unchanged, conflicts, health, counts };
+}
+
+/**
+ * Extract the deterministic note graph (nodes, resolved/broken edges, health,
+ * and counts) using the exact same rules as buildAtlas without changing
+ * buildAtlas's output shape.
+ *
+ * @param {{ path: string, text: string }[]} notes
+ * @param {{ indexName?: string, rootMapName?: string, indexThreshold?: number, maxLines?: number, healthAsStored?: boolean }} [options]
+ */
+export function extractAtlasGraph(notes, options) {
+  const { graph, health, counts } = analyzeAtlas(notes, options);
+  return { nodes: graph.nodes, edges: graph.edges, health, counts };
+}
+
+function analyzeAtlas(notes, options) {
   const settings = readOptions(options);
   const copies = copyNotes(notes);
   const { indexName, rootMapName, indexThreshold, maxLines, healthAsStored } = settings;
@@ -651,27 +669,66 @@ export function buildAtlas(notes, options) {
   const health = [];
   const seenBroken = new Set();
   const incoming = new Set();
+  const graphNodes = [];
+  const graphEdges = [];
+  const seenEdges = new Set();
+  const pushEdge = (source, target, kind, resolved, detail) => {
+    const key = `${source}\0${target ?? ''}\0${kind}\0${resolved ? '1' : '0'}\0${detail}`;
+    if (seenEdges.has(key)) return;
+    seenEdges.add(key);
+    graphEdges.push({ source, target, kind, resolved, detail });
+  };
   const sortedFiles = [...files.keys()].sort(compareText);
   for (const notePath of sortedFiles) {
     const text = files.get(notePath);
+    graphNodes.push({
+      path: notePath,
+      folder: parentDir(notePath),
+      about: aboutNote({ path: notePath, text }),
+      isIndex: isIndex(notePath),
+      isMap: isMap(notePath),
+      lines: lineCount(text),
+    });
     // The map and generated indexes are navigation. A link that exists only
     // there does not stop a note from being an orphan. Broken links in them
     // are still reported.
     const countsAsLinker = notePath !== rootMapName && !(isIndex(notePath) && isGeneratedIndex(text));
     const refs = refsIn(notePath, text);
-    for (const detail of refs.broken) pushBroken(health, seenBroken, notePath, detail);
+    for (const detail of refs.broken) {
+      pushBroken(health, seenBroken, notePath, detail);
+      pushEdge(notePath, null, 'markdown-link', false, detail);
+    }
     for (const point of refs.pointsAt) {
       if (point.wiki !== undefined) {
         const matches = wikiNames.get(point.wiki);
-        if (!matches || matches.size === 0) pushBroken(health, seenBroken, notePath, point.detail);
-        else if (countsAsLinker) for (const target of matches) if (target !== notePath) incoming.add(target);
+        if (!matches || matches.size === 0) {
+          pushBroken(health, seenBroken, notePath, point.detail);
+          pushEdge(notePath, null, 'wiki-link', false, point.detail);
+        } else {
+          for (const target of [...matches].sort(compareText)) {
+            pushEdge(notePath, target, 'wiki-link', true, point.detail);
+            if (countsAsLinker && target !== notePath) incoming.add(target);
+          }
+        }
         continue;
       }
       const stored = resolveStored(point.target);
-      if (!stored) pushBroken(health, seenBroken, notePath, point.detail);
-      else if (countsAsLinker && stored !== notePath) incoming.add(stored);
+      if (!stored) {
+        pushBroken(health, seenBroken, notePath, point.detail);
+        pushEdge(notePath, null, 'markdown-link', false, point.detail);
+      } else {
+        pushEdge(notePath, stored, 'markdown-link', true, point.detail);
+        if (countsAsLinker && stored !== notePath) incoming.add(stored);
+      }
     }
   }
+  graphEdges.sort(
+    (a, b) => compareText(a.source, b.source)
+      || compareText(a.target ?? '', b.target ?? '')
+      || compareText(a.kind, b.kind)
+      || (Number(a.resolved) - Number(b.resolved))
+      || compareText(a.detail, b.detail),
+  );
 
   for (const note of content) {
     if (incoming.has(note.path)) continue;
@@ -754,7 +811,15 @@ export function buildAtlas(notes, options) {
     'too-long': kindCount('too-long'),
   };
 
-  return { writes, removes, unchanged, conflicts, health, counts };
+  return {
+    writes,
+    removes,
+    unchanged,
+    conflicts,
+    health,
+    counts,
+    graph: { nodes: graphNodes, edges: graphEdges },
+  };
 }
 
 function pushBroken(health, seen, notePath, detail) {
