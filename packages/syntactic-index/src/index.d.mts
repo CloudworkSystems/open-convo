@@ -92,9 +92,9 @@ export type SiOperation =
       actorId: string;
       term: string;
       definition: string;
-      category?: SiCategoryId;
-      status?: SiStatus;
-      source?: SiSource;
+      category: SiCategoryId;
+      status: SiStatus;
+      source: SiSource;
       evidenceText?: string;
     }
   | {
@@ -171,8 +171,22 @@ export function buildStartupDigest(
   state: SyntacticIndexState,
   options?: { maxChars?: number; includeTentative?: boolean },
 ): string;
+export interface ClarityPreferenceRecord {
+  schema_version: 'open-convo.communication-preference.v1';
+  status: 'active';
+  preference: {
+    active: true;
+    category: 'terminology';
+    preferred_wording: string;
+    trigger: string;
+  };
+  approval: {
+    direct_user_action: true;
+  };
+}
+
 export function fromClarityPreferredTerm(
-  preferenceRecord: { preferred_wording?: string; definition?: string; category?: SiCategoryId },
+  preferenceRecord: ClarityPreferenceRecord,
   options?: { category?: SiCategoryId; definition?: string },
 ): {
   kind: 'capture';

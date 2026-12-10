@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { chromium, expect } from '@playwright/test';
 import {
+  WORKSPACE_DATABASE_NAME,
   installNativeWriteFailure,
+  readNativeRecord,
   readNativeRecordRaw,
   returningTab,
+  writeNativeRecordRaw,
 } from './browser-persistence.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -100,6 +103,7 @@ after(cleanup);
 async function isolatedPage(options = {}) {
   const context = await browser.newContext({
     viewport: { width: 1440, height: 1000 },
+    acceptDownloads: true,
     ...options,
   });
   await returningTab(context);
@@ -145,14 +149,22 @@ async function openSyntacticIndex(page) {
   );
 }
 
-test('Continuity Syntactic Index: empty state, sample load, confirm tentative, 550-char add, search, tune/Escape/undo, remove/undo, reload', async () => {
-  const { context, page, verify } = await isolatedPage();
+test('Continuity Syntactic Index: first-run search, sample load, confirm tentative, 550-char add, keyboard Tune+immediate Escape, undo, scroll, reload', async () => {
+  const { context, page, verify } = await isolatedPage({ viewport: { width: 1280, height: 640 } });
   try {
     await openSyntacticIndex(page);
     await expect(page.locator('[data-si-storage-banner]')).toContainText(
       'Glossary entries stay in this workspace and are not sent to any AI model.',
     );
     await expect(page.locator('[data-si-empty]')).toContainText('No terms saved yet.');
+
+    // F10: First-run search works on an empty glossary before loading sample entries.
+    await page.getByLabel('Search terms or definitions').fill('missing-first-run');
+    await expect(page.locator('[data-si-no-matches]')).toContainText(
+      'No terms match "missing-first-run".',
+    );
+    await page.getByRole('button', { name: 'Clear search' }).click();
+    await expect(page.locator('[data-si-empty]')).toBeVisible();
 
     // Load invented sample glossary and verify tentative badge on FOH.
     await page.getByRole('button', { name: 'Load sample glossary' }).click();
@@ -175,27 +187,37 @@ test('Continuity Syntactic Index: empty state, sample load, confirm tentative, 5
     await expect(page.locator('[data-si-notice]')).toContainText('Saved "ASM" to Syntactic Index.');
     await expect(page.locator('[data-si-term="asm"]')).toContainText(longDef);
 
-    // Search miss + Clear search.
-    await page.getByLabel('Search terms or definitions').fill('nonexistent-xyz');
-    await expect(page.locator('[data-si-no-matches]')).toContainText(
-      'No terms match "nonexistent-xyz".',
+    // F5: Continuity container scrolls cleanly to reach Preview Markdown in a 640px-tall window.
+    const scrollMetrics = await page.locator('[data-si-page]').evaluate((el) => {
+      const style = getComputedStyle(el);
+      el.scrollTop = el.scrollHeight;
+      return {
+        overflowY: style.overflowY,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        scrollTop: el.scrollTop,
+      };
+    });
+    assert.equal(scrollMetrics.overflowY, 'auto');
+    assert.ok(
+      scrollMetrics.scrollHeight > scrollMetrics.clientHeight && scrollMetrics.scrollTop > 0,
+      'Syntactic Index page must scroll inside a constrained viewport.',
     );
-    await page.getByRole('button', { name: 'Clear search' }).click();
-    await expect(page.locator('[data-si-term="asm"]')).toBeVisible();
 
-    // Tune -> Escape discards unsaved edit and restores focus to Tune button.
+    // F7: Open Tune by keyboard (Enter) and IMMEDIATELY press Escape without manually focusing any field.
     const asmCard = page.locator('[data-si-term="asm"]');
-    await asmCard.getByRole('button', { name: 'Tune' }).click();
-    const tuneDef = asmCard.getByLabel('Definition');
-    await tuneDef.fill('Temporary unsaved edit');
-    await tuneDef.press('Escape');
+    const tuneButton = asmCard.locator('[data-si-tune-trigger="asm"]');
+    await tuneButton.focus();
+    await page.keyboard.press('Enter');
+    await expect(asmCard.locator('[data-si-tune-form]')).toBeVisible();
+    await expect(asmCard.getByLabel('Term', { exact: true })).toBeFocused();
+    await page.keyboard.press('Escape');
     await expect(asmCard.locator('[data-si-tune-form]')).toHaveCount(0);
-    await expect(asmCard.locator('[data-si-tune-trigger="asm"]')).toBeFocused();
-    await expect(asmCard).toContainText(longDef);
+    await expect(tuneButton).toBeFocused();
 
     // Tune -> Save changes -> Undo restores prior definition.
-    await asmCard.getByRole('button', { name: 'Tune' }).click();
-    await asmCard.getByLabel('Definition').fill('Assistant Stage Manager calling standby cues.');
+    await tuneButton.click();
+    await asmCard.getByLabel('Definition', { exact: true }).fill('Assistant Stage Manager calling standby cues.');
     await asmCard.getByRole('button', { name: 'Save changes' }).click();
     await expect(page.locator('[data-si-notice]')).toContainText('Updated "ASM"');
     await expect(asmCard).toContainText('Assistant Stage Manager calling standby cues.');
@@ -226,30 +248,61 @@ test('Continuity Syntactic Index: empty state, sample load, confirm tentative, 5
   }
 });
 
-test('pre-state secret refusal keeps safe draft and excludes rejected secret from saved browser storage', async () => {
+test('F1: pasting a secret into existing draft text is blocked before insertion and absent from saved and recovery download state', async () => {
   const { context, page, verify } = await isolatedPage();
   try {
+    await installNativeWriteFailure(context);
     await openSyntacticIndex(page);
     await page.getByLabel('Term', { exact: true }).fill('Q2Q');
-    await page.getByLabel('Definition', { exact: true }).fill('Cue-to-Cue technical rehearsal.');
+    await page.getByLabel('Definition', { exact: true }).fill('Cue');
     await expect(page.locator('.save-status')).toContainText('saved');
 
-    // Reload to confirm the safe draft survived.
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.getByRole('button', { name: 'CONTINUITY' }).click();
-    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
-    await expect(page.getByLabel('Term', { exact: true })).toHaveValue('Q2Q');
-    await expect(page.getByLabel('Definition', { exact: true })).toHaveValue('Cue-to-Cue technical rehearsal.');
-
-    // Attempt to paste a secret-like token into Definition.
+    // Paste a secret token directly into the end of existing word "Cue" (no separating space).
     const token = 'sk-1234567890abcdefghijklmnop';
-    await page.getByLabel('Definition', { exact: true }).fill(`Token ${token}`);
+    const defField = page.getByLabel('Definition', { exact: true });
+    await defField.focus();
+    await defField.evaluate((el, secret) => {
+      el.setSelectionRange(el.value.length, el.value.length);
+      const dt = new DataTransfer();
+      dt.setData('text/plain', secret);
+      const pasteEvent = new ClipboardEvent('paste', {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      const allowed = el.dispatchEvent(pasteEvent);
+      if (allowed) {
+        // Simulate browser insertion only if React did not call preventDefault().
+        el.value += secret;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }, token);
+
     await expect(page.locator('[data-si-error]')).toContainText(
       'That text looks like a password, token, or private key, so it was not saved.',
     );
     const errorText = await page.locator('[data-si-error]').textContent();
     assert.equal(errorText?.includes(token), false, 'Error message must not echo secret token.');
-    await expect(page.getByLabel('Definition', { exact: true })).toHaveValue('Cue-to-Cue technical rehearsal.');
+    await expect(defField).toHaveValue('Cue');
+
+    // Trigger a save failure and download attempted work to prove the recovery download is also clean.
+    await page.evaluate(() => {
+      window.__deskFailWrites = true;
+    });
+    await page.getByRole('button', { name: 'Save term' }).click();
+    await expect(page.getByRole('button', { name: 'Download sample work' })).toBeVisible();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Download sample work' }).click(),
+    ]);
+    const downloadPath = await download.path();
+    assert.ok(downloadPath);
+    const downloadedJson = readFileSync(downloadPath, 'utf8');
+    assert.equal(
+      downloadedJson.includes(token),
+      false,
+      'Rejected secret must never enter downloadable recovery state.',
+    );
 
     const rawStored = await readNativeRecordRaw(page);
     assert.equal(
@@ -263,7 +316,7 @@ test('pre-state secret refusal keeps safe draft and excludes rejected secret fro
   }
 });
 
-test('storage failure blocks "Saved" confirmation, preserves draft, disables mutations, and keeps Copy Markdown working', async () => {
+test('F3 & Rule 4: storage failure hides unconfirmed entry and "Saved", preserves draft, keeps Copy Markdown working, and recovers on Retry save', async () => {
   const { context, page, verify } = await isolatedPage();
   try {
     await installNativeWriteFailure(context);
@@ -272,7 +325,7 @@ test('storage failure blocks "Saved" confirmation, preserves draft, disables mut
     await expect(page.locator('[data-si-term="q2q"]')).toBeVisible();
     await expect(page.locator('.save-status')).toContainText('saved');
 
-    // Type an unsaved term, then enable the IndexedDB write failure before clicking Save term.
+    // Type an unsaved term, then enable write failure before clicking Save term.
     await page.getByLabel('Term', { exact: true }).fill('SL');
     await page.getByLabel('Definition', { exact: true }).fill('Stage Left.');
     await expect(page.locator('.save-status')).toContainText('saved');
@@ -282,7 +335,7 @@ test('storage failure blocks "Saved" confirmation, preserves draft, disables mut
     });
     await page.getByRole('button', { name: 'Save term' }).click();
 
-    // Must NOT announce "Saved" and must NOT add "SL" to the saved list.
+    // Must NOT announce "Saved" and must NOT display "SL" as a confirmed card.
     await expect(page.locator('[data-si-notice]')).toHaveCount(0);
     await expect(page.locator('[data-si-term="sl"]')).toHaveCount(0);
     await expect(page.locator('[data-si-blocked-reason]')).toContainText(
@@ -293,11 +346,75 @@ test('storage failure blocks "Saved" confirmation, preserves draft, disables mut
     await expect(page.getByLabel('Definition', { exact: true })).toHaveValue('Stage Left.');
     await expect(page.getByRole('button', { name: 'Save term' })).toBeDisabled();
 
-    // Reading, searching, and Preview/Copy Markdown remain available while save is blocked.
+    // Reading, searching, and Copy Markdown stay available while blocked.
     await page.getByLabel('Search terms or definitions').fill('Q2Q');
     await expect(page.locator('[data-si-term="q2q"]')).toBeVisible();
+    await page.getByLabel('Search terms or definitions').fill('');
     await page.locator('[data-si-markdown-preview] summary').click();
     await expect(page.getByRole('button', { name: 'Copy Markdown' })).toBeEnabled();
+
+    // F3: Clear storage failure and press Retry save — recovers cleanly and commits "SL"!
+    await page.evaluate(() => {
+      window.__deskFailWrites = false;
+    });
+    await page.getByRole('button', { name: 'Retry save' }).click();
+    await expect(page.locator('.save-status')).toContainText('saved');
+    await expect(page.locator('[data-si-blocked-reason]')).toHaveCount(0);
+    await expect(page.locator('[data-si-term="sl"]')).toBeVisible();
+
+    verify();
+  } finally {
+    await context.close();
+  }
+});
+
+test('F6: crossing 1 MiB workspace size limit shows plain refusal while keeping safe pasted text editable in the form', async () => {
+  const { context, page, verify } = await isolatedPage();
+  try {
+    await openSyntacticIndex(page);
+    await expect(page.locator('.save-status')).toContainText('saved');
+
+    // Seed the workspace strictly under 1 MiB so typing a 600-char definition crosses 1 MiB.
+    const existing = await readNativeRecord(page);
+    const goalId = existing.goals[0].id;
+    const filler = 'n'.repeat(50_000);
+    for (let i = 0; i < 20; i += 1) {
+      existing.notes.push({
+        id: `44444444-4444-4444-8444-${String(i + 1).padStart(12, '0')}`,
+        goalId,
+        body: filler,
+        createdAt: existing.updatedAt,
+      });
+    }
+    const baseBytes = Buffer.byteLength(JSON.stringify(existing), 'utf8');
+    const padLen = 1_048_576 - baseBytes - 420;
+    assert.ok(padLen > 0);
+    existing.notes.push({
+      id: '44444444-4444-4444-8444-000000000099',
+      goalId,
+      body: 'p'.repeat(padLen),
+      createdAt: existing.updatedAt,
+    });
+    const seededRaw = JSON.stringify(existing);
+    assert.ok(Buffer.byteLength(seededRaw, 'utf8') < 1_048_576);
+    await writeNativeRecordRaw(page, WORKSPACE_DATABASE_NAME, seededRaw, { notify: false });
+
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: 'CONTINUITY' }).click();
+    await page.getByRole('tab', { name: 'Syntactic Index' }).click();
+
+    const longSafeDef = 'Safe theater definition text. '.repeat(22).trim();
+    await page.getByLabel('Term', { exact: true }).fill('Q2Q');
+    await page.getByLabel('Definition', { exact: true }).fill(longSafeDef);
+
+    await expect(page.locator('[data-si-error]')).toContainText(
+      'This workspace is at its size limit, so that glossary change was not saved.',
+    );
+    // Safe pasted text stays editable in the form so the owner can shorten it in place.
+    await expect(page.getByLabel('Definition', { exact: true })).toHaveValue(longSafeDef);
+    // Saved workspace stayed valid and uncorrupted.
+    const storedAfter = await readNativeRecord(page);
+    assert.equal(storedAfter.syntacticIndex, undefined);
 
     verify();
   } finally {

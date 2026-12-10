@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import {
   CATEGORIES,
   filterSyntacticIndexEntries,
@@ -17,6 +17,7 @@ import {
   SI_SOURCE_LABELS,
   type SiCategoryId,
   type SiEntry,
+  type SyntacticIndexState,
 } from '../domain/syntactic-index';
 import type { DeskState, SyntacticIndexCommand, SyntacticIndexDraft } from '../domain/types';
 import { Icon } from '../ui/Icon';
@@ -26,6 +27,8 @@ export type SyntacticIndexCommandResult = { ok: true } | { ok: false; error: str
 
 export interface SyntacticIndexPageProps {
   state: DeskState;
+  /** Storage-confirmed Syntactic Index state (never shows unconfirmed writes as saved). */
+  confirmedSyntacticIndex?: SyntacticIndexState;
   readOnly?: boolean;
   saveBlockedReason?: string;
   onDraftCommand: (command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>) => SyntacticIndexCommandResult;
@@ -52,6 +55,7 @@ const DEFAULT_DRAFT: SyntacticIndexDraft = {
 
 export function SyntacticIndexPage({
   state,
+  confirmedSyntacticIndex,
   readOnly = false,
   saveBlockedReason,
   onDraftCommand,
@@ -68,13 +72,53 @@ export function SyntacticIndexPage({
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [tuning, setTuning] = useState<TuneState | null>(null);
 
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
-
   const blockedReason = saveBlockedReason ?? (readOnly ? SI_SAVE_BLOCKED_MESSAGE : undefined);
   const blocked = blockedReason !== undefined;
-  const si = state.syntacticIndex;
-  const persistedDraft = state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? DEFAULT_DRAFT;
-  const hasDraft = Boolean(state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE]);
+  const si = confirmedSyntacticIndex;
+  const persistedDraft = state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE];
+
+  // Keep local editable form text so a size refusal or failed storage attempt never drops
+  // safe text the owner is editing (Plan Rule 4 / F6), while still clearing once storage confirms.
+  const [formDraft, setFormDraft] = useState<SyntacticIndexDraft>(() => persistedDraft ?? DEFAULT_DRAFT);
+  const prevConfirmedRevision = useRef<number | undefined>(si?.revision);
+  const prevPersistedDraftJson = useRef<string>(JSON.stringify(persistedDraft ?? null));
+
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  useEffect(() => {
+    const nextJson = JSON.stringify(persistedDraft ?? null);
+    const confirmedChanged = si?.revision !== prevConfirmedRevision.current;
+    prevConfirmedRevision.current = si?.revision;
+    if (confirmedChanged) {
+      // Storage confirmed a glossary change (including after Retry): sync form to persisted draft.
+      prevPersistedDraftJson.current = nextJson;
+      setFormDraft(persistedDraft ?? DEFAULT_DRAFT);
+      return;
+    }
+    if (nextJson !== prevPersistedDraftJson.current) {
+      prevPersistedDraftJson.current = nextJson;
+      // Preserve local editable text while a mutation is in flight or a storage problem blocked saving.
+      if (!blocked && !busy && persistedDraft !== undefined) {
+        setFormDraft(persistedDraft);
+      } else if (!blocked && !busy && persistedDraft === undefined && !formError) {
+        setFormDraft(DEFAULT_DRAFT);
+      }
+    }
+  }, [persistedDraft, si?.revision, blocked, busy, formError]);
+
+  // Move keyboard focus directly into the Tune editor when opened so immediate Escape works (F7).
+  const tuningTermKey = tuning?.normalizedTerm ?? null;
+  useLayoutEffect(() => {
+    if (!tuningTermKey) return;
+    const input = pageRef.current?.querySelector<HTMLInputElement>(
+      `#si-tune-term-${CSS.escape(tuningTermKey)}`,
+    );
+    input?.focus();
+  }, [tuningTermKey]);
+
+  const hasDraft = Boolean(
+    persistedDraft || formDraft.term || formDraft.definition || formDraft.category !== 'acronyms',
+  );
 
   const entries = si?.entries ?? [];
   const filteredEntries = useMemo(
@@ -96,10 +140,23 @@ export function SyntacticIndexPage({
   const undoableRemove = useMemo(() => latestUndoableRemove(si), [si]);
   const renderedMarkdown = useMemo(() => renderDeskSyntacticIndexMarkdown(si), [si]);
 
+  const checkPasteForSecret = (
+    event: ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+    onSecret: () => void,
+  ): boolean => {
+    const pasted = event.clipboardData?.getData('text') ?? '';
+    if (hasSecretLikeText(pasted)) {
+      event.preventDefault();
+      onSecret();
+      return true;
+    }
+    return false;
+  };
+
   const updateDraftField = (patch: Partial<SyntacticIndexDraft>) => {
     if (blocked) return;
-    const candidate: SyntacticIndexDraft = { ...persistedDraft, ...patch };
-    // Plan Rule 3: reject secrets before any draft text enters DeskState or recovery downloads.
+    const candidate: SyntacticIndexDraft = { ...formDraft, ...patch };
+    // Plan Rule 3 (F1): reject secrets before any draft text enters form state, DeskState, or recovery downloads.
     if (hasSecretLikeText(candidate.term) || hasSecretLikeText(candidate.definition)) {
       setFormError(SI_SECRET_REFUSAL_MESSAGE);
       setNotice('');
@@ -114,6 +171,8 @@ export function SyntacticIndexPage({
       setNotice('');
       return;
     }
+    // Keep safe text editable in the form even if the 1 MiB workspace size guard refuses saving it (F6).
+    setFormDraft(candidate);
     const res = onDraftCommand({ type: 'set-si-draft', scope: SI_CONTINUITY_SCOPE, draft: candidate });
     if (!res.ok) {
       setFormError(res.error);
@@ -148,25 +207,28 @@ export function SyntacticIndexPage({
   const handleAddSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (blocked || busy) return;
-    const term = persistedDraft.term.trim();
-    const definition = persistedDraft.definition.trim();
+    const term = formDraft.term.trim();
+    const definition = formDraft.definition.trim();
     if (!term || !definition) return;
     if (hasSecretLikeText(term) || hasSecretLikeText(definition)) {
       setFormError(SI_SECRET_REFUSAL_MESSAGE);
       setNotice('');
       return;
     }
-    await runMutation(
+    const ok = await runMutation(
       {
         type: 'si-capture',
         scope: SI_CONTINUITY_SCOPE,
         term,
-        category: persistedDraft.category,
+        category: formDraft.category,
         definition,
         source: 'manual',
       },
       `Saved "${term}" to Syntactic Index.`,
     );
+    if (ok) {
+      setFormDraft(DEFAULT_DRAFT);
+    }
   };
 
   const closeTuneAndRestoreFocus = (normalizedTerm: string) => {
@@ -231,13 +293,13 @@ export function SyntacticIndexPage({
     copyTimer.current = setTimeout(() => setCopyState('idle'), 2500);
   };
 
+  const hasActiveFilter = Boolean(query.trim()) || categoryFilter !== 'all';
+
   return (
     <div className="module-page si-page" ref={pageRef} data-si-page>
       <div className="si-page-heading">
         <h2>Syntactic Index</h2>
-        <span>
-          {entries.length === 1 ? '1 term' : `${entries.length} terms`}
-        </span>
+        <span>{entries.length === 1 ? '1 term' : `${entries.length} terms`}</span>
       </div>
 
       <p className="module-notice si-preview-notice" data-si-storage-banner>
@@ -271,7 +333,7 @@ export function SyntacticIndexPage({
         className="si-add-form"
         aria-label="Add term to Syntactic Index"
         data-preview-refresh-hold={
-          persistedDraft.term || persistedDraft.definition ? 'si-add-form' : undefined
+          formDraft.term || formDraft.definition ? 'si-add-form' : undefined
         }
         onSubmit={(event) => {
           void handleAddSubmit(event);
@@ -283,10 +345,16 @@ export function SyntacticIndexPage({
             <input
               id="si-term"
               type="text"
-              value={persistedDraft.term}
+              value={formDraft.term}
               maxLength={MAX_TERM_CHARS}
               disabled={blocked || busy}
               placeholder="e.g. Q2Q or Green Room"
+              onPaste={(event) => {
+                checkPasteForSecret(event, () => {
+                  setFormError(SI_SECRET_REFUSAL_MESSAGE);
+                  setNotice('');
+                });
+              }}
               onChange={(event) => updateDraftField({ term: event.target.value })}
             />
           </div>
@@ -294,7 +362,7 @@ export function SyntacticIndexPage({
             <label htmlFor="si-category">Category</label>
             <select
               id="si-category"
-              value={persistedDraft.category}
+              value={formDraft.category}
               disabled={blocked || busy}
               onChange={(event) =>
                 updateDraftField({ category: event.target.value as SiCategoryId })
@@ -312,10 +380,16 @@ export function SyntacticIndexPage({
           <label htmlFor="si-definition">Definition</label>
           <textarea
             id="si-definition"
-            value={persistedDraft.definition}
+            value={formDraft.definition}
             maxLength={MAX_DEFINITION_CHARS}
             disabled={blocked || busy}
             placeholder="Plain-English meaning (1 to 1,000 characters)…"
+            onPaste={(event) => {
+              checkPasteForSecret(event, () => {
+                setFormError(SI_SECRET_REFUSAL_MESSAGE);
+                setNotice('');
+              });
+            }}
             onChange={(event) => updateDraftField({ definition: event.target.value })}
           />
         </div>
@@ -323,9 +397,7 @@ export function SyntacticIndexPage({
           <button
             type="submit"
             className="secondary-button"
-            disabled={
-              blocked || busy || !persistedDraft.term.trim() || !persistedDraft.definition.trim()
-            }
+            disabled={blocked || busy || !formDraft.term.trim() || !formDraft.definition.trim()}
           >
             Save term
           </button>
@@ -336,6 +408,7 @@ export function SyntacticIndexPage({
               disabled={blocked || busy}
               onClick={() => {
                 setFormError('');
+                setFormDraft(DEFAULT_DRAFT);
                 onDraftCommand({ type: 'set-si-draft', scope: SI_CONTINUITY_SCOPE, draft: null });
               }}
             >
@@ -370,39 +443,55 @@ export function SyntacticIndexPage({
         </div>
       )}
 
-      {entries.length > 0 && (
-        <div className="si-filters">
-          <div>
-            <label htmlFor="si-search">Search terms or definitions</label>
-            <input
-              id="si-search"
-              type="search"
-              value={query}
-              placeholder="Search glossary…"
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </div>
-          <div>
-            <label htmlFor="si-filter-category">Filter by category</label>
-            <select
-              id="si-filter-category"
-              value={categoryFilter}
-              onChange={(event) =>
-                setCategoryFilter(event.target.value as SiCategoryId | 'all')
-              }
-            >
-              <option value="all">All categories</option>
-              {CATEGORIES.map((category) => (
-                <option key={category.id} value={category.id}>
-                  {SI_CATEGORY_LABELS[category.id]}
-                </option>
-              ))}
-            </select>
-          </div>
+      <div className="si-filters">
+        <div>
+          <label htmlFor="si-search">Search terms or definitions</label>
+          <input
+            id="si-search"
+            type="search"
+            value={query}
+            placeholder="Search glossary…"
+            onChange={(event) => setQuery(event.target.value)}
+          />
         </div>
-      )}
+        <div>
+          <label htmlFor="si-filter-category">Filter by category</label>
+          <select
+            id="si-filter-category"
+            value={categoryFilter}
+            onChange={(event) => setCategoryFilter(event.target.value as SiCategoryId | 'all')}
+          >
+            <option value="all">All categories</option>
+            {CATEGORIES.map((category) => (
+              <option key={category.id} value={category.id}>
+                {SI_CATEGORY_LABELS[category.id]}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
 
-      {entries.length === 0 ? (
+      {hasActiveFilter && grouped.length === 0 ? (
+        <section className="si-empty-state" aria-label="No matching terms" data-si-no-matches>
+          <p>
+            {query.trim()
+              ? `No terms match "${query.trim()}".`
+              : `No terms saved in ${SI_CATEGORY_LABELS[categoryFilter as SiCategoryId]}.`}
+          </p>
+          <div className="si-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                setQuery('');
+                setCategoryFilter('all');
+              }}
+            >
+              Clear search
+            </button>
+          </div>
+        </section>
+      ) : entries.length === 0 ? (
         <section className="si-empty-state" aria-label="Empty Syntactic Index" data-si-empty>
           <p>
             No terms saved yet. Add a sample shorthand, acronym, or project name above, load the
@@ -421,26 +510,6 @@ export function SyntacticIndexPage({
               }}
             >
               Load sample glossary
-            </button>
-          </div>
-        </section>
-      ) : grouped.length === 0 ? (
-        <section className="si-empty-state" aria-label="No matching terms" data-si-no-matches>
-          <p>
-            {query.trim()
-              ? `No terms match "${query.trim()}".`
-              : `No terms saved in ${SI_CATEGORY_LABELS[categoryFilter as SiCategoryId]}.`}
-          </p>
-          <div className="si-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => {
-                setQuery('');
-                setCategoryFilter('all');
-              }}
-            >
-              Clear search
             </button>
           </div>
         </section>
@@ -508,6 +577,13 @@ export function SyntacticIndexPage({
                               value={tuning.newTerm}
                               maxLength={MAX_TERM_CHARS}
                               disabled={blocked || busy}
+                              onPaste={(event) => {
+                                checkPasteForSecret(event, () => {
+                                  setTuning((prev) =>
+                                    prev ? { ...prev, error: SI_SECRET_REFUSAL_MESSAGE } : null,
+                                  );
+                                });
+                              }}
                               onChange={(event) => {
                                 const val = event.target.value;
                                 if (hasSecretLikeText(val)) {
@@ -557,6 +633,13 @@ export function SyntacticIndexPage({
                             value={tuning.definition}
                             maxLength={MAX_DEFINITION_CHARS}
                             disabled={blocked || busy}
+                            onPaste={(event) => {
+                              checkPasteForSecret(event, () => {
+                                setTuning((prev) =>
+                                  prev ? { ...prev, error: SI_SECRET_REFUSAL_MESSAGE } : null,
+                                );
+                              });
+                            }}
                             onChange={(event) => {
                               const val = event.target.value;
                               if (hasSecretLikeText(val)) {
@@ -600,7 +683,11 @@ export function SyntacticIndexPage({
                           disabled={blocked || busy}
                           onClick={() => {
                             void runMutation(
-                              { type: 'si-confirm', term: entry.term, expectedRevision: si.revision },
+                              {
+                                type: 'si-confirm',
+                                term: entry.term,
+                                expectedRevision: si.revision,
+                              },
                               `Confirmed "${entry.term}" in Syntactic Index.`,
                             );
                           }}
@@ -637,7 +724,11 @@ export function SyntacticIndexPage({
                           onClick={() => {
                             if (tuning?.normalizedTerm === entry.normalizedTerm) setTuning(null);
                             void runMutation(
-                              { type: 'si-remove', term: entry.term, expectedRevision: si.revision },
+                              {
+                                type: 'si-remove',
+                                term: entry.term,
+                                expectedRevision: si.revision,
+                              },
                               `Removed "${entry.term}" from Syntactic Index.`,
                             );
                           }}
@@ -652,7 +743,11 @@ export function SyntacticIndexPage({
                           disabled={blocked || busy}
                           onClick={() => {
                             void runMutation(
-                              { type: 'si-undo', opId: undoOp.opId, expectedRevision: si.revision },
+                              {
+                                type: 'si-undo',
+                                opId: undoOp.opId,
+                                expectedRevision: si.revision,
+                              },
                               `Undid last change to "${entry.term}".`,
                             );
                           }}

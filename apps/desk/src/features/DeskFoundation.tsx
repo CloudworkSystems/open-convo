@@ -22,6 +22,7 @@ import { Data, Setup, Work, type SaveStatus } from './Modules';
 import { HistoryReader } from './HistoryReader';
 import { MemoryPage } from './MemoryPage';
 import { SyntacticIndexPage, type SyntacticIndexCommandResult } from './SyntacticIndexPage';
+import type { SyntacticIndexState } from '../domain/syntactic-index';
 import './workspace-layout.css';
 import { useDeskRuntime } from '../app/runtime';
 import { shownMessageText } from '../domain/side-chat';
@@ -64,6 +65,7 @@ export interface DeskFoundationProps {
   onGoalDraftChange: (goalId: string, field: GoalDraftField, value: string | null) => void;
   onWorkCreate: (goalId: string, title: string) => void;
   onMemoryCommand: (command: MemoryCommand) => void;
+  confirmedSyntacticIndex?: SyntacticIndexState;
   siSaveBlockedReason?: string;
   onSyntacticIndexDraft: (command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>) => SyntacticIndexCommandResult;
   onSyntacticIndexMutate: (command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>) => Promise<SyntacticIndexCommandResult>;
@@ -453,7 +455,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
               </div>
               {continuityTab === 'memories'
                 ? <MemoryPage state={state} onCommand={props.onMemoryCommand} readOnly={readOnly} createId={runtime.createId} storageMode={runtime.mode} />
-                : <SyntacticIndexPage state={state} readOnly={readOnly} saveBlockedReason={props.siSaveBlockedReason}
+                : <SyntacticIndexPage state={state} confirmedSyntacticIndex={props.confirmedSyntacticIndex} readOnly={readOnly} saveBlockedReason={props.siSaveBlockedReason}
                     onDraftCommand={props.onSyntacticIndexDraft} onMutateCommand={props.onSyntacticIndexMutate}
                     storageMode={runtime.mode} />}
             </div>}

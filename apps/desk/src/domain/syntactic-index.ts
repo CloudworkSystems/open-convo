@@ -283,6 +283,16 @@ function validLogRecord(value: unknown, maxUpdatedAt: string): value is SiLogRec
   }
   if (value.before !== null && !validEntryObject(value.before, maxUpdatedAt)) return false;
   if (value.after !== null && !validEntryObject(value.after, maxUpdatedAt)) return false;
+  // Require valid before/after/targetOpId invariants per operation kind so Undo never fails on corrupt logs.
+  if (value.kind === 'capture' && (value.before !== null || value.after === null)) return false;
+  if (value.kind === 'tune' && (value.before === null || value.after === null)) return false;
+  if (value.kind === 'remove' && (value.before === null || value.after !== null)) return false;
+  if (
+    value.kind === 'undo' &&
+    (typeof value.targetOpId !== 'string' || (value.before === null && value.after === null))
+  ) {
+    return false;
+  }
   if (
     value.beforeIndex !== undefined &&
     (!Number.isSafeInteger(value.beforeIndex) || (value.beforeIndex as number) < 0)
@@ -338,7 +348,12 @@ export function validateSyntacticIndexFields(
     }
     if (si.schemaVersion !== SCHEMA_VERSION) return false;
     if (!Number.isSafeInteger(si.revision) || (si.revision as number) < 0) return false;
-    if (si.lastUpdated !== null && (typeof si.lastUpdated !== 'string' || !DATE_ONLY_RE.test(si.lastUpdated))) {
+    if (
+      si.lastUpdated !== null &&
+      (typeof si.lastUpdated !== 'string' ||
+        !DATE_ONLY_RE.test(si.lastUpdated) ||
+        si.lastUpdated > stateUpdatedAt.slice(0, 10))
+    ) {
       return false;
     }
     if (!Array.isArray(si.entries) || si.entries.length > MAX_ENTRIES) return false;
@@ -484,12 +499,13 @@ export function mutateSyntacticIndex(
     let nextSi = current;
     try {
       for (const seed of SAMPLE_GLOSSARY_SEEDS) {
+        // Plan Rule 5: every human-clicked Desk write records actor "person" and actorId "person".
         const applied = applyOperation(nextSi, {
           kind: 'capture',
           opId: id(),
           now,
-          actor: seed.status === 'tentative' ? 'agent' : 'person',
-          actorId: seed.status === 'tentative' ? 'sample-seed' : 'person',
+          actor: 'person',
+          actorId: 'person',
           term: seed.term,
           category: seed.category,
           definition: seed.definition,

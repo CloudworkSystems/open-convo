@@ -15,6 +15,7 @@ import {
   SI_UNDO_BLOCKED_MESSAGE,
   SI_WORKSPACE_MAX_BYTES,
   SI_WORKSPACE_SIZE_REFUSAL_MESSAGE,
+  utf8JsonBytes,
 } from '../../src/domain/syntactic-index';
 import type { DeskState } from '../../src/domain/types';
 import { validateState } from '../../src/domain/validation';
@@ -135,11 +136,16 @@ test('full glossary lifecycle: sample load, confirm tentative, 550-char definiti
   const options = clock();
   let state = createDemoState();
 
-  // Load invented sample glossary (includes 4 active + 1 tentative FOH).
+  // Load invented sample glossary (includes 4 active + 1 tentative FOH, all attributed to person per Rule 5).
   state = applyCommand(state, { type: 'si-load-sample' }, options);
   assert.equal(state.syntacticIndex?.entries.length, 5);
   const foh = state.syntacticIndex?.entries.find((entry) => entry.normalizedTerm === 'foh');
   assert.equal(foh?.status, 'tentative');
+  assert.equal(foh?.updatedBy, 'person');
+  for (const logRecord of state.syntacticIndex!.log) {
+    assert.equal(logRecord.actor, 'person');
+    assert.equal(logRecord.actorId, 'person');
+  }
   assert.equal(validateState(state).valid, true);
 
   // Confirm tentative entry.
@@ -288,7 +294,8 @@ test('full glossary lifecycle: sample load, confirm tentative, 550-char definiti
 test('whole-workspace 1 MiB limit refuses glossary writes on revision-0 schema-1 workspaces without mutating prior state', () => {
   const options = clock();
   const state = revisionZeroState();
-  // Fill notes close to 1 MiB so one glossary write crosses SI_WORKSPACE_MAX_BYTES.
+  // Fill notes strictly under 1 MiB so the pre-edit workspace is valid and < 1 MiB,
+  // while one glossary write crosses SI_WORKSPACE_MAX_BYTES.
   const goalId = state.goals[0].id;
   const filler = 'x'.repeat(50_000);
   for (let i = 0; i < 20; i += 1) {
@@ -299,12 +306,19 @@ test('whole-workspace 1 MiB limit refuses glossary writes on revision-0 schema-1
       createdAt: state.updatedAt,
     });
   }
+  const remaining = SI_WORKSPACE_MAX_BYTES - utf8JsonBytes(state) - 220;
+  assert.ok(remaining > 0);
   state.notes.push({
     id: '33333333-3333-4333-8333-000000000099',
     goalId,
-    body: 'y'.repeat(47_500),
+    body: 'y'.repeat(remaining),
     createdAt: state.updatedAt,
   });
+  const preEditBytes = utf8JsonBytes(state);
+  assert.ok(
+    preEditBytes < SI_WORKSPACE_MAX_BYTES,
+    `Pre-edit fixture must be under 1 MiB, got ${preEditBytes}`,
+  );
   assert.equal(validateState(state).valid, true);
   assert.equal(state.revision, 0);
 
@@ -326,7 +340,7 @@ test('whole-workspace 1 MiB limit refuses glossary writes on revision-0 schema-1
   assert.equal(state.revision, 0);
 });
 
-test('validateState refuses tampered syntacticIndex or secret-bearing syntacticIndexDrafts', () => {
+test('validateState refuses tampered syntacticIndex, corrupt undo logs, future dates, or secret-bearing drafts', () => {
   const options = clock();
   const base = applyCommand(createDemoState(), { type: 'si-load-sample' }, options);
   assert.equal(validateState(base).valid, true);
@@ -334,6 +348,16 @@ test('validateState refuses tampered syntacticIndex or secret-bearing syntacticI
   const badNorm = structuredClone(base);
   badNorm.syntacticIndex!.entries[0].normalizedTerm = 'wrong';
   assert.equal(validateState(badNorm).valid, false);
+
+  // F4: capture record with after: null must fail load validation.
+  const badCaptureLog = structuredClone(base);
+  badCaptureLog.syntacticIndex!.log[0].after = null;
+  assert.equal(validateState(badCaptureLog).valid, false);
+
+  // F4: lastUpdated in the future relative to workspace updatedAt must fail load validation.
+  const futureDate = structuredClone(base);
+  futureDate.syntacticIndex!.lastUpdated = '2099-01-01';
+  assert.equal(validateState(futureDate).valid, false);
 
   const secretDraft = structuredClone(base);
   secretDraft.syntacticIndexDrafts = {
