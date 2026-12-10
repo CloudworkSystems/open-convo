@@ -538,7 +538,8 @@ function ReactFlowCanvasInner(props: ReactFlowCanvasProps) {
       panOnDrag={!spaceHeld}
       zoomOnScroll={false}
       zoomOnDoubleClick={false}
-      zoomOnPinch={true}
+      zoomOnPinch={false}
+      zoomActivationKeyCode={null}
       nodesConnectable={false}
       nodesFocusable={false}
       elementsSelectable={true}

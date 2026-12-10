@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import type { DeskState } from '../domain/types';
 import { useDeskRuntime, type TemporaryCanvas } from '../app/runtime';
 import { emptyCanvasLayout, shapeBounds, zoomCanvasView, type CanvasLayoutRecord, type CanvasNodeLayout, type CanvasNodeShape, type CanvasView } from '../domain/canvas-layout';
@@ -79,6 +79,17 @@ interface ActiveDragSession {
   initial: CanvasNodeLayout;
   moved: boolean;
   previousTemporary?: TemporaryCanvas;
+}
+
+class CanvasErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  override render() {
+    if (this.state.failed) {
+      return <p className="canvas-empty muted" role="alert">Canvas view could not be loaded. Reload to try again.</p>;
+    }
+    return this.props.children;
+  }
 }
 
 function CanvasStaticPreview({
@@ -504,44 +515,46 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
     <div ref={viewport} className={`canvas-map${spaceHeld ? ' canvas-hand' : ''}`} tabIndex={0} aria-label="Canvas viewport" aria-describedby="canvas-shortcuts"
       onPointerDownCapture={(event) => { if (spaceRef.current && event.button === 0) begin(event, 'pan'); }}
       onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)} onLostPointerCapture={() => { if (gesture.current) cancelGesture(); }}>
-      <Suspense fallback={
-        <CanvasStaticPreview
-          scene={scene}
-          selectedNodeId={selectedNodeId}
-          onSelectNode={setSelectedNodeId}
-          onOpenNode={openNode}
-          onOpenMenu={openMenu}
-          onNodeKey={nodeKey}
-        />
-      }>
-        <LazyReactFlowCanvas
-          scene={scene}
-          folderIcons={folderIcons}
-          view={view}
-          onViewChange={updateView}
-          spaceHeld={spaceHeld}
-          ready={ready}
-          pending={pending}
-          selectedNodeId={selectedNodeId}
-          onSelectNode={setSelectedNodeId}
-          onOpenNode={openNode}
-          onRenameNode={renameNode}
-          canRenameDomain={Boolean(onDomainRenameRequest)}
-          canRenameSession={Boolean(onSessionRenameRequest)}
-          onOpenMenu={openMenu}
-          onNodeKey={nodeKey}
-          onChangeNode={(id, change, save) => changeNode(id, change, save)}
-          onDragStart={handleNodeDragStart}
-          onDragMove={handleNodeDragMove}
-          onDragStop={handleNodeDragStop}
-          onBeginResize={(event, node) => begin(event, 'resize', node)}
-          onMoveResize={move}
-          onEndResize={end}
-          onCloseMenu={() => setMenu(null)}
-          suppressClickRef={suppressClick}
-          dragCancelledRef={dragCancelled}
-        />
-      </Suspense>
+      <CanvasErrorBoundary>
+        <Suspense fallback={
+          <CanvasStaticPreview
+            scene={scene}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={setSelectedNodeId}
+            onOpenNode={openNode}
+            onOpenMenu={openMenu}
+            onNodeKey={nodeKey}
+          />
+        }>
+          <LazyReactFlowCanvas
+            scene={scene}
+            folderIcons={folderIcons}
+            view={view}
+            onViewChange={updateView}
+            spaceHeld={spaceHeld}
+            ready={ready}
+            pending={pending}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={setSelectedNodeId}
+            onOpenNode={openNode}
+            onRenameNode={renameNode}
+            canRenameDomain={Boolean(onDomainRenameRequest)}
+            canRenameSession={Boolean(onSessionRenameRequest)}
+            onOpenMenu={openMenu}
+            onNodeKey={nodeKey}
+            onChangeNode={(id, change, save) => changeNode(id, change, save)}
+            onDragStart={handleNodeDragStart}
+            onDragMove={handleNodeDragMove}
+            onDragStop={handleNodeDragStop}
+            onBeginResize={(event, node) => begin(event, 'resize', node)}
+            onMoveResize={move}
+            onEndResize={end}
+            onCloseMenu={() => setMenu(null)}
+            suppressClickRef={suppressClick}
+            dragCancelledRef={dragCancelled}
+          />
+        </Suspense>
+      </CanvasErrorBoundary>
       {!scene.nodes.length && <p className="canvas-empty muted">Create a folder or session in Navigator to begin a map.</p>}
     </div>
     <div className="canvas-footer"><span id="canvas-shortcuts">Click to select · Double-click or Enter to open · ⌘ / Ctrl + scroll to zoom · Hold Space and drag to pan · Right-click an item for options</span>{warning && visit.temporary && <button type="button" className="canvas-reload" onClick={() => window.location.reload()}>Reload saved layout</button>}<span className="canvas-save-status" role="status">{warning ?? (editing ? 'Editing Canvas layout…' : pending ? 'Saving Canvas layout…' : ready ? layout.revision > 0 ? runtime.mode === 'native-proof' ? 'Canvas layout kept for this visit' : 'Canvas layout saved in this browser' : 'Canvas layout ready' : 'Loading Canvas layout…')}</span></div>

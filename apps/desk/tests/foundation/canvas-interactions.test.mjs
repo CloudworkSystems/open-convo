@@ -211,6 +211,8 @@ test('Canvas pointer zoom, Space panning, fullscreen, Escape cancellation and tr
     await page.getByRole('button', { name: 'Zoom in', exact: true }).click(); await expect(page.getByLabel('Canvas zoom', { exact: true })).toHaveText('120%');
     const viewBefore = await transform.evaluate((el) => getComputedStyle(el).transform); const bounds = await viewport.boundingBox(); await page.mouse.move(bounds.x + bounds.width - 60, bounds.y + 120);
     await page.keyboard.down('Control'); await page.mouse.wheel(0, -90); await page.keyboard.up('Control'); await expect.poll(() => transform.evaluate((el) => getComputedStyle(el).transform)).not.toBe(viewBefore);
+    // Ctrl+wheel must use Desk's smooth exponential scale (~144%), never macOS 10x pinch amplification.
+    await expect(page.getByLabel('Canvas zoom', { exact: true })).toHaveText('144%');
     await viewport.focus(); await page.keyboard.down('Space'); await expect(viewport).toHaveClass(/canvas-hand/); const panBefore = await transform.evaluate((el) => getComputedStyle(el).transform);
     await page.mouse.down(); await page.mouse.move(bounds.x + bounds.width - 20, bounds.y + 160); await page.mouse.up(); await page.keyboard.up('Space'); assert.notEqual(await transform.evaluate((el) => getComputedStyle(el).transform), panBefore);
     await page.getByRole('button', { name: 'Fit', exact: true }).click(); const initial = await geometry(item); await drag(page, button, 35, 20, true); assert.deepEqual(await geometry(item), initial); await expect(page.locator('[data-preview-refresh-hold="canvas-layout"]')).toHaveCount(0);
