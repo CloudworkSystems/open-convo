@@ -1,6 +1,6 @@
 # Cloudwork Canvas & Cloudwork Atlas: Neutral Scene Contract and Viewer Plan
 
-Status: Draft (December 9, 2026): proposed for owner review and merge on the owner's quoted yes (with owner choices D1–D4 recorded December 9, 2026); not yet merged or started.
+Status: In progress (December 10, 2026): plan merged (#366, with owner choices D1–D4 recorded December 9, 2026); PR 1 (neutral CanvasScene/AtlasScene contracts, packages/atlas-index extractAtlasGraph helper, and Canvas SVG refactor) in review.
 
 Written December 9, 2026, after read-only MIT license scouting of `https://github.com/xyflow/xyflow` (commit `510a0c407862637b4ee4e8c43ef17174e770fce0`) and `https://github.com/jacomyal/sigma.js` (commit `fe51921feb6ea2f601b18364e004295ec5b3af9a`) plus an isolated local verification spike in `apps/desk`.
 **Builder:** a Desk building session (`cloudwork-agents[bot]` through `packages/push-gate`), starting code pull requests only after this plan merges on the owner's quoted yes, active `apps/desk` claims clear, and [PLAN.md](../../PLAN.md) build order permits (see "Pull Requests, In Order").

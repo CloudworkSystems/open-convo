@@ -77,6 +77,7 @@ chats only). Scope:
 
 - The Claude Code adapter (started; see Now).
 - Then a thin Canvas/Atlas/Navigator knowledge view.
+  - **Cloudwork Canvas & Cloudwork Atlas (neutral scene contract and viewers):** Plan merged (#366, December 10, 2026; [docs/plans/cloudwork-canvas-atlas-scene.md](docs/plans/cloudwork-canvas-atlas-scene.md)) with owner choices D1–D4. PR 1 (in review): adds zero-dependency `CanvasScene` and `AtlasScene` builders in `apps/desk/src/domain/`, adds backwards-compatible `extractAtlasGraph` in `packages/atlas-index`, and refactors the existing SVG `Canvas` view onto `CanvasScene` with zero new dependencies.
 - Engine join, slices 1 and 2: built. True Convo Test starts the engine's
   read-only helper, shows the "Engine:" line and the read-only Runs screen
   (#335, #337, #343, #344, #345); the real app is unchanged. The owner's

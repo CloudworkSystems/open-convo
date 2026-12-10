@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { FolderIcon } from '../ui/FolderIcon';
 import type { DeskState } from '../domain/types';
-import { withSideChatsNested } from '../domain/side-chat';
 import { useDeskRuntime, type TemporaryCanvas } from '../app/runtime';
 import { canvasConnectorPath, emptyCanvasLayout, nodeAnchor, roundedNodePath, shapeBounds, zoomCanvasView, type CanvasLayoutRecord, type CanvasNodeLayout, type CanvasNodeShape, type CanvasView } from '../domain/canvas-layout';
+import { buildNeutralCanvasScene, type CanvasNodeKind, type CanvasSceneNode } from '../domain/canvas-scene';
 
 interface ViewProps {
   state: DeskState;
@@ -14,63 +14,50 @@ interface ViewProps {
   onSessionRenameRequest?: (id: string, origin: HTMLElement) => void;
 }
 
-type CanvasNodeKind = 'domain' | 'session' | 'work' | 'note' | 'next-step';
+type DeskCanvasNodeKind = 'domain' | 'session' | 'work' | 'note' | 'next-step';
 interface CanvasNode extends CanvasNodeLayout {
   id: string;
   recordId: string;
-  kind: CanvasNodeKind;
+  kind: DeskCanvasNodeKind;
   title: string;
   status?: string;
 }
 interface CanvasLink { source: string; target: string; kind: 'inside' | 'belongs-to' | 'side-chat-of' }
 
-/** Sessions of one folder in list order, each side chat with the canvas node of its parent when that parent is listed too. */
-function canvasSessions(sessions: DeskState['sessions']) {
-  return withSideChatsNested(sessions).map(({ session, depth }) => ({
-    session, parent: depth > 0 && session.sideOf ? `session:${session.sideOf.sessionId}` : undefined,
-  }));
-}
-
-/** A view of saved records, with no inferred relationships or new stored identities. */
+/** A view of saved records, projected from the neutral CanvasScene without inferring relationships. */
 export function buildCanvasScene(state: DeskState, layout = emptyCanvasLayout()): { nodes: CanvasNode[]; links: CanvasLink[]; width: number; height: number } {
-  const nodes: CanvasNode[] = [];
-  const links: CanvasLink[] = [];
-  const defaults = { height: 96, shape: 'rectangle' as const, positionLocked: false, shapeLocked: false };
-  let nextY = 20;
-  for (const domain of state.goals) {
-    const domainNode = { ...defaults, id: `domain:${domain.id}`, recordId: domain.id, kind: 'domain' as const, title: domain.title, x: 90, y: nextY, width: 250 };
-    nodes.push(domainNode);
-    const records = [
-      ...(domain.nextStep ? [{ id: `next-step:${domain.id}`, recordId: domain.id, kind: 'next-step' as const, title: domain.nextStep }] : []),
-      ...canvasSessions(state.sessions.filter((session) => session.goalId === domain.id)).map(({ session, parent }) => ({ id: `session:${session.id}`, recordId: session.id, kind: 'session' as const, title: session.title, parent })),
-      ...state.workItems.filter((item) => item.goalId === domain.id).map((item) => ({ id: `work:${item.id}`, recordId: item.id, kind: 'work' as const, title: item.title, status: item.status })),
-      ...state.notes.filter((note) => note.goalId === domain.id).map((note) => ({ id: `note:${note.id}`, recordId: note.id, kind: 'note' as const, title: note.body })),
-    ];
-    for (const { parent, ...record } of records as (typeof records[number] & { parent?: string })[]) {
-      nodes.push({ ...defaults, ...record, x: parent ? 500 : 440, y: nextY, width: parent ? 265 : 325 });
-      // A side chat hangs from the conversation it is about, not the folder.
-      links.push(parent ? { source: parent, target: record.id, kind: 'side-chat-of' } : { source: domainNode.id, target: record.id, kind: 'belongs-to' });
-      nextY += 116;
-    }
-    nextY += records.length ? 24 : 120;
-  }
-  for (const domain of state.goals) {
-    if (domain.parentId && state.goals.some((parent) => parent.id === domain.parentId)) {
-      links.push({ source: `domain:${domain.parentId}`, target: `domain:${domain.id}`, kind: 'inside' });
-    }
-  }
-  for (const { session, parent } of canvasSessions(state.sessions.filter((item) => item.goalId === null))) {
-    nodes.push({ ...defaults, id: `session:${session.id}`, recordId: session.id, kind: 'session', title: session.title, status: 'ungrouped', x: parent ? 500 : 440, y: nextY, width: parent ? 265 : 325 });
-    if (parent) links.push({ source: parent, target: `session:${session.id}`, kind: 'side-chat-of' });
-    nextY += 116;
-  }
-  const placed = nodes.map((node) => ({ ...node, ...layout.nodes[node.id] }));
-  return { nodes: placed, links, width: Math.max(840, ...placed.map((node) => node.x + node.width + 40)), height: Math.max(240, ...placed.map((node) => node.y + node.height + 40)) };
+  const scene = buildNeutralCanvasScene(state, layout);
+  const nodes: CanvasNode[] = scene.nodes
+    .filter((node): node is CanvasSceneNode & { kind: DeskCanvasNodeKind } =>
+      node.kind === 'domain' || node.kind === 'session' || node.kind === 'work' || node.kind === 'note' || node.kind === 'next-step')
+    .map((node) => ({
+      ...node.geometry,
+      id: node.id,
+      recordId: node.recordId,
+      kind: node.kind,
+      title: node.title,
+      ...(node.status !== undefined ? { status: node.status } : {}),
+    }));
+  const links: CanvasLink[] = scene.edges
+    .filter((edge): edge is typeof edge & { kind: CanvasLink['kind'] } =>
+      edge.kind === 'inside' || edge.kind === 'belongs-to' || edge.kind === 'side-chat-of')
+    .map(({ source, target, kind }) => ({ source, target, kind }));
+  return { nodes, links, width: scene.bounds.width, height: scene.bounds.height };
 }
 
-const nodeLabels: Record<CanvasNodeKind, string> = { domain: 'Folder', session: 'Session', work: 'Work', note: 'Note / idea', 'next-step': 'Next step' };
+const nodeLabels: Record<CanvasNodeKind, string> = {
+  domain: 'Folder',
+  session: 'Session',
+  work: 'Work',
+  note: 'Note / idea',
+  'next-step': 'Next step',
+  room: 'Room',
+  plan: 'Plan',
+  task: 'Task',
+  repo: 'Repository',
+};
 const shapes: CanvasNodeShape[] = ['rectangle', 'square', 'circle', 'triangle'];
-const nodeLayout = ({ x, y, width, height, shape, positionLocked, shapeLocked }: CanvasNode): CanvasNodeLayout => ({ x, y, width, height, shape, positionLocked, shapeLocked });
+const nodeLayout = (node: CanvasSceneNode): CanvasNodeLayout => ({ ...node.geometry });
 const bounded = (value: number) => Math.max(0, Math.min(20_000, value));
 interface CanvasMenu { id: string; x: number; y: number; origin: HTMLElement }
 interface CanvasGesture {
@@ -120,7 +107,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
   const menuRef = useRef<HTMLDivElement>(null);
   const gesture = useRef<CanvasGesture | null>(null);
   const suppressClick = useRef(false);
-  const scene = useMemo(() => buildCanvasScene(state, layout), [state, layout]);
+  const scene = useMemo(() => buildNeutralCanvasScene(state, layout), [state, layout]);
   const points = new Map(scene.nodes.map((node) => [node.id, node]));
   const menuNode = menu && points.get(menu.id);
 
@@ -210,7 +197,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
 
   const showLayout = (next: CanvasLayoutRecord) => { layoutRef.current = next; setLayout(next); };
   const changeNode = (id: string, change: Partial<CanvasNodeLayout>, save = true) => {
-    const node = buildCanvasScene(state, layoutRef.current).nodes.find((item) => item.id === id);
+    const node = buildNeutralCanvasScene(state, layoutRef.current).nodes.find((item) => item.id === id);
     if (!node || !readyRef.current || pendingRef.current) return;
     const next = { ...layoutRef.current, nodes: { ...layoutRef.current.nodes, [id]: { ...nodeLayout(node), ...change } } };
     showLayout(next);
@@ -268,20 +255,20 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
     try { await section.current?.requestFullscreen?.(); } catch { /* Full-window fallback remains active. */ }
     viewport.current?.focus();
   };
-  const openMenu = (node: CanvasNode, origin: HTMLElement, clientX?: number, clientY?: number) => {
+  const openMenu = (node: CanvasSceneNode, origin: HTMLElement, clientX?: number, clientY?: number) => {
     const bounds = origin.getBoundingClientRect();
     setMenu({ id: node.id, origin, x: Math.max(8, Math.min(clientX ?? bounds.left + 12, window.innerWidth - 240)), y: Math.max(8, Math.min(clientY ?? bounds.top + 12, window.innerHeight - 355)) });
   };
   const closeMenu = (restore = true) => { if (restore) menu?.origin.focus(); setMenu(null); };
-  const openNode = (node: CanvasNode) => {
+  const openNode = (node: CanvasSceneNode) => {
     closeMenu(false);
     if (node.kind === 'domain') onDomain(node.recordId);
     else if (node.kind === 'session') onSession(node.recordId);
   };
-  const begin = (event: ReactPointerEvent<HTMLElement>, kind: CanvasGesture['kind'], node?: CanvasNode) => {
+  const begin = (event: ReactPointerEvent<HTMLElement>, kind: CanvasGesture['kind'], node?: CanvasSceneNode) => {
     if (event.button !== 0 || (kind !== 'pan' && (!readyRef.current || !!pendingRef.current))) return;
     if (spaceRef.current) kind = 'pan';
-    if (kind === 'resize' && node?.shapeLocked) return;
+    if (kind === 'resize' && node?.geometry.shapeLocked) return;
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.focus();
@@ -334,17 +321,17 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
       persist(layoutRef.current);
     }
   };
-  const nodeKey = (event: KeyboardEvent<HTMLElement>, node: CanvasNode) => {
+  const nodeKey = (event: KeyboardEvent<HTMLElement>, node: CanvasSceneNode) => {
     if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
       event.preventDefault(); event.stopPropagation(); openMenu(node, event.currentTarget); return;
     }
-    if (event.altKey || event.ctrlKey || event.metaKey || spaceRef.current || node.positionLocked || !readyRef.current) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || spaceRef.current || node.geometry.positionLocked || !readyRef.current) return;
     const directions: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     const direction = directions[event.key];
     if (!direction) return;
     event.preventDefault(); event.stopPropagation();
     const step = event.shiftKey ? 32 : 12;
-    changeNode(node.id, { x: bounded(node.x + direction[0] * step), y: bounded(node.y + direction[1] * step) });
+    changeNode(node.id, { x: bounded(node.geometry.x + direction[0] * step), y: bounded(node.geometry.y + direction[1] * step) });
   };
   const viewportKey = (event: KeyboardEvent<HTMLElement>) => {
     if (expanded && !menu && event.key === 'Tab') {
@@ -380,7 +367,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
         <button type="button" aria-label="Zoom in" title="Zoom in (⌘ / Ctrl +)" onClick={() => zoom(viewRef.current.scale * 1.2)} disabled={view.scale >= 3}>+</button>
         <button type="button" className="canvas-fit" onClick={() => {
           const bounds = viewport.current?.getBoundingClientRect();
-          const scale = Math.max(.25, Math.min(1, ((bounds?.width ?? 800) - 40) / scene.width, ((bounds?.height ?? 500) - 40) / scene.height));
+          const scale = Math.max(.25, Math.min(1, ((bounds?.width ?? 800) - 40) / scene.bounds.width, ((bounds?.height ?? 500) - 40) / scene.bounds.height));
           updateView({ x: 20, y: 20, scale });
         }}>Fit</button>
       </div>
@@ -393,17 +380,18 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
       onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)} onLostPointerCapture={() => { if (gesture.current) cancelGesture(); }}>
       <svg width="100%" height="100%" role="group" aria-label="Recorded workspace relationships">
         <g transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}>
-          <g className="canvas-links">{scene.links.map((link) => <path key={`${link.source}-${link.target}`} data-source={link.source} data-target={link.target} data-link-kind={link.kind} d={canvasConnectorPath(points.get(link.source)!, points.get(link.target)!)} />)}</g>
+          <g className="canvas-links">{scene.edges.map((edge) => <path key={edge.id} data-source={edge.source} data-target={edge.target} data-link-kind={edge.kind} d={canvasConnectorPath(points.get(edge.source)!.geometry, points.get(edge.target)!.geometry)} />)}</g>
           {scene.nodes.map((node) => {
-            const rounded = node.shape === 'square' || node.shape === 'triangle';
+            const geo = node.geometry;
+            const rounded = geo.shape === 'square' || geo.shape === 'triangle';
             const clipId = `canvas-clip-${node.id.replace(':', '-')}`;
-            const resizeAnchor = nodeAnchor(node, { x: node.x + node.width, y: node.y + node.height });
-            const content = <><span className="canvas-node-kind">{node.kind === 'domain' && <FolderIcon name={state.goals.find((folder) => folder.id === node.recordId)?.icon} size={13} />}{nodeLabels[node.kind]}{node.status && <span className="canvas-node-status">{node.status}</span>}{(node.positionLocked || node.shapeLocked) && <span className="canvas-lock-indicator" aria-label={`${node.positionLocked ? 'Position locked' : ''}${node.positionLocked && node.shapeLocked ? ', ' : ''}${node.shapeLocked ? 'Shape locked' : ''}`} role="img"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg></span>}</span><span className="canvas-node-title">{node.title}</span></>;
+            const resizeAnchor = nodeAnchor(geo, { x: geo.x + geo.width, y: geo.y + geo.height });
+            const content = <><span className="canvas-node-kind">{node.kind === 'domain' && <FolderIcon name={state.goals.find((folder) => folder.id === node.recordId)?.icon} size={13} />}{nodeLabels[node.kind]}{node.status && <span className="canvas-node-status">{node.status}</span>}{(geo.positionLocked || geo.shapeLocked) && <span className="canvas-lock-indicator" aria-label={`${geo.positionLocked ? 'Position locked' : ''}${geo.positionLocked && geo.shapeLocked ? ', ' : ''}${geo.shapeLocked ? 'Shape locked' : ''}`} role="img"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg></span>}</span><span className="canvas-node-title">{node.title}</span></>;
             const current = selectedNodeId === node.id;
             const shared = {
-              className: `canvas-node ${node.kind}-node canvas-shape-${node.shape}${current ? ' current' : ''}`,
+              className: `canvas-node ${node.kind}-node canvas-shape-${geo.shape}${current ? ' current' : ''}`,
               style: { clipPath: rounded ? `url(#${clipId})` : undefined,
-                padding: node.shape === 'triangle' ? `${node.height * .4}px ${node.width * .29}px ${node.height * .08}px` : undefined },
+                padding: geo.shape === 'triangle' ? `${geo.height * .4}px ${geo.width * .29}px ${geo.height * .08}px` : undefined },
               title: `${node.title}\n${node.kind === 'domain' || node.kind === 'session' ? 'Click to select; double-click or Enter to open. ' : ''}Right-click for options; arrow keys move`,
               onContextMenu: (event: MouseEvent<HTMLElement>) => { event.preventDefault(); event.stopPropagation(); openMenu(node, event.currentTarget, event.clientX, event.clientY); },
               onKeyDown: (event: KeyboardEvent<HTMLElement>) => nodeKey(event, node),
@@ -412,12 +400,12 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
               onPointerUp: (event: ReactPointerEvent<HTMLElement>) => end(event),
               onPointerCancel: (event: ReactPointerEvent<HTMLElement>) => end(event, true),
             };
-            return <g key={node.id} className={`canvas-item${current ? ' current' : ''}`} data-node-id={node.id} data-shape={node.shape} data-position-locked={node.positionLocked} data-shape-locked={node.shapeLocked}>
-              {rounded && <defs><clipPath id={clipId} clipPathUnits="objectBoundingBox"><path d={roundedNodePath({ ...node, x: 0, y: 0, width: 1, height: 1 })} /></clipPath></defs>}
-              {node.shape === 'circle' ? <circle className={`canvas-node-outline ${node.kind}-outline`} cx={node.x + node.width / 2} cy={node.y + node.height / 2} r={node.width / 2} />
-                : rounded ? <path className={`canvas-node-outline ${node.kind}-outline`} d={roundedNodePath(node)} />
-                : <rect className={`canvas-node-outline ${node.kind}-outline`} x={node.x} y={node.y} width={node.width} height={node.height} />}
-              <foreignObject x={node.x} y={node.y} width={node.width} height={node.height} data-node-id={node.id} data-record-id={node.recordId} data-node-kind={node.kind}>
+            return <g key={node.id} className={`canvas-item${current ? ' current' : ''}`} data-node-id={node.id} data-shape={geo.shape} data-position-locked={geo.positionLocked} data-shape-locked={geo.shapeLocked}>
+              {rounded && <defs><clipPath id={clipId} clipPathUnits="objectBoundingBox"><path d={roundedNodePath({ ...geo, x: 0, y: 0, width: 1, height: 1 })} /></clipPath></defs>}
+              {geo.shape === 'circle' ? <circle className={`canvas-node-outline ${node.kind}-outline`} cx={geo.x + geo.width / 2} cy={geo.y + geo.height / 2} r={geo.width / 2} />
+                : rounded ? <path className={`canvas-node-outline ${node.kind}-outline`} d={roundedNodePath(geo)} />
+                : <rect className={`canvas-node-outline ${node.kind}-outline`} x={geo.x} y={geo.y} width={geo.width} height={geo.height} />}
+              <foreignObject x={geo.x} y={geo.y} width={geo.width} height={geo.height} data-node-id={node.id} data-record-id={node.recordId} data-node-kind={node.kind}>
                 {node.kind === 'domain' || node.kind === 'session'
                   ? <button {...shared} type="button" aria-label={`Open ${node.kind === 'domain' ? 'folder' : 'session'} ${node.title}`} aria-current={current ? 'true' : undefined} aria-describedby="canvas-shortcuts" onClick={(event) => {
                       // A drag's click may be followed by dblclick in the same
@@ -428,7 +416,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
                     }} onDoubleClick={() => { if (!suppressClick.current) openNode(node); }}>{content}</button>
                   : <article {...shared} tabIndex={0} aria-label={`${nodeLabels[node.kind]}: ${node.title}`}>{content}</article>}
               </foreignObject>
-              {!node.shapeLocked && <foreignObject className="canvas-resize-object" x={resizeAnchor.x - 12} y={resizeAnchor.y - 12} width="22" height="22">
+              {!geo.shapeLocked && <foreignObject className="canvas-resize-object" x={resizeAnchor.x - 12} y={resizeAnchor.y - 12} width="22" height="22">
                 <button type="button" className="canvas-resize" aria-label={`Resize ${nodeLabels[node.kind].toLowerCase()} ${node.title}`} title="Drag to resize; arrow keys resize" disabled={!ready || !!pending}
                   onPointerDown={(event) => begin(event, 'resize', node)} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
                   onKeyDown={(event) => {
@@ -437,8 +425,8 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
                     const dh = event.key === 'ArrowDown' ? amount : event.key === 'ArrowUp' ? -amount : 0;
                     if (!dw && !dh) return;
                     event.preventDefault(); event.stopPropagation();
-                    const equal = node.shape === 'square' || node.shape === 'circle';
-                    changeNode(node.id, shapeBounds(node.shape, node.width + (equal ? dw || dh : dw), node.height + (equal ? dw || dh : dh)));
+                    const equal = geo.shape === 'square' || geo.shape === 'circle';
+                    changeNode(node.id, shapeBounds(geo.shape, geo.width + (equal ? dw || dh : dw), geo.height + (equal ? dw || dh : dh)));
                   }}><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 12 12 4M8 12l4-4" fill="none" stroke="currentColor" strokeWidth="1.5" /></svg></button>
               </foreignObject>}
             </g>;
@@ -455,11 +443,11 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
         closeMenu(false);
         if (kind === 'domain') onDomainRenameRequest?.(id, origin); else onSessionRenameRequest?.(id, origin);
       }}>Rename…</button>}
-      <button type="button" role="menuitemcheckbox" aria-checked={menuNode.positionLocked} disabled={!ready || !!pending} onClick={() => { changeNode(menuNode.id, { positionLocked: !menuNode.positionLocked }); closeMenu(); }}>{menuNode.positionLocked ? 'Unlock position' : 'Lock position'}</button>
-      <button type="button" role="menuitemcheckbox" aria-checked={menuNode.shapeLocked} disabled={!ready || !!pending} onClick={() => { changeNode(menuNode.id, { shapeLocked: !menuNode.shapeLocked }); closeMenu(); }}>{menuNode.shapeLocked ? 'Unlock shape' : 'Lock shape'}</button>
+      <button type="button" role="menuitemcheckbox" aria-checked={menuNode.geometry.positionLocked} disabled={!ready || !!pending} onClick={() => { changeNode(menuNode.id, { positionLocked: !menuNode.geometry.positionLocked }); closeMenu(); }}>{menuNode.geometry.positionLocked ? 'Unlock position' : 'Lock position'}</button>
+      <button type="button" role="menuitemcheckbox" aria-checked={menuNode.geometry.shapeLocked} disabled={!ready || !!pending} onClick={() => { changeNode(menuNode.id, { shapeLocked: !menuNode.geometry.shapeLocked }); closeMenu(); }}>{menuNode.geometry.shapeLocked ? 'Unlock shape' : 'Lock shape'}</button>
       <div className="canvas-menu-label">Shape</div>
-      {shapes.map((shape) => <button key={shape} type="button" role="menuitemradio" aria-checked={menuNode.shape === shape} disabled={!ready || !!pending || menuNode.shapeLocked} onClick={() => {
-        changeNode(menuNode.id, { shape, ...shapeBounds(shape, menuNode.width, menuNode.height) }); closeMenu();
+      {shapes.map((shape) => <button key={shape} type="button" role="menuitemradio" aria-checked={menuNode.geometry.shape === shape} disabled={!ready || !!pending || menuNode.geometry.shapeLocked} onClick={() => {
+        changeNode(menuNode.id, { shape, ...shapeBounds(shape, menuNode.geometry.width, menuNode.geometry.height) }); closeMenu();
       }}>{shape[0].toUpperCase() + shape.slice(1)}</button>)}
     </div>}
   </section>;
