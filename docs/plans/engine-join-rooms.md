@@ -25,9 +25,9 @@ single-counted retried turns, `reply-too-long` refusal without truncation,
 subthread opener-only folder inheritance, and log-preserving `"build this"`
 refusal; Phase A3: cumulative `engine-helper` Contract v4 with all 16 `rooms.*`
 operations, Seatbelt `protectedDirs` inclusion of `--rooms-dir`, dynamic 1 MiB
-page trimming, Test-mode `rooms.importLegacy` hard refusal, and 49 pinned shared
+page trimming, Test-mode `rooms.importLegacy` hard refusal, and 50 pinned shared
 vectors) are built, independently verified (`PASS`), and merged on CONVO-CORE
-`main` (`50677ea`). This plan brings the app and Desk half into OPEN-CONVO
+`main` (`b573342`). This plan brings the app and Desk half into OPEN-CONVO
 through the normal plan-before-code process.
 
 ## In Plain Words
@@ -57,17 +57,22 @@ project folder) runs directly in the app instead of the Terminal:
      Spotlight and Time Machine excluded, and denied inside Seatbelt
      `protectedDirs`) — no plaintext room transcripts on disk and no fenced
      worker can read the room safe directly.
-  2. **Every room seat enters through Slice 4's front door:** Each seat
-     (Claude, Gemini, Grok, Codex, Muse, Ollama) runs **strictly read-only**
+  2. **Every room seat enters through a strictly read-only front door:** Each
+     CLI seat (Claude, Gemini, Grok, Codex, Muse) runs **strictly read-only**
      inside macOS Seatbelt (`ParticipantSupervisor` + Slice 4 fenced launcher),
-     locked to its own attached folder (or the room's folder, or an isolated
-     empty read-only directory when folderless), with per-provider host
-     approvals and metered-spend consent.
+     locked to its own attached folder (pairwise disjoint from `room.folder`
+     and every other seat's private folder, or an isolated empty read-only
+     directory when folderless), with per-provider host approvals and
+     metered-spend consent. Local Ollama seats (`transport: "local-ollama"`)
+     run through OPEN-CONVO's existing toolless `OllamaClient`
+     (`127.0.0.1:11434`, zero filesystem/shell tools, zero internet).
   3. **Words are shown, never obeyed:** Other members' messages reach a seat as
      JSON-quoted data under their author's name. Only the owner adds or removes
-     seats, attaches folders, sets domains or nesting, or confirms or corrects
-     lead-opened subthreads — exclusively from **native AppKit controls**, never
-     from WebView JavaScript or agent replies.
+     seats, attaches folders, sets domains, nesting, or lead (chat mentions
+     never overwrite the lead), or confirms or corrects lead-opened subthreads
+     (unconfirmed subthreads refuse `rooms.say` until native confirmation) —
+     exclusively from **native AppKit controls**, never from WebView JavaScript
+     or agent replies.
   4. **No runaway loops or double billing:** Every owner message buys at most
      **3 agent turns** by default (configurable `1..5`, then halts until the
      owner speaks), every delivery records a crash-safe `"sent"` event with a
@@ -95,10 +100,14 @@ implementation:
    - Read and probe operations (`hello`, `rooms.list`, `rooms.get`,
      `rooms.resume` on a missing store) open strictly with `createIfMissing:
      false` (creating zero files or Keychain items). `rooms.create` initializes
-     `store.json` and the Keychain key **only** when `--rooms-dir` contains
-     neither `store.json` nor any `*.sealed` room files, still failing closed
-     with `rooms-locked` or `rooms-unreadable` if store files already exist
-     without a valid key.
+     `store.json` (with an AES-256-GCM `keyCheck` tag bound to `storeId`) and
+     the Keychain key **only** when `--rooms-dir` contains neither `store.json`
+     nor any `*.sealed` room files; whenever `store.json` already exists, the
+     loaded 32-byte key is authenticated against `keyCheck` (or an existing
+     sealed file) before any write, failing closed with `rooms-locked` and
+     leaving the directory untouched on a missing or wrong key. Every sealed
+     room write verifies `<= 32 MiB` before atomic replacement
+     (`payload-too-large` on overflow, preserving the last readable history).
    - `--rooms-dir` is protected from all fenced workers via Seatbelt
      `protectedDirs` (and refused as a `workDir` overlap in
      `fence.snapshots.create`), refused on broad roots, leaf symlinks,
@@ -157,44 +166,62 @@ network*)`) and macOS `sandbox-exec` forbids nested sandboxes. Therefore:
      proposal parsing / depth checks preserving only `opener.folder` and
      `opener.speaksFor`).
    - Returning a structured `deliveryPlan` (`deliveryRequestId` =
-     `room-<roomId>-<seq>-<seat>`, deterministic `<= 80`-char `jobId` =
-     `rm-<sha256(deliveryRequestId).slice(0,24)>`, `roomId`, `roomRevision`,
-     `messageSeq`, seat metadata, bounded read-only prompt text, and structured
-     Slice 4 `fencePlan` inputs with `writable: false`, seat/room folder
-     mounted strictly `read_only`, `needsIsolatedReadOnlyDir`, `network`,
-     `denySubprocessExec`, `requiresProviderHostApproval`, and
-     `requiresMeteredSpendConfirmation`).
+     `room-<roomId>-<seq>-<seat>`, 1-based `attempt`, deterministic `<= 80`-char
+     `jobId` unique to `(deliveryRequestId, attempt)` so Retry never collides
+     with an earlier launch's snapshot ID, `roomId`, `roomRevision`,
+     `messageSeq`, seat metadata, bounded read-only prompt text capped at 20
+     `readFirst` files / 60,000 cumulative `readFirst` chars / 256 KiB history
+     so replies stay safely within the 1 MiB wire budget, and structured Slice 4
+     `fencePlan` inputs with `transport: "fenced-cli" | "local-ollama"`,
+     `writable: false`, seat/room folder mounted strictly `read_only`,
+     `needsIsolatedReadOnlyDir`, `network`, `denySubprocessExec`,
+     `requiresProviderHostApproval`, and `requiresMeteredSpendConfirmation`).
 2. **The Mac app (`RoomTurnCoordinator` + Slice 4's `ParticipantSupervisor` and
    `FencedAgentProcessLaunch`) executes each seat turn:**
-   - Holds an in-memory **per-room turn serializer / floor lock**. If a new
-     `rooms.say`, `rooms.member.remove`, or `rooms.stop` arrives while a seat
-     turn is active, `RoomTurnCoordinator` stops the active worker process group
-     cleanly and settles its delivery to `"unknown"` before proceeding.
-   - **Folderless room support:** Because Slice 4's `FencedAgentLauncher`
-     requires a disjoint `readOnly` folder whenever `writable == false`,
+   - Holds an in-memory **per-room turn serializer / floor lock** with
+     validate-before-stop ordering: when an interrupting `rooms.say` arrives
+     while a seat turn is active, `RoomTurnCoordinator` **first validates**
+     preconditions without killing the active worker (rejecting `"build this"`
+     with `build-deferred-slice-6`, empty/oversized `body`, unconfirmed
+     subthread, and stale `expectedRevision` against the coordinator's current
+     known revision with `revision-conflict`). Only after pre-validation passes
+     does it stop the active worker process group cleanly, await
+     `rooms.delivery.record(status: "unknown")` (accounting for that single
+     coordinator-caused `expectedRevision + 1` bump while still refusing any
+     concurrent change from another window), and then submit `rooms.say`.
+     `rooms.stop` and native `rooms.member.remove` similarly stop the active
+     worker and settle its delivery to `"unknown"` before proceeding.
+   - **Folderless room & local Ollama support:** For `transport: "fenced-cli"`,
+     whenever `fencePlan.needsIsolatedReadOnlyDir == true`,
      `RoomTurnCoordinator` provisions an isolated empty read-only directory
-     (disjoint from scratch `workDir` and `--rooms-dir`) as `readOnly[0]`
-     whenever `fencePlan.needsIsolatedReadOnlyDir == true`.
-   - Before spawning a seat, verifies D5 provider host approval (for cloud
-     seats) and per-launch in-memory `MeteredRouteSpendConfirmation` (when
-     `requiresMeteredSpendConfirmation == true`) — or local-only `network:
-     "none"` for Ollama/simulated seats — and compiles/verifies Seatbelt SBPL
-     in Swift from the structured `fence.profile.plan` wire reply with
-     `--rooms-dir` included in `requiredProtectedStorePaths`.
+     (disjoint from scratch `workDir` and `--rooms-dir`) as `readOnly[0]`. For
+     `transport: "local-ollama"`, `RoomTurnCoordinator` dispatches the
+     helper-assembled read-only prompt through OPEN-CONVO's existing toolless
+     local `OllamaClient` (`127.0.0.1:11434`, zero filesystem/shell tools, zero
+     internet, no cloud host approval or metered-spend prompt).
+   - Before spawning a `fenced-cli` seat, verifies D5 provider host approval
+     (for cloud seats) and per-launch in-memory `MeteredRouteSpendConfirmation`
+     (when `requiresMeteredSpendConfirmation == true`) and compiles/verifies
+     Seatbelt SBPL in Swift from the structured `fence.profile.plan` wire reply
+     with `--rooms-dir` included in `requiredProtectedStorePaths`.
    - Calls `rooms.delivery.record(status: "sent", deliveryRequestId)` **before**
-     spawning the worker process (crash-safe idempotency).
+     spawning the worker process (crash-safe idempotency, also recording the
+     owning process PID in `.delivery-leases.json`).
    - Collects the bounded reply (capped at `MAX_BODY = 20_000` characters; if
      exceeded, tears down the worker and records `"unknown"` with `error:
      "reply-too-long"` instead of silently truncating), tears down the worker
      process group cleanly on Stop / window close / macOS sleep / app quit /
      timeout, and calls `rooms.delivery.record(status: "delivered" | "unknown",
      ...)`.
-   - On relaunch after crash or force-quit, calls `rooms.resume`, which
-     reconciles any dangling `"sent"` delivery (missing a terminal `"delivered"`
-     or `"unknown"` record) to `"unknown"` (`error:
-     "interrupted-before-completion"`) — **never auto-resending**. The owner
-     explicitly clicks **Retry** (`rooms.delivery.retry`) to re-dispatch using
-     the exact same `deliveryRequestId` without double-counting the turn budget.
+   - On relaunch after crash or force-quit, calls `rooms.resume`, which checks
+     `.delivery-leases.json` so any live delivery owned by a different running
+     process is left untouched (`activeDeliveries`) and only dead-PID or
+     same-process dangling `"sent"`/`"retry-pending"` deliveries reconcile to
+     `"unknown"` (`error: "interrupted-before-completion"`) — **never
+     auto-resending**. The owner explicitly clicks **Retry**
+     (`rooms.delivery.retry`) to re-dispatch using the exact same
+     `deliveryRequestId` (no double-counted turn budget) and a fresh `attempt`
+     + `jobId` (no snapshot-ID collision).
    - Loops while `rooms.delivery.record` returns a `nextDeliveryPlan` until the
      turn budget is spent (`halted`), Stop is clicked, or all addressed seats
      answer — zero automatic reply loops.
@@ -220,13 +247,15 @@ network*)`) and macOS `sandbox-exec` forbids nested sandboxes. Therefore:
      `DeskWindowController`), never reachable from any WebKit handler or agent
      MCP tool.
 4. **Cumulative v4 Startup Rule (`EngineHelperConnection.startInOrder`):**
-   - If `--rooms-dir` is unset (`.notSet`), True Convo Test continues cleanly on
-     Contract v3 (Runs + Memory + Decisions) and Rooms UI shows *"Rooms are not
-     set up yet"*.
-   - If `--rooms-dir` **is** set while required v3 prerequisites (`--vault`,
-     `--memory-db`, `--decisions-dir`, `--decisions-store`, `--snapshots-dir`)
-     are missing or invalid, startup **refuses half-configured v4** cleanly
-     instead of silently downgrading.
+   - If `--rooms-dir` is unset (`.notSet`), `EngineHelperConnection.startInOrder`
+     **preserves the exact existing v1 / v2 / v3 version selection** (Contract
+     v1 for logbook only, Contract v2 when memory is configured, Contract v3
+     when both memory and fence settings are configured) and Rooms UI shows
+     *"Rooms are not set up yet"*.
+   - If `--rooms-dir` **is** explicitly configured while required v4
+     prerequisites (`--vault`, `--memory-db`, `--decisions-dir`,
+     `--decisions-store`, `--snapshots-dir`) are missing or invalid, startup
+     **refuses half-configured v4** cleanly instead of silently downgrading.
 
 ## Where This Sits
 
@@ -297,7 +326,8 @@ real `~/.dpi/*`, or the real True Convo app):
    (`rooms.delivery.retry`) resumes cleanly with the same `deliveryRequestId`
    without double-counting the 3-turn budget.
 8. **Failure & isolation checks:** Unset `--rooms-dir` shows *"Rooms are not set
-   up yet"* while Runs, Memory, and Decisions keep working on Contract v3;
+   up yet"* while existing Runs, Memory, and Decisions setups keep working on
+   Contract v1, v2, or v3;
    half-configured v4 fails closed cleanly; pointing `--rooms-dir` or any
    seat/room folder at real `~/.tca/*`, `~/.dpi/*`, broad roots, symlinks,
    cloud-synced folders, or overlapping stores is refused before helper launch;
@@ -310,10 +340,10 @@ real `~/.dpi/*`, or the real True Convo app):
 **In:**
 
 - Cumulative Contract v4
-  ([engine-helper-contract-v4.md](../engine-helper-contract-v4.md)) and 49
+  ([engine-helper-contract-v4.md](../engine-helper-contract-v4.md)) and 50
   pinned shared Contract v4 vectors
   ([engine-helper-v4.json](../engine-helper-v4.json), SHA-256
-  `d257fc582e5ca304ae0b44a7a1aec9b57bea7f441353243a0dc55c84e295cae3`), leaving
+  `fa74a3a246eb32eccb044cb59bbebd613bc0015a97a11de6c284226171ac3753`), leaving
   Contract v1 (20 vectors), Contract v2 (48 vectors), and Contract v3 (64
   vectors + 4 SBPL parity vectors) unchanged.
 - `EngineHelperClient` Contract v4 cumulative Swift client and
@@ -343,8 +373,8 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
 
 1. **No connection / engine disconnected or not set up:**
    - **Unset `--rooms-dir`:** Rooms UI shows *"Rooms are not set up yet"* with a
-     Retry button while Runs, Memory, and Decisions continue working normally on
-     Contract v3.
+     Retry button while existing Runs, Memory, and Decisions setups continue
+     working normally on Contract v1, v2, or v3.
    - **Half-configured v4 (`--rooms-dir` set while v3 paths are missing or
      invalid):** Fails closed with a plain-English setup error naming what is
      missing instead of silently downgrading.
@@ -405,13 +435,14 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
 ## Requirements For Code Pull Requests
 
 1. **Cumulative Contract v4 parity (PR 2a):** Swift `EngineHelperClient` must
-   replay all 49 cases in [engine-helper-v4.json](../engine-helper-v4.json)
+   replay all 50 cases in [engine-helper-v4.json](../engine-helper-v4.json)
    byte-for-byte while keeping all 20 v1, 48 v2, and 64 v3 cases passing
    unchanged.
 2. **Symmetric path & overlap guards (PR 2a):** `EngineHelperRoomsSettings`
    must include `--rooms-dir` in `requiredProtectedStorePaths` and
    `otherProtectedStorePaths`, enforce bidirectional APFS case-insensitive NFC
-   overlap checks across all store paths, refuse broad roots, leaf symlinks,
+   overlap checks across all store paths (and pairwise disjointness between
+   seat folders and room folders), refuse broad roots, leaf symlinks,
    cloud-synced folders, and real `~/.tca/*` / `~/.dpi/*` in True Convo Test,
    allow only `*.test` Keychain services in Test mode, and use zero `*Keychain*`
    or provider-named filenames outside `CODEOWNERS` PR 2b.
@@ -424,30 +455,42 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
    `rooms.member.*`, `rooms.attach`, `rooms.readFirst.set`, `rooms.label.set`,
    `rooms.nest.set`, `rooms.lead.set`, `rooms.subthread.decide`, or
    `rooms.importLegacy` to WebView JavaScript.
-4. **Strict read-only fenced seat execution & floor lock (PR 2b):**
-   `RoomTurnCoordinator` must serialize turns per room, provision an isolated
-   empty read-only directory when `fencePlan.needsIsolatedReadOnlyDir == true`,
-   pass `--rooms-dir` into `requiredProtectedStorePaths` for Swift SBPL
-   compilation, record `"sent"` before spawning, tear down workers on Stop /
-   window close / `NSWorkspace.willSleepNotification` / app quit / reply
-   exceeding `MAX_BODY` (20,000 chars), run `rooms.resume` on startup without
-   auto-resending, and enforce Slice 4's D5 provider host approval and in-memory
+4. **Strict read-only fenced seat execution, validate-before-stop floor lock,
+   Retry through real launcher, & local Ollama test (PR 2b):**
+   `RoomTurnCoordinator` must serialize turns per room, validate interrupting
+   `rooms.say` requests (`"build this"`, `body`, unconfirmed subthread, stale
+   `expectedRevision`) **before** stopping an active worker (accounting for its
+   own single `"unknown"` revision bump while still failing on concurrent
+   edits), provision an isolated empty read-only directory when
+   `fencePlan.needsIsolatedReadOnlyDir == true`, route `transport:
+   "local-ollama"` through OPEN-CONVO's toolless `OllamaClient`
+   (`127.0.0.1:11434`, tested with an actual local HTTP request against a fake
+   local Ollama server), pass `--rooms-dir` into `requiredProtectedStorePaths`
+   for Swift SBPL compilation, record `"sent"` before spawning, exercise
+   `rooms.delivery.retry` through the real `FencedAgentLauncher` proving the
+   fresh per-attempt `jobId` succeeds after an interrupted attempt, tear down
+   workers on Stop / window close / `NSWorkspace.willSleepNotification` / app
+   quit / reply exceeding `MAX_BODY` (20,000 chars), run `rooms.resume` on
+   startup without auto-resending (respecting `activeDeliveries` from another
+   live process), and enforce Slice 4's D5 provider host approval and in-memory
    `MeteredRouteSpendConfirmation`.
-5. **Half-configured v4 refusal (PR 2b):** Unit tests must verify that unset
-   `--rooms-dir` falls back cleanly to Contract v3 while setting `--rooms-dir`
-   with missing or invalid v3 prerequisites refuses startup cleanly instead of
-   silently downgrading.
+5. **Preserve v1 / v2 / v3 startup & half-configured v4 refusal (PR 2b):** Unit
+   tests must verify that when `--rooms-dir` is `.notSet`,
+   `EngineHelperConnection.startInOrder` preserves all three existing modes
+   (v1 logbook-only, v2 logbook+memory, v3 logbook+memory+fence), while setting
+   `--rooms-dir` with missing or invalid v4 prerequisites refuses startup
+   cleanly instead of silently downgrading.
 
 ## Pull Requests, In Order
 
 1. **PR 1 — Plan, Contract v4, and pinned shared vectors (this pull request,
    zero `CODEOWNERS`):** Adds `docs/plans/engine-join-rooms.md`,
-   `docs/engine-helper-contract-v4.md`, `docs/engine-helper-v4.json` (49 cases,
-   SHA-256 `d257fc582e5ca304ae0b44a7a1aec9b57bea7f441353243a0dc55c84e295cae3`),
+   `docs/engine-helper-contract-v4.md`, `docs/engine-helper-v4.json` (50 cases,
+   SHA-256 `fa74a3a246eb32eccb044cb59bbebd613bc0015a97a11de6c284226171ac3753`),
    and updates `STATUS.md`. Merges on the owner's quoted yes.
 2. **PR 2a — Contract v4 Swift client & rooms settings guards (zero
    `CODEOWNERS`):** Extends `EngineHelperClient` with cumulative Contract v4
-   types (all 53 operations), passes all 49 shared v4 vectors (keeping all v1,
+   types (all 53 operations), passes all 50 shared v4 vectors (keeping all v1,
    v2, and v3 vectors passing unchanged), and adds `EngineHelperRoomsSettings`
    (bidirectional APFS NFC overlap, broad-root, leaf-symlink, cloud-sync,
    `~/.tca/*` and `~/.dpi/*` refusal, and `requiredProtectedStorePaths`
@@ -485,22 +528,27 @@ covered by automated fake-helper tests in PR 3 and checked in the owner trial):
 ## Proofs
 
 - CONVO-CORE unit and contract-vector proofs for Phases A1–A3
-  (`test:slice5-a1`: 9 encrypted-store unit tests + 30 existing room tests;
-  `test:slice5-a2`: 9 headless planner tests + 9 encrypted-store tests + 30
+  (`test:slice5-a1`: 10 encrypted-store unit tests + 30 existing room tests;
+  `test:slice5-a2`: 10 headless planner tests + 10 encrypted-store tests + 30
   existing room tests; `test:slice5-a3`: 6 live/unit Contract v4 helper tests +
-  49 pinned v4 shared vectors; full `test:helper` confirming v1 20, v2 48, v3
-  64, SBPL 4, and v4 49 all pass together), independently verified (`PASS`,
-  CONVO-CORE `main` `50677ea`).
+  50 pinned v4 shared vectors; full `test:helper` confirming v1 20, v2 48, v3
+  64, SBPL 4, and v4 50 all pass together), independently verified (`PASS`,
+  CONVO-CORE `main` `b573342`).
 - All 20 Contract v1 vectors, 48 Contract v2 vectors, 64 Contract v3 vectors,
-  and 4 Seatbelt SBPL parity vectors unchanged and passing, plus all 49 Contract
+  and 4 Seatbelt SBPL parity vectors unchanged and passing, plus all 50 Contract
   v4 vectors (`engine-helper-v4.json`) passing identically in Node (CONVO-CORE)
   and Swift (OPEN-CONVO).
 - Automated Swift authority-boundary tests proving WebView JS has zero access to
   room mutations, `rooms.delivery.record`, or `rooms.resume`, and that the real
   app returns `unknown-operation` for all `rooms.*` calls.
+- Automated Swift tests covering nested-folder disjointness refusal, Retry
+  through the real `FencedAgentLauncher` with fresh per-attempt `jobId`, local
+  Ollama HTTP dispatch against a fake `127.0.0.1` Ollama server, v1/v2/v3
+  startup preservation when `--rooms-dir` is unset, and validate-before-stop
+  ordering on interrupting `rooms.say`.
 - Native AppKit `DeskRoomManageWindowController` and Desk WebView unit tests
   covering every failure state in "When It Goes Wrong".
-- The 8-check owner trial below.
+- The owner trial below.
 
 ## Owner Trial Outline
 
@@ -508,44 +556,73 @@ In **True Convo Test** only, pointing at an isolated invented `--rooms-dir`,
 three invented project folders, and `--keys test-keychain` (`*.test` Keychain
 services only):
 
-1. **Three-project room setup (Native AppKit authority):** Create *"Three-Project
-   Trial Room"* in native `DeskRoomManageWindowController`, add seats `@oc`,
-   `@tc`, and `@cc` pointing at three separate invented project folders with
-   distinct `speaksFor` labels, and attach an invented `read-first` brief
-   outside private seat folders. Verify Desk renders the room and roster pills,
-   WebView JS cannot mutate seats/folders, and the real app returns
-   `unknown-operation` for `rooms.*`.
+1. **Three-project room setup & nested-folder isolation (Native AppKit
+   authority):** Create *"Three-Project Trial Room"* in native
+   `DeskRoomManageWindowController`, add seats `@oc`, `@tc`, and `@cc` pointing
+   at three separate invented project folders with distinct `speaksFor` labels,
+   set `@oc` as lead, and attach an invented `read-first` brief outside private
+   seat folders. Verify attempting to attach a nested private seat folder
+   inside a room folder (or overlapping another seat's folder) is refused.
+   Verify Desk renders the room and roster pills, WebView JS cannot mutate
+   seats/folders, addressing `@tc` in chat does not replace `@oc` as lead, and
+   the real app returns `unknown-operation` for `rooms.*`.
 2. **Encrypted at rest (`TCROOM1\n`) & Seatbelt-protected:** Confirm room files
    on disk start with `TCROOM1\n` (no plaintext bodies), directory mode is
    `0700`, Spotlight/Time Machine exclusions exist, and a fenced worker
    attempting to read `--rooms-dir` is denied by Seatbelt `protectedDirs`.
-3. **Multi-seat `@name` routing, folderless room & read-only isolation:** Address
-   `@oc` and `@tc` from Desk; verify each reads only its own folder's canary,
-   fails closed on the other seat's folder, `~/.ssh`, `.env`, and `--rooms-dir`,
-   and returns labeled replies. Also test a folderless room running cleanly with
-   an isolated empty read-only directory.
+3. **Multi-seat `@name` routing, folderless room, local Ollama seat, &
+   read-only isolation:** Address `@oc` and `@tc` from Desk; verify each reads
+   only its own folder's canary, fails closed on the other seat's folder,
+   `~/.ssh`, `.env`, and `--rooms-dir`, and returns labeled replies. Also
+   verify a folderless room runs cleanly with an isolated empty read-only
+   directory, and an Ollama room seat answers over local `127.0.0.1:11434`
+   without internet access or cloud host prompts.
 4. **3-turn budget halt & unknown `@name`:** Hit the 3-turn budget and confirm a
    clean halt until the owner speaks again; send `@nobody` and confirm
    `unavailable` without guessing or creating a seat.
-5. **Lead-opened subthread + owner `confirm`/`correct`:** Have the lead propose
-   a subthread; confirm it stays pending, inherits only the opener's
-   `folder`/`speaksFor`, dispatches its first turn immediately upon native
-   AppKit `confirm`/`correct`, and passes the owner's lesson into the lead's
-   next brief.
-6. **`"build this"` refusal:** Send `"build this"` and verify
-   `build-deferred-slice-6`, plain-English notice, zero log mutation, and zero
-   writable worker launched.
-7. **Stop / Force-Quit recovery & explicit Retry:** Test both clicking **Stop**
-   mid-turn and force-killing (`SIGKILL`) mid-turn; confirm worker process
-   groups exit cleanly, relaunch reconciles dangling `"sent"` -> `"unknown"` via
-   `rooms.resume` without auto-resending, and clicking **Retry** re-dispatches
-   with the same `deliveryRequestId` without double-counting the 3-turn budget.
-8. **Failure & isolation checks:** Verify unset `--rooms-dir` shows *"Rooms are
-   not set up yet"* while v3 features still work; half-configured v4 refuses
-   cleanly; real `~/.tca/*`, `~/.dpi/*`, broad roots, symlinks, cloud-synced
-   folders, and overlapping stores are refused; corrupting a room file fails
-   closed with *"Room store is unreadable"* without resetting it;
-   `rooms.importLegacy` is hard-refused in Test mode; `Command-Q` leaves zero
-   stray processes.
+5. **Lead-opened subthread + unconfirmed refusal + owner `confirm`/`correct`:**
+   Have the lead propose a subthread; confirm it stays pending, refuses
+   `rooms.say` (`rule-refused`, zero log mutation) before native confirmation,
+   inherits only the opener's `folder`/`speaksFor`, dispatches its first turn
+   immediately upon native AppKit `confirm`/`correct`, and passes the owner's
+   lesson into the lead's next brief.
+6. **`"build this"` refusal & validate-before-stop:** Send `"build this"` both
+   while idle and while another seat turn is in progress; verify
+   `build-deferred-slice-6`, plain-English notice, zero log mutation, zero
+   writable worker launched, and that the active turn is NOT interrupted by a
+   refused `"build this"` message.
+7. **Stop / Force-Quit recovery, explicit Retry, & oversized reply:** Test
+   clicking **Stop** mid-turn, force-killing (`SIGKILL`) mid-turn, and a seat
+   returning a reply exceeding 20,000 characters (`reply-too-long`); confirm
+   worker process groups exit cleanly, relaunch reconciles dangling `"sent"` ->
+   `"unknown"` via `rooms.resume` without auto-resending (and leaves any
+   delivery owned by another live process untouched), oversized replies record
+   `"unknown"` without truncating, and clicking **Retry** re-dispatches cleanly
+   through `FencedAgentLauncher` with the same `deliveryRequestId` (no
+   double-counted turn budget) and a fresh per-attempt `jobId`.
+8. **Failure, consent, conflict, & isolation checks (covering every "When It
+   Goes Wrong" outcome):**
+   - **Unset `--rooms-dir` & half-configured v4:** Verify unset `--rooms-dir`
+     shows *"Rooms are not set up yet"* while v1/v2/v3 setups continue working
+     unchanged; verify half-configured v4 refuses cleanly with a plain-English
+     setup error.
+   - **Denied provider approval / metered spend:** Deny a seat's cloud host
+     approval or metered-spend prompt; verify the seat pauses cleanly with a
+     plain-English link to approve in native AppKit while earlier replies stay
+     intact.
+   - **Stale revision (`revision-conflict`):** Trigger a stale
+     `expectedRevision` (e.g., two windows editing/sending); verify
+     `revision-conflict` refreshes state cleanly without clobbering or
+     interrupting an active turn.
+   - **Locked (`rooms-locked`), busy (`rooms-busy`), & unreadable
+     (`rooms-unreadable`) stores:** Remove/swap the test Keychain key ->
+     *"Your room safe is locked"* (and `rooms.create` refuses without writing a
+     mixed-key file); hold `rooms.lock` -> *"Room store is busy in another
+     window"* with Retry; corrupt a `.sealed` file -> *"Room store is
+     unreadable"* without overwriting or resetting it.
+   - **Path guards, legacy import, & clean exit:** Real `~/.tca/*`, `~/.dpi/*`,
+     broad roots, symlinks, cloud-synced folders, and overlapping stores are
+     refused; `rooms.importLegacy` is hard-refused in Test mode; `Command-Q`
+     leaves zero stray processes.
 
 — Antigravity, CONVO-CORE project, thread "261209 SLICE 5"

@@ -108,9 +108,9 @@ chats only). Scope:
 - Engine join, slice 5 (one set of meeting rooms — Desk sessions and engine
   rooms become one): engine phases A1 to A3 (AES-256-GCM `TCROOM1\n` encrypted
   room store, pure headless `RoomTurnPlanner`, cumulative Contract v4 `rooms.*`
-  operations with Seatbelt `--rooms-dir` protection, and 49 pinned shared
+  operations with Seatbelt `--rooms-dir` protection, and 50 pinned shared
   vectors) are built, independently verified, and merged in CONVO-CORE
-  (`50677ea`); PR 1 (plan, Contract v4, and 49 pinned shared vectors) drafted
+  (`b573342`); PR 1 (plan, Contract v4, and 50 pinned shared vectors) drafted
   for review. Plan:
   [docs/plans/engine-join-rooms.md](docs/plans/engine-join-rooms.md),
   contract: [docs/engine-helper-contract-v4.md](docs/engine-helper-contract-v4.md).

@@ -10,7 +10,7 @@ tracking, explicit owner retry, lead-opened subthreads, and opt-in legacy
 import). Plan: [docs/plans/engine-join-rooms.md](plans/engine-join-rooms.md).
 
 The shared invented test cases are
-[engine-helper-v4.json](engine-helper-v4.json) (49 cases); both Node
+[engine-helper-v4.json](engine-helper-v4.json) (50 cases); both Node
 (CONVO-CORE) and Swift (OPEN-CONVO) must pass every one byte-for-byte.
 
 Contract v1 ([engine-helper-contract.md](engine-helper-contract.md),
@@ -62,15 +62,22 @@ Nothing here connects the Mac app or Desk to the v4 helper. Pull requests 2a,
 - Read and probe operations (`hello`, `rooms.list`, `rooms.get`, and
   `rooms.resume` on a missing store) open strictly with `createIfMissing: false`
   and create **zero** files, directories, or Keychain items on disk.
-- `rooms.create` initializes `store.json` (`0600`), the `0700` directory,
-  `.metadata_never_index`, fail-closed macOS Time Machine exclusion
+- `rooms.create` initializes `store.json` (`0600`, containing `format`,
+  `storeId`, and an AES-256-GCM `keyCheck` tag bound to `storeId`), the `0700`
+  directory, `.metadata_never_index`, fail-closed macOS Time Machine exclusion
   (`tmutil addexclusion`), and the Keychain room key **only** when
-  `--rooms-dir` has neither `store.json` nor any `*.sealed` files; if store
-  files already exist without a valid key, it fails closed with `rooms-locked`
-  or `rooms-unreadable`.
+  `--rooms-dir` has neither `store.json` nor any `*.sealed` files. Whenever
+  `store.json` already exists, the helper authenticates the loaded 32-byte key
+  against `store.json`'s `keyCheck` tag (or an existing `*.sealed` file on a
+  legacy store without `keyCheck`) **before** reading or creating any room,
+  failing closed with `rooms-locked` and leaving the directory completely
+  untouched on a missing or wrong 32-byte key.
 - Multi-process concurrency uses an exclusive lock (`rooms.lock`, `O_CREAT |
   O_EXCL`) with dead-PID reaping on write operations and a read-only `"busy"`
-  probe on `hello`.
+  probe on `hello`, plus a `0600` `O_NOFOLLOW` `.delivery-leases.json` lease
+  file recording the owning coordinator PID for each active `"sent"` delivery
+  so a second process calling `rooms.resume` never hijacks another live
+  process's healthy turn.
 - Standard input / standard output framing, UTF-8 NDJSON, exit code `2` on bad
   CLI flags, sequential in-order reply queuing, `bye` teardown, tiered 5s /
   60s operation timeouts (60s for the five filesystem-scanning
@@ -153,15 +160,15 @@ All room IDs, member names, and domain labels match
 | --- | --- | --- | --- |
 | `rooms.list` | Native + WebView (read) | `{domain?, parent?, cursor?, limit?}` (`limit`: safe int `1..100`, default `50`; `parent`: roomId or `null`; `cursor`: opaque base64url keyset cursor from previous `nextCursor`) | `rooms` (array of `{roomId, roomRevision, title, lead, memberCount, domains, parent, hasFolder, pendingSubthread}` — metadata only, no message bodies), `truncated` (boolean), `nextCursor` (string or `null`) |
 | `rooms.get` | Native + WebView (read) | `{roomId, afterSeq?, limit?}` (`afterSeq`: safe int `>= 0`, default `0`; `limit`: safe int `1..100`, default `50`) | `roomId`, `roomRevision`, `title`, `agentsMayAddress`, `turnBudget`, `turnsUsed`, `lead`, `folder`, `domains`, `parent`, `readFirst`, `origin`, `intent`, `members`, `halted`, `pendingDeliveries`, `unknownDeliveries`, `pendingSubthreads`, `events`, `truncated`, `nextAfterSeq` (integer or `null`) |
-| `rooms.say` | Native + WebView (owner text) | `{roomId, body, expectedRevision}` (`body`: non-empty `<= 20_000` chars) | `roomRevision`, `message` (appended owner message event), `unavailable` (unknown/missing `@name` strings), `unrouted` (boolean), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (pending seat names array or `null`). Refuses `"build this"` with `build-deferred-slice-6` and zero log mutation |
-| `rooms.delivery.record` | Native `RoomTurnCoordinator` only | `{roomId, deliveryRequestId, messageSeq, seat, status: "sent" \| "delivered" \| "unknown", body?, error?}` | `roomRevision`, `recorded` (boolean), `replyMessage` (message event or `null`), `subthreadProposed` (`{childId, title, by}` or `null`), `subthreadRefusedReason` (string or `null`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (string array or `null`). Refuses `body.length > 20_000` with `reply-too-long` without truncating |
-| `rooms.delivery.retry` | Native + WebView (explicit owner Retry) | `{roomId, deliveryRequestId, expectedRevision}` (delivery must currently be in `"unknown"` state) | `roomRevision`, `nextDeliveryPlan` (`RoomDeliveryPlan` reusing the exact `deliveryRequestId` without double-counting the turn budget) |
-| `rooms.resume` | Native `RoomTurnCoordinator` only | `{roomId?}` (optional single room; omit to reconcile all rooms; opens with `createIfMissing: false`) | `reconciled` (array of `{roomId, messageSeq, seat, deliveryRequestId}` transitioned from dangling `"sent"` or `"retry-pending"` -> `"unknown"` with `error: "interrupted-before-completion"`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`: returned only for genuinely unstarted `"none"` deliveries within budget; always `null` for dangling or `"unknown"` deliveries — never auto-resends) |
+| `rooms.say` | Native + WebView (owner text) | `{roomId, body, expectedRevision}` (`body`: non-empty `<= 20_000` chars) | `roomRevision`, `message` (appended owner message event), `unavailable` (unknown/missing `@name` strings), `unrouted` (boolean), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (pending seat names array or `null`). Refuses `"build this"` with `build-deferred-slice-6` and zero log mutation; refuses unconfirmed lead-opened subthreads (`origin && !intent`) with `rule-refused` and zero log mutation; never assigns or overwrites the room's lead from chat mentions |
+| `rooms.delivery.record` | Native `RoomTurnCoordinator` only | `{roomId, deliveryRequestId, messageSeq, seat, status: "sent" \| "delivered" \| "unknown", body?, error?}` | `roomRevision`, `recorded` (boolean), `replyMessage` (message event or `null`), `subthreadProposed` (`{childId, title, by}` or `null`), `subthreadRefusedReason` (string or `null`), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`), `halted` (string array or `null`). Refuses `body.length > 20_000` with `reply-too-long` without truncating; records/clears `.delivery-leases.json` PID lease on `sent` / terminal states |
+| `rooms.delivery.retry` | Native + WebView (explicit owner Retry) | `{roomId, deliveryRequestId, expectedRevision}` (delivery must currently be in `"unknown"` state) | `roomRevision`, `nextDeliveryPlan` (`RoomDeliveryPlan` reusing the exact `deliveryRequestId` without double-counting the turn budget, incrementing `attempt` and emitting a fresh `jobId` for the new launch attempt) |
+| `rooms.resume` | Native `RoomTurnCoordinator` only | `{roomId?}` (optional single room; omit to reconcile all rooms; opens with `createIfMissing: false`) | `reconciled` (array of `{roomId, messageSeq, seat, deliveryRequestId}` transitioned from dangling `"sent"` or `"retry-pending"` -> `"unknown"` with `error: "interrupted-before-completion"` when owned by a dead or same process), `activeDeliveries` (array of `{roomId, messageSeq, seat, deliveryRequestId}` still owned by another live process PID and left untouched), `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`: returned only for genuinely unstarted `"none"` deliveries within budget in rooms with no `activeDeliveries`; always `null` for dangling or `"unknown"` deliveries — never auto-resends) |
 | `rooms.create` | Native AppKit only | `{roomId, title?, agentsMayAddress?, turnBudget?, domains?, parent?}` (`turnBudget`: safe int `1..5`, default `3`) | `roomId`, `roomRevision`, `title`, `turnBudget`, `domains`, `parent`, `members` |
-| `rooms.member.add` | Native AppKit only | `{roomId, expectedRevision, name, lane, model?, folder?, speaksFor?}` (`name` != `"owner"`) | `roomId`, `roomRevision`, `members` (rejoining bumps `generation` so returning seats get a fresh brief) |
+| `rooms.member.add` | Native AppKit only | `{roomId, expectedRevision, name, lane, model?, folder?, speaksFor?}` (`name` != `"owner"`; optional `folder` must be pairwise disjoint from `room.folder` and every other seat's `member.folder`) | `roomId`, `roomRevision`, `members` (rejoining bumps `generation` so returning seats get a fresh brief) |
 | `rooms.member.remove` | Native AppKit only | `{roomId, expectedRevision, name}` | `roomId`, `roomRevision`, `lead`, `members` |
-| `rooms.attach` | Native AppKit only | `{roomId, expectedRevision, folder}` (`folder`: canonical absolute path or `null` to clear) | `roomId`, `roomRevision`, `folder` |
-| `rooms.readFirst.set` | Native AppKit only | `{roomId, expectedRevision, files}` (`files`: array of canonical absolute file paths, bounded by the 64 KiB request line limit) | `roomId`, `roomRevision`, `readFirst` |
+| `rooms.attach` | Native AppKit only | `{roomId, expectedRevision, folder}` (`folder`: canonical absolute path disjoint from every seat's private `member.folder`, or `null` to clear) | `roomId`, `roomRevision`, `folder` |
+| `rooms.readFirst.set` | Native AppKit only | `{roomId, expectedRevision, files}` (`files`: array of canonical absolute file paths; max 20 files, bounded by the 64 KiB request line limit) | `roomId`, `roomRevision`, `readFirst` |
 | `rooms.label.set` | Native AppKit only | `{roomId, expectedRevision, domains}` (`domains`: array of domain labels) | `roomId`, `roomRevision`, `domains` |
 | `rooms.nest.set` | Native AppKit only | `{roomId, expectedRevision, parent}` (`parent`: parent roomId or `null`; cycle-checked and subtree depth `<= 3`) | `roomId`, `roomRevision`, `parent` |
 | `rooms.lead.set` | Native AppKit only | `{roomId, expectedRevision, name}` (`name` must be an active non-owner member) | `roomId`, `roomRevision`, `lead` |
@@ -185,10 +192,12 @@ CLIs, `rooms.say`, `rooms.delivery.record`, `rooms.delivery.retry`, and
   "speaksFor": "Project A",
   "generation": 1,
   "deliveryRequestId": "room-fit-8-oc",
+  "attempt": 1,
   "jobId": "rm-0123456789abcdef01234567",
   "prompt": "...",
   "fencePlan": {
     "jobId": "rm-0123456789abcdef01234567",
+    "transport": "fenced-cli",
     "writable": false,
     "tool": "claude",
     "readOnly": ["/INVENTED_ROOT/invented-proj-a"],
@@ -201,18 +210,36 @@ CLIs, `rooms.say`, `rooms.delivery.record`, `rooms.delivery.retry`, and
 }
 ```
 
-- **`jobId`:** Deterministic `rm-<sha256(deliveryRequestId).slice(0, 24)>`
-  (27 characters, always fitting Slice 4's `JOB_ID_RE` 80-character bound).
-- **Lane-to-fence mapping (strictly read-only `writable: false`):**
+- **`attempt` and `jobId`:** `deliveryRequestId` (`room-<roomId>-<seq>-<seat>`)
+  stays fixed across retries so the 3-turn budget counts each delivery once.
+  `attempt` starts at `1` and increments (`2`, `3`, ...) on every
+  `rooms.delivery.retry`. `jobId` is derived deterministically per attempt:
+  `rm-<sha256(deliveryRequestId).slice(0, 24)>` on attempt `1`, and
+  `rm-<sha256(deliveryRequestId + "#attempt=" + attempt).slice(0, 24)>` on
+  retries (always 27 characters, fitting Slice 4's `JOB_ID_RE` 80-character
+  bound and giving every launch attempt a fresh snapshot/launch ID so Retry
+  never collides with a prior attempt's snapshot).
+- **Lane-to-fence & transport mapping (strictly read-only `writable: false`):**
 
-| Seat `lane` | `tool` | `network` | `denySubprocessExec` | `requiresProviderHostApproval` | `requiresMeteredSpendConfirmation` |
-| --- | --- | --- | --- | --- | --- |
-| `claude` | `claude` | `proxy` | `false` | `true` | `false` |
-| `codex` | `codex` | `proxy` | `true` | `true` | `false` |
-| `gemini` | `gemini` | `proxy` | `false` | `true` | `true` |
-| `grok` | `grok` | `proxy` | `false` | `true` | `true` |
-| `muse` | `muse` | `proxy` | `false` | `true` | `true` |
-| `ollama`, `muse-echo`, `simulated`, `fake`, or any unknown lane (fail-closed) | `none` | `none` | `false` | `false` | `false` |
+| Seat `lane` | `transport` | `tool` | `network` | `denySubprocessExec` | `requiresProviderHostApproval` | `requiresMeteredSpendConfirmation` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `claude` | `fenced-cli` | `claude` | `proxy` | `false` | `true` | `false` |
+| `codex` | `fenced-cli` | `codex` | `proxy` | `true` | `true` | `false` |
+| `gemini` | `fenced-cli` | `gemini` | `proxy` | `false` | `true` | `true` |
+| `grok` | `fenced-cli` | `grok` | `proxy` | `false` | `true` | `true` |
+| `muse` | `fenced-cli` | `muse` | `proxy` | `false` | `true` | `true` |
+| `ollama` | `local-ollama` | `none` | `none` | `false` | `false` | `false` |
+| `muse-echo`, `simulated`, `fake`, or any unknown lane (fail-closed) | `fenced-cli` | `none` | `none` | `false` | `false` | `false` |
+
+- **Local Ollama seat transport (`transport: "local-ollama"`):** Because
+  `OllamaClient` talks to the local Ollama HTTP API on `127.0.0.1:11434` while
+  Seatbelt `network: "none"` enforces `(deny network*)` with zero localhost
+  access, `ollama` room seats use `transport: "local-ollama"` — executed by
+  `RoomTurnCoordinator` through OPEN-CONVO's existing toolless local
+  `OllamaClient` (`127.0.0.1:11434`, zero filesystem/shell tools, zero
+  internet, prompt assembled exclusively by `engine-helper`), requiring no
+  cloud host approval or metered-spend consent. All CLI lanes (`fenced-cli`)
+  run through Slice 4's `FencedAgentLauncher` inside macOS Seatbelt.
 
 - **Folderless rooms:** When neither `member.folder` nor `room.folder` is
   attached, `fencePlan.readOnly` is `[]` and `needsIsolatedReadOnlyDir` is
@@ -236,34 +263,52 @@ CLIs, `rooms.say`, `rooms.delivery.record`, `rooms.delivery.retry`, and
   `deliveryRequestId`s** across all delivery states within the current owner
   turn window, so retrying an `"unknown"` delivery never double-counts and
   in-flight/interrupted turns cannot bypass the budget.
-- On app relaunch, `rooms.resume` transitions any dangling `"sent"` or
-  `"retry-pending"` delivery to `"unknown"` (`error:
-  "interrupted-before-completion"`) and returns `nextDeliveryPlan`
-  (`RoomDeliveryPlan` or `null`) only for genuinely unstarted `"none"`
-  deliveries within budget — never auto-resending dangling or `"unknown"`
-  deliveries.
+- On app relaunch, `rooms.resume` checks `.delivery-leases.json` under
+  `rooms.lock`: any dangling `"sent"` or `"retry-pending"` delivery owned by a
+  **different live PID** is left untouched and reported in `activeDeliveries`
+  (preventing a second app window from interrupting a healthy turn); any
+  dangling delivery owned by a dead PID (crashed) or the same process is
+  transitioned to `"unknown"` (`error: "interrupted-before-completion"`).
+  `nextDeliveryPlan` (`RoomDeliveryPlan` or `null`) is returned only for
+  genuinely unstarted `"none"` deliveries within budget in rooms with no
+  `activeDeliveries` — never auto-resending dangling or `"unknown"` deliveries.
 
 ### Encryption, Path Isolation, & `readFirst` Hygiene
 
-- **At-rest encryption:** Each room's event log is stored at
-  `<roomsDir>/<roomId>.sealed` with header `TCROOM1\n`, AES-256-GCM, a fresh
-  12-byte random nonce on every atomic write (`O_NOFOLLOW`, `0600`), and AAD
-  bound to `storeId + roomId` (prevents cross-room or cross-store file
-  swapping). Missing/wrong keys refuse with `rooms-locked`; corrupt/tampered or
-  symlinked files refuse with `rooms-unreadable`.
-- **`readFirst` cross-seat isolation:** Every `readFirst` file must be a regular
-  non-symlink file outside `PROTECTED_NAMES` and store sidecars, contained
-  within `room.folder` when a room folder is attached, and **never** inside any
-  seat's private `member.folder` (re-validated on `rooms.readFirst.set`,
-  `rooms.attach`, and `rooms.member.add`). During brief assembly, files are
-  opened with `O_NOFOLLOW` + `fstat().isFile()`, read up to a bounded 64 KiB
-  raw prefix (capped at 12,000 characters), and scrubbed through
+- **At-rest encryption & pre-write size guard:** Each room's event log is
+  stored at `<roomsDir>/<roomId>.sealed` with header `TCROOM1\n`, AES-256-GCM,
+  a fresh 12-byte random nonce on every atomic write (`O_NOFOLLOW`, `0600`),
+  and AAD bound to `storeId + roomId` (prevents cross-room or cross-store file
+  swapping). `store.json` stores an AES-256-GCM `keyCheck` tag bound to
+  `storeId` so a missing or wrong 32-byte key always fails closed with
+  `rooms-locked` before reading or creating any room. Before replacing a
+  `.sealed` file, the helper verifies the new sealed payload is `<= 32 MiB`
+  (`MAX_SEALED_ROOM_BYTES`); an append that would exceed 32 MiB is refused
+  with `payload-too-large` while keeping the last readable room file intact.
+  Corrupt/tampered or symlinked files refuse with `rooms-unreadable`.
+- **Pairwise disjoint seat & room folders:** Every private seat `member.folder`
+  must be strictly disjoint (bidirectional APFS case-insensitive NFC prefix
+  check) from both `room.folder` and every other seat's `member.folder`,
+  enforced on both `rooms.member.add` and `rooms.attach` (`rule-refused`), so a
+  seat reading `room.folder` can never read another seat's private project
+  subtree.
+- **`readFirst` cross-seat isolation:** Every `readFirst` file (max 20 files)
+  must be a regular non-symlink file outside `PROTECTED_NAMES` and store
+  sidecars, contained within `room.folder` when a room folder is attached, and
+  **never** inside any seat's private `member.folder` (re-validated on
+  `rooms.readFirst.set`, `rooms.attach`, and `rooms.member.add`). During brief
+  assembly, files are opened with `O_NOFOLLOW` + `fstat().isFile()`, read up to
+  a bounded 64 KiB raw prefix (capped at 12,000 characters per file and 60,000
+  characters cumulative across all `readFirst` files), and scrubbed through
   `tools/fence/mask.mjs`.
-- **Subthread inheritance:** Lead-opened subthreads preserve **only** the
-  opener's `folder` and `speaksFor` (never other seats' private folders), stay
-  pending until native AppKit `rooms.subthread.decide` (`confirmed` or
-  `corrected`), and enforce both cycle prevention and subtree depth
-  (`ancestors(parent).length + 1 + maxSubtreeDepth(roomId) <= 3`).
+- **Subthread inheritance & native-verdict gate:** Lead-opened subthreads
+  preserve **only** the opener's `folder` and `speaksFor` (never other seats'
+  private folders), refuse `rooms.say` with `rule-refused` (zero log mutation)
+  until native AppKit `rooms.subthread.decide` records `confirmed` or
+  `corrected`, and enforce both cycle prevention and subtree depth
+  (`ancestors(parent).length + 1 + maxSubtreeDepth(roomId) <= 3`). Chat
+  mentions in `rooms.say` never assign or overwrite the room's lead; only
+  native AppKit `rooms.lead.set` changes the lead.
 - **Legacy import (`rooms.importLegacy`):** Hard-refused (`rule-refused`) in
   True Convo Test (`testMode`). Outside Test mode, reads legacy
   `~/.dpi/tca-rooms/<roomId>/events.jsonl` strictly read-only (`O_NOFOLLOW`,
@@ -282,9 +327,15 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
   refuses oversized owner messages with `invalid-payload`;
   `rooms.delivery.record` refuses oversized replies with `reply-too-long`
   without truncating).
-- `readFirst` file lists stay within the 64 KiB request line limit; brief
-  assembly reads at most a 64 KiB raw prefix per file and caps each file at
-  12,000 characters.
+- `readFirst` file lists cap at 20 paths (`MAX_READ_FIRST_FILES = 20`) within
+  the 64 KiB request line limit; brief assembly reads at most a 64 KiB raw
+  prefix per file, caps each file at 12,000 characters, caps cumulative
+  `readFirst` content at 60,000 characters (`READ_FIRST_TOTAL_MAX_CHARS`), and
+  caps quoted message history at 256 KiB (`MAX_HISTORY_BYTES`), guaranteeing
+  every `RoomDeliveryPlan` reply fits safely inside the 1 MiB reply limit.
+- Encrypted room files cap at 32 MiB (`MAX_SEALED_ROOM_BYTES`), checked before
+  atomic replacement (`payload-too-large` on overflow, leaving the last
+  readable history intact).
 - `turnBudget` is bounded to `1..5` (default `3`); nesting depth is bounded to
   `<= 3`; request lines stay within 64 KiB (UTF-8 bytes).
 - The app reads at most 1 MiB plus 64 KiB per reply line; a longer line is a
@@ -303,7 +354,7 @@ Every reply line stays within 1 MiB (1,048,576 UTF-8 bytes, newline excluded):
 
 ## The Shared Cases
 
-**[engine-helper-v4.json](engine-helper-v4.json)** holds **49 invented cases**
+**[engine-helper-v4.json](engine-helper-v4.json)** holds **50 invented cases**
 run deterministically at fixed clock `2026-01-15T12:00:00.000Z` with
 `mustNotAppear: ["INVENTED-V4-PROMPT-MUST-NOT-APPEAR",
 "pk_test_INVENTED0123456789"]` covering:
@@ -335,32 +386,40 @@ run deterministically at fixed clock `2026-01-15T12:00:00.000Z` with
   `MAX_BODY + 1` with `reply-too-long`, delivering `@oc`'s reply proposing
   `fit--signing` and addressing `@tc`, delivering `@tc` addressing `@cc`, and
   delivering `@cc` (turn 3) addressing `@oc` -> halting at the 3-turn budget.
-- Subthread owner confirmation & `rooms.get` keyset pagination (cases 36–38):
+- Subthread unconfirmed guard, owner confirmation, & `rooms.get` keyset
+  pagination (cases 36–39): `rooms.say` refused with `rule-refused` on
+  unconfirmed `fit--signing` before native verdict (zero log mutation),
   `rooms.subthread.decide` (`confirmed`) returning `nextDeliveryPlan`, and
   `rooms.get` `limit: 3` emitting `nextAfterSeq` + page 2 via `afterSeq`.
 - Crash / force-quit dangling `"sent"` reconciliation, explicit
-  `rooms.delivery.retry`, & member removal (cases 39–47): adding folderless
-  local `@loc` (`ollama`) on `ops`, planning a folderless turn
-  (`needsIsolatedReadOnlyDir: true`), recording `"sent"`, calling
-  `rooms.resume` to reconcile `"sent"` -> `"unknown"` without auto-resending,
-  refusing direct `"unknown"` -> `"sent"` (`invalid-transition`), authorizing
-  retry via `rooms.delivery.retry` reusing the exact `deliveryRequestId`,
+  `rooms.delivery.retry`, & member removal (cases 40–48): adding folderless
+  local `@loc` (`ollama`, `transport: "local-ollama"`) on `ops`, planning a
+  folderless turn (`needsIsolatedReadOnlyDir: true`, `attempt: 1`), recording
+  `"sent"`, calling `rooms.resume` to reconcile `"sent"` -> `"unknown"` with
+  `activeDeliveries: []` and no auto-resend, refusing direct `"unknown"` ->
+  `"sent"` (`invalid-transition`), authorizing retry via `rooms.delivery.retry`
+  reusing the exact `deliveryRequestId` with `attempt: 2` and a fresh `jobId`,
   completing the retried delivery in 1 turn, and removing `@loc`.
-- Test-mode legacy import refusal & clean shutdown (cases 48–49):
+- Test-mode legacy import refusal & clean shutdown (cases 49–50):
   `rooms.importLegacy` hard-refused (`rule-refused`) in Test mode, and clean
   `bye`.
 
 Additional store, planner, and subprocess proofs (AES-256-GCM tamper/wrong-key/
-missing-key fail-closed checks, cross-room AAD swap refusal, dead-PID lock
-reaping, `rooms-busy` probe, Seatbelt `protectedDirs` inclusion of
-`--rooms-dir`, `fence.snapshots.create` overlap refusal, sidecar `readFirst`
-refusal, dynamic 1 MiB page trimming, non-Test scrubbed `rooms.importLegacy`,
-and live compiled `node dist/helper/main.js --contract 4` stdio process) are
-covered by CONVO-CORE's `room-encrypted-store-unit.mts`,
-`room-planner-unit.mts`, and `helper-v4-unit.mts` suites.
+missing-key fail-closed checks including `store.json` `keyCheck` auth before
+`rooms.create`, cross-room AAD swap refusal, pre-write `MAX_SEALED_ROOM_BYTES`
+overflow guard preserving last readable history, pairwise disjoint seat/room
+folder isolation, max-20 `readFirst` cap and cumulative 60,000-char total
+`readFirst` cap, live other-PID delivery lease protection in `rooms.resume`,
+native-only lead preservation on early chat mentions, dead-PID lock reaping,
+`rooms-busy` probe, Seatbelt `protectedDirs` inclusion of `--rooms-dir`,
+`fence.snapshots.create` overlap refusal, sidecar `readFirst` refusal, dynamic
+1 MiB page trimming, non-Test scrubbed `rooms.importLegacy`, and live compiled
+`node dist/helper/main.js --contract 4` stdio process) are covered by
+CONVO-CORE's `room-encrypted-store-unit.mts`, `room-planner-unit.mts`, and
+`helper-v4-unit.mts` suites.
 
 - Pinned SHA-256 of [engine-helper-v4.json](engine-helper-v4.json):
-  `d257fc582e5ca304ae0b44a7a1aec9b57bea7f441353243a0dc55c84e295cae3`
+  `fa74a3a246eb32eccb044cb59bbebd613bc0015a97a11de6c284226171ac3753`
   (byte-identical to CONVO-CORE
   `tca/bridge/scripts/fixtures/engine-helper-v4.json`, verified by
   `tca/bridge/scripts/helper-vectors-v4.mts`).
