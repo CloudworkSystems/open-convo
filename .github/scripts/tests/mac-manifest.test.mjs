@@ -129,7 +129,7 @@ export function parseTargets(text) {
   if (closing(body, open) !== body.length) throw new Error('Package.swift has code after Package(...)');
   const args = Object.fromEntries(elements(body, open).map(labeled));
   for (const label of Object.keys(args)) {
-    if (!['name', 'platforms', 'products', 'targets'].includes(label)) throw new Error(`unexpected Package argument ${label}:`);
+    if (!['name', 'platforms', 'products', 'dependencies', 'targets'].includes(label)) throw new Error(`unexpected Package argument ${label}:`);
   }
   if (!args.targets) throw new Error('no targets: array in Package.swift');
   return arrayItems(args.targets, 'targets').map((entry) => {
@@ -259,6 +259,35 @@ test('every program links exactly the participant-path modules the owner approve
     assert.ok(byName.has(product), `the ${product} target is missing`);
     assert.deepEqual([...linkedBy(product)].filter(isParticipantPath).sort(), expected, product);
   }
+});
+
+/** The package's outside dependencies, each as written, read as strictly as the targets. */
+export function parsePackageDependencies(text) {
+  const body = text.trim();
+  const head = body.match(/^(?:import PackageDescription\s+)?let package = Package\s*\(/);
+  if (!head) throw new Error('Package.swift must be one `let package = Package(...)` and nothing else');
+  const args = Object.fromEntries(elements(body, head[0].length - 1).map(labeled));
+  if (!args.dependencies) return [];
+  return arrayItems(args.dependencies, 'package dependencies').map((d) => d.replace(/\s+/g, ' '));
+}
+
+test('the only outside package is Sparkle, pinned to one exact version, linked only by the updater', () => {
+  // docs/plans/app-self-update.md: Sparkle 2 as a Swift package dependency,
+  // pinned to an exact version. A new package or a looser pin needs the
+  // owner (this file is protected), and the risk hold asks him too.
+  assert.deepEqual(parsePackageDependencies(code), [
+    '.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")',
+  ]);
+  const usesSparkle = targets.filter((t) => t.dependencies.includes('Sparkle')).map((t) => t.name);
+  assert.deepEqual(usesSparkle, ['AppUpdateSparkle']);
+  assert.ok(linkedBy('VoiceCursorMac').has('AppUpdateSparkle'), 'the app links the updater');
+  for (const program of ['VoiceCursorPolicyCheck', 'ParticipantSupervisor', 'DeskBundleManifest']) {
+    assert.ok(!linkedBy(program).has('AppUpdateSparkle'), `${program} must not link the updater`);
+  }
+  const resolved = JSON.parse(readFileSync(join(mac, 'Package.resolved'), 'utf8'));
+  assert.deepEqual(resolved.pins.map((p) => [p.identity, p.location, p.state.version]), [
+    ['sparkle', 'https://github.com/sparkle-project/Sparkle', '2.10.1'],
+  ]);
 });
 
 test('every folder under Tests/ is a test target, so every test runs', () => {

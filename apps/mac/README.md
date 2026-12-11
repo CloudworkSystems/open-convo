@@ -19,6 +19,10 @@ carries the native side of the Desk: a window that hosts the Desk from
   account is added under Internet Accounts) through Apple's calendar
   framework, read only. Asks for calendar access only when the Desk's
   calendar views use it.
+- `AppUpdate`, `AppUpdateSparkle`: the real app's updater (Sparkle 2), its
+  first-run question, the offer to move the app to Applications and its plain
+  error messages. Off in True Convo Test and in any build without a feed
+  address. How a release is made: [RELEASING.md](RELEASING.md).
 
 ## Build and Test (on a Mac)
 
@@ -29,7 +33,8 @@ swift test -j 2
 
 Packaging (`scripts/package_app.sh`) builds the Desk from `../desk` into the
 app. Signing, notarizing, installing and publishing updates need the owner's
-approval each time.
+approval each time. `scripts/notarize_app.sh` and `scripts/make_release.sh`
+are the owner's own steps for a release ([RELEASING.md](RELEASING.md)).
 
 ## Moved From True Convo
 
