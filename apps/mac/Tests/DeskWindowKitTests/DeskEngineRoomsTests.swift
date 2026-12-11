@@ -1,0 +1,350 @@
+import AppKit
+@testable import DeskWindowKit
+import Foundation
+import Testing
+
+// Native AppKit Meeting Rooms Manager tests (docs/plans/engine-join-rooms.md, PR 3).
+// Invented data only; zero real files, zero real secrets, zero CODEOWNERS impact.
+
+@MainActor
+private final class FakeRoomsProvider: DeskEngineRoomsProviding {
+    var listHandler: ((String?) -> Result<DeskRoomsListPage, DeskRoomManagerError>)?
+    var getHandler: ((String) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var createHandler: ((String, String?, Bool, Int, [String], String?) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var addMemberHandler: ((String, Int, String, String, String?, String?, String?) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var removeMemberHandler: ((String, Int, String) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var attachHandler: ((String, Int, String?) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var readFirstHandler: ((String, Int, [String]) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var domainsHandler: ((String, Int, [String]) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var parentHandler: ((String, Int, String?) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var leadHandler: ((String, Int, String) -> Result<DeskRoomDetail, DeskRoomManagerError>)?
+    var decideSubthreadHandler: ((String, Int, DeskRoomSubthreadVerdict, String?) -> Result<DeskRoomSubthreadDecisionOutcome, DeskRoomManagerError>)?
+
+    var roomsById: [String: DeskRoomDetail] = [:]
+    var storeStatus: DeskRoomsStoreStatus = .missing
+    var retryCalls = 0
+    private(set) var recordedVerdicts: [(roomId: String, expectedRevision: Int, verdict: DeskRoomSubthreadVerdict, note: String?)] = []
+
+    func listRooms(afterCursor: String?) async -> Result<DeskRoomsListPage, DeskRoomManagerError> {
+        if let listHandler { return listHandler(afterCursor) }
+        let summaries = roomsById.values.sorted { $0.roomId < $1.roomId }.map { d in
+            DeskRoomSummary(
+                roomId: d.roomId,
+                roomRevision: d.roomRevision,
+                title: d.title,
+                lead: d.lead,
+                memberCount: d.members.count,
+                domains: d.domains,
+                parent: d.parent,
+                hasFolder: d.folder != nil,
+                pendingSubthread: d.isUnconfirmedSubthread || !d.pendingSubthreads.isEmpty
+            )
+        }
+        return .success(DeskRoomsListPage(status: summaries.isEmpty ? storeStatus : .ready, rooms: summaries))
+    }
+
+    func getRoom(roomId: String) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let getHandler { return getHandler(roomId) }
+        guard let detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        return .success(detail)
+    }
+
+    func createRoom(roomId: String,
+                    title: String?,
+                    agentsMayAddress: Bool,
+                    turnBudget: Int,
+                    domains: [String],
+                    parent: String?) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let createHandler { return createHandler(roomId, title, agentsMayAddress, turnBudget, domains, parent) }
+        if roomsById[roomId] != nil { return .failure(.roomExists) }
+        let detail = DeskRoomDetail(
+            roomId: roomId,
+            roomRevision: 1,
+            title: title ?? roomId,
+            agentsMayAddress: agentsMayAddress,
+            turnBudget: turnBudget,
+            domains: domains,
+            parent: parent
+        )
+        roomsById[roomId] = detail
+        storeStatus = .ready
+        return .success(detail)
+    }
+
+    func addMember(roomId: String,
+                   expectedRevision: Int,
+                   name: String,
+                   lane: String,
+                   model: String?,
+                   folder: String?,
+                   speaksFor: String?) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let addMemberHandler { return addMemberHandler(roomId, expectedRevision, name, lane, model, folder, speaksFor) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.members.append(DeskRoomMember(name: name, kind: .lane, lane: lane, model: model, folder: folder, speaksFor: speaksFor))
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func removeMember(roomId: String, expectedRevision: Int, name: String) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let removeMemberHandler { return removeMemberHandler(roomId, expectedRevision, name) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.members.removeAll { $0.name == name }
+        if detail.lead == name { detail.lead = nil }
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func attachFolder(roomId: String, expectedRevision: Int, folder: String?) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let attachHandler { return attachHandler(roomId, expectedRevision, folder) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.folder = folder
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func setReadFirst(roomId: String, expectedRevision: Int, files: [String]) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let readFirstHandler { return readFirstHandler(roomId, expectedRevision, files) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.readFirst = files
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func setDomains(roomId: String, expectedRevision: Int, domains: [String]) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let domainsHandler { return domainsHandler(roomId, expectedRevision, domains) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.domains = domains
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func setParent(roomId: String, expectedRevision: Int, parent: String?) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let parentHandler { return parentHandler(roomId, expectedRevision, parent) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.parent = parent
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func setLead(roomId: String, expectedRevision: Int, name: String) async -> Result<DeskRoomDetail, DeskRoomManagerError> {
+        if let leadHandler { return leadHandler(roomId, expectedRevision, name) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.lead = name
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        return .success(detail)
+    }
+
+    func decideSubthread(roomId: String,
+                         expectedRevision: Int,
+                         verdict: DeskRoomSubthreadVerdict,
+                         note: String?) async -> Result<DeskRoomSubthreadDecisionOutcome, DeskRoomManagerError> {
+        recordedVerdicts.append((roomId, expectedRevision, verdict, note))
+        if let decideSubthreadHandler { return decideSubthreadHandler(roomId, expectedRevision, verdict, note) }
+        guard var detail = roomsById[roomId] else { return .failure(.roomNotFound) }
+        guard detail.roomRevision == expectedRevision else { return .failure(.revisionConflict) }
+        detail.intent = DeskRoomIntent(verdict: verdict, note: note)
+        detail.roomRevision += 1
+        roomsById[roomId] = detail
+        // Also clear pendingSubthreads on parent room if present.
+        if let parentId = detail.origin?.parent, var parentRoom = roomsById[parentId] {
+            parentRoom.pendingSubthreads.removeAll { $0.roomId == roomId }
+            roomsById[parentId] = parentRoom
+        }
+        return .success(DeskRoomSubthreadDecisionOutcome(
+            roomId: roomId,
+            roomRevision: detail.roomRevision,
+            verdict: verdict,
+            startedFirstTurn: true
+        ))
+    }
+
+    func retryConnection() async {
+        retryCalls += 1
+    }
+}
+
+@MainActor
+@Suite("DeskWindowKit: Native AppKit Meeting Rooms Manager (PR 3)")
+struct DeskEngineRoomsTests {
+    @Test("First-run missing store shows empty state cleanly without writing and allows creating three-project room")
+    func firstRunAndThreeProjectLifecycle() async {
+        let provider = FakeRoomsProvider()
+        let model = DeskRoomManagerModel(provider: provider)
+        let controller = DeskRoomManageWindowController(
+            model: model,
+            folderPicker: { "/tmp/invented/proj-shared" },
+            filePicker: { ["/tmp/invented/proj-shared/BRIEF.md"] }
+        )
+
+        await model.refresh()
+        #expect(model.storeStatus == .missing)
+        #expect(model.rooms.isEmpty)
+        #expect(model.blockingError == nil)
+        #expect(controller.roomHeaderLabel.stringValue == DeskEngineRoomsWording.emptyRooms)
+
+        // Create Three-Project Trial Room + 3 seats (oc, tc, cc) + lead + folder + readFirst + domains + nesting.
+        await model.createRoom(
+            roomId: "fit",
+            title: "Three-Project Trial Room",
+            agentsMayAddress: true,
+            turnBudget: 3,
+            domains: ["Product", "product", "Design"]
+        )
+        #expect(model.selectedRoom?.roomId == "fit")
+        #expect(model.selectedRoom?.domains == ["product", "design"])
+
+        await model.addSeat(name: "oc", lane: "claude", folder: "/tmp/invented/proj-a", speaksFor: "Open Convo")
+        await model.addSeat(name: "tc", lane: "codex", folder: "/tmp/invented/proj-b", speaksFor: "TrueConvo")
+        await model.addSeat(name: "cc", lane: "ollama", model: "llama3.2", folder: "/tmp/invented/proj-c", speaksFor: "Convo Core")
+        #expect(model.selectedRoom?.agentMembers.count == 3)
+
+        await model.setLead(name: "oc")
+        #expect(model.selectedRoom?.lead == "oc")
+
+        await model.attachRoomFolder("/tmp/invented/proj-shared")
+        #expect(model.selectedRoom?.folder == "/tmp/invented/proj-shared")
+        #expect(controller.detachFolderButton.isEnabled)
+
+        await model.setReadFirstFiles(["/tmp/invented/proj-shared/BRIEF.md"])
+        #expect(model.selectedRoom?.readFirst == ["/tmp/invented/proj-shared/BRIEF.md"])
+
+        // >20 read-first files refused client-side cleanly.
+        await model.setReadFirstFiles(Array(repeating: "/tmp/invented/proj-shared/BRIEF.md", count: 21))
+        #expect(model.bannerMessage?.contains("20") == true)
+
+        // Create nested child room and verify orderedRoomTree indentation depth.
+        await model.createRoom(roomId: "ops", title: "Ops Check", turnBudget: 3, parent: "fit")
+        let tree = model.orderedRoomTree
+        #expect(tree.count == 2)
+        #expect(tree[0].room.roomId == "fit" && tree[0].depth == 0)
+        #expect(tree[1].room.roomId == "ops" && tree[1].depth == 1)
+
+        // Focus specific room (mirrors rooms.manageOpen signal).
+        await model.focusRoom(roomId: "fit")
+        #expect(model.selectedRoomId == "fit")
+
+        // Owner seat cannot be removed; agent seat removes cleanly.
+        await model.removeSeat(name: "owner")
+        #expect(model.bannerMessage?.contains("owner") == true)
+        await model.removeSeat(name: "cc")
+        #expect(model.selectedRoom?.agentMembers.count == 2)
+    }
+
+    @Test("Subthread decision card supports Confirm/Correct and enforces non-repeat keyboard guard")
+    func subthreadDecisionCardAndNonRepeatGuard() async {
+        let provider = FakeRoomsProvider()
+        provider.storeStatus = .ready
+        provider.roomsById["fit"] = DeskRoomDetail(
+            roomId: "fit",
+            roomRevision: 8,
+            title: "Three-Project Trial Room",
+            lead: "oc",
+            members: [
+                DeskRoomMember(name: "owner", kind: .owner),
+                DeskRoomMember(name: "oc", kind: .lane, lane: "claude"),
+            ],
+            pendingSubthreads: [
+                DeskRoomPendingSubthread(roomId: "fit--signing", title: "App signing", by: "oc"),
+            ]
+        )
+        provider.roomsById["fit--signing"] = DeskRoomDetail(
+            roomId: "fit--signing",
+            roomRevision: 2,
+            title: "App signing",
+            parent: "fit",
+            origin: DeskRoomOrigin(parent: "fit", message: 10, by: "oc"),
+            intent: nil
+        )
+
+        let model = DeskRoomManagerModel(provider: provider)
+        let controller = DeskRoomManageWindowController(model: model)
+        await model.refresh()
+        model.selectTab(.subthreads)
+
+        #expect(model.selectedSubthread?.roomId == "fit--signing")
+        #expect(model.focusedSubthreadVerdict == .confirmed)
+        #expect(!controller.subthreadCardBox.isHidden)
+
+        // Held/repeating key MUST be ignored (non-repeat keyboard guard).
+        let ignored = await model.handleSubthreadKey(characters: "c", keyCode: 8, isRepeat: true)
+        #expect(ignored)
+        #expect(provider.recordedVerdicts.isEmpty)
+
+        // Right arrow moves focus from Confirm -> Correct; Return submits Correct with note.
+        _ = await model.handleSubthreadKey(characters: "", keyCode: 124, isRepeat: false)
+        #expect(model.focusedSubthreadVerdict == .corrected)
+
+        _ = await model.handleSubthreadKey(characters: "\r", keyCode: 36, isRepeat: false, note: "Check notarization only")
+        #expect(provider.recordedVerdicts.count == 1)
+        #expect(provider.recordedVerdicts[0].roomId == "fit--signing")
+        #expect(provider.recordedVerdicts[0].expectedRevision == 2)
+        #expect(provider.recordedVerdicts[0].verdict == .corrected)
+        #expect(provider.recordedVerdicts[0].note == "Check notarization only")
+        #expect(model.selectedRoom?.pendingSubthreads.isEmpty == true)
+    }
+
+    @Test("All When It Goes Wrong states display plain-English guidance, disable unsafe writes, and keep window closable")
+    func whenItGoesWrongStates() async {
+        let provider = FakeRoomsProvider()
+        let model = DeskRoomManagerModel(provider: provider)
+        let controller = DeskRoomManageWindowController(model: model)
+
+        let blockingCases: [(DeskRoomManagerError, String)] = [
+            (.notSet, "Rooms are not set up yet"),
+            (.halfConfigured("Rooms cannot start until the engine logbook path is also configured."), "logbook"),
+            (.disconnected, "Engine is not connected"),
+            (.stopped, "Engine stopped"),
+            (.versionMismatch(seen: 3), "version 4"),
+            (.roomsLocked, "Your room safe is locked"),
+            (.roomsUnreadable, "Room store is unreadable"),
+        ]
+
+        for (error, expectedSubstring) in blockingCases {
+            provider.listHandler = { _ in .failure(error) }
+            await model.refresh()
+            #expect(model.blockingError == error)
+            #expect(!model.canMutate)
+            #expect(!controller.newRoomButton.isEnabled)
+            #expect(controller.bannerLabel.stringValue.contains(expectedSubstring))
+            #expect(!controller.retryButton.isHidden)
+            #expect(controller.window?.styleMask.contains(.closable) == true)
+        }
+
+        // Busy room store shows plain-English busy notice and offers Retry.
+        provider.listHandler = { _ in .failure(.roomsBusy) }
+        await model.refresh()
+        #expect(controller.bannerLabel.stringValue.contains("busy in another window"))
+        #expect(!controller.retryButton.isHidden)
+
+        // Retry triggers provider.retryConnection() and recovers cleanly when store becomes ready.
+        provider.listHandler = nil
+        provider.roomsById["fit"] = DeskRoomDetail(roomId: "fit", roomRevision: 3, title: "Fit Room")
+        await model.retryConnection()
+        #expect(provider.retryCalls == 1)
+        #expect(model.blockingError == nil)
+        #expect(model.canMutate)
+        #expect(model.selectedRoom?.roomId == "fit")
+
+        // Stale revisionConflict automatically reloads latest room state without clobbering.
+        provider.roomsById["fit"]?.roomRevision = 9
+        provider.roomsById["fit"]?.title = "Updated Elsewhere"
+        await model.setDomains(["security"])
+        #expect(model.bannerMessage?.contains("Room updated elsewhere") == true)
+        #expect(model.selectedRoom?.roomRevision == 9)
+        #expect(model.selectedRoom?.title == "Updated Elsewhere")
+    }
+}
