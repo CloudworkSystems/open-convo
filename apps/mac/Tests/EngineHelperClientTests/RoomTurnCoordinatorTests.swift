@@ -1999,6 +1999,189 @@ struct RoomTurnCoordinatorTests {
         #expect(await f3Helper.recordCalls.contains { $0.deliveryRequestId == f3Plan.deliveryRequestId && $0.status == "delivered" && $0.body == "Unblocked after native approval!" })
     }
 
+    @Test("Proof Check Round 4 proofs: IPv6 wireHost bracketing (P1 #2), post-sent halt retry skips sent (P1 #3), immediate native gate cancellation on Stop & timeout (P2 #1), and permanent refusal drops pendingTerminalCommits (P2 #2)")
+    func proofCheckRound4HardeningProofs() async throws {
+        let root = try Self.makeTempRoot("proof-round4")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let msg = EngineHelperRoomMessage(
+            seq: 1, id: "m1", at: "2026-12-11T00:00:00Z", type: "message",
+            from: EngineHelperRoomAuthor(name: "patrick", kind: .owner, lane: nil),
+            to: ["oc"], body: "@oc test", replyTo: nil, unavailable: nil, lead: nil
+        )
+
+        // 1. P1 #2: IPv6 literal `::1` is bracketed in both `wireHost` and `expectedActionTarget` for CONVO-CORE `HOST_RE`.
+        #expect(EngineHelperRoomUploadGatekeeper.wireHost("::1") == "[::1]")
+        #expect(EngineHelperRoomUploadGatekeeper.wireHost("[::1]") == "[::1]")
+        #expect(EngineHelperRoomUploadGatekeeper.wireHost("127.0.0.1") == "127.0.0.1")
+        #expect(
+            EngineHelperRoomUploadGatekeeper.expectedActionTarget(
+                host: "::1",
+                port: 8443,
+                method: "post",
+                path: "/v1/messages",
+                jobId: "j1"
+            ) == "POST [::1]:8443/v1/messages [job:j1]"
+        )
+
+        // 2. P1 #3: Stop during in-flight `say` where `sent` succeeds and `unknown` fails transiently (`rooms-busy`):
+        //    repeating `stopRoomWithStatus` MUST NOT re-call `sent` and MUST save `unknown(haltTurn: true)` directly!
+        let p13Helper = FakeRoomsHelper()
+        let p13Plan = Self.makeDeliveryPlan(roomId: "room-p13", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "e1111111-1111-4111-8111-111111111111", attempt: 1, transport: .localOllama, tool: .none)
+        await p13Helper.setSayAsyncHandler { _, _, _ in
+            try? await Task.sleep(for: .milliseconds(70))
+            return Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: p13Plan)
+        }
+        let p13SentCount = LockedCounter()
+        await p13Helper.setSentHandler { _, _, _, _, rev, _ in
+            _ = p13SentCount.increment()
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: rev + 1, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: nil)
+        }
+        let p13UnknownAttempts = LockedCounter()
+        await p13Helper.setUnknownHandler { _, _, _, _, _, _, _ in
+            if p13UnknownAttempts.increment() == 1 {
+                throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+            }
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 5, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: ["oc"])
+        }
+        let p13Coord = RoomTurnCoordinator(helper: p13Helper, localModelRunner: ControlledLocalRunner(immediateOutcome: .replied("Should not run")), scratchParent: root)
+        let p13Say = Task { try await p13Coord.say(roomId: "room-p13", body: "@oc go", expectedRevision: 1) }
+        try await Task.sleep(for: .milliseconds(20))
+        _ = await p13Coord.stopRoom("room-p13")
+        _ = try await p13Say.value
+        #expect(p13SentCount.current == 1)
+        #expect(await p13Coord.activeDelivery(in: "room-p13") != nil)
+
+        let p13RetryStop = await p13Coord.stopRoomWithStatus("room-p13")
+        #expect(p13RetryStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true))
+        #expect(p13SentCount.current == 1) // MUST still be 1 — never re-called `sent`!
+        #expect(p13UnknownAttempts.current == 2)
+        #expect(await p13Coord.activeDelivery(in: "room-p13") == nil)
+
+        // 3. P2 #1: Slow `nativeGateApprovalHandler` is cancelled immediately (< 2s, NOT 10s) on BOTH `stopRoom` and `turnTimeout`.
+        let fakeHome = root.appendingPathComponent("p21-home", isDirectory: true)
+        let roomsStore = root.appendingPathComponent("p21-rooms", isDirectory: true)
+        let fenceCode = root.appendingPathComponent("p21-fence", isDirectory: true)
+        let fakeBin = root.appendingPathComponent("p21-claude")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: roomsStore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fenceCode, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho ok\n".write(to: fakeBin, atomically: true, encoding: .utf8)
+        _ = chmod(fakeBin.path, 0o755)
+        let hostApprovals = ProviderHostApprovalStore(fileURL: root.appendingPathComponent("p21-approvals.json"))
+        let wc = NotificationCenter()
+        let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: wc)
+        let launcher = FencedAgentLauncher(
+            helper: FakeFenceHelperForLauncher(protectedDirs: [roomsStore.path], fenceCode: fenceCode.path, home: fakeHome.path),
+            spawner: CapturingFencedSpawner(),
+            hostApprovals: hostApprovals,
+            meteredSpend: metered,
+            workspaceCenter: wc,
+            home: fakeHome.path,
+            expectedFenceCode: fenceCode.path,
+            requiredProtectedStorePaths: [roomsStore.path],
+            runtimeDirResolver: { _, _ in [] }
+        )
+
+        actor GateEnteredSignal {
+            private var fired = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func signal() {
+                fired = true
+                let list = waiters
+                waiters.removeAll()
+                for w in list { w.resume() }
+            }
+            func wait() async {
+                if fired { return }
+                await withCheckedContinuation { waiters.append($0) }
+            }
+        }
+
+        // 3a. Cancelled by `stopRoom`
+        let gateEnteredStop = GateEnteredSignal()
+        let p21StopHelper = FakeRoomsHelper()
+        let p21StopPlan = Self.makeDeliveryPlan(roomId: "room-p21-stop", seat: "oc", lane: "claude", deliveryRequestId: "e2222222-2222-4222-8222-222222222221", attempt: 1, transport: .fencedCLI, tool: .claude, network: .proxy, requiresHostApproval: true)
+        await p21StopHelper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: p21StopPlan) }
+        let p21StopCoord = RoomTurnCoordinator(
+            helper: p21StopHelper,
+            fencedLauncher: launcher,
+            cliPolicy: RoomCLILanePolicy.defaultVerified(claudeBinary: fakeBin.path, providerHostOverride: "127.0.0.1"),
+            scratchParent: root.appendingPathComponent("p21-scratch-stop", isDirectory: true),
+            strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9999)],
+            nativeGateApprovalHandler: { _ in
+                await gateEnteredStop.signal()
+                try? await Task.sleep(for: .seconds(10))
+                return false
+            },
+            turnTimeout: .seconds(15)
+        )
+        let stopStart = Date()
+        _ = try await p21StopCoord.say(roomId: "room-p21-stop", body: "@oc gate", expectedRevision: 1)
+        await gateEnteredStop.wait()
+        let stopRes = await p21StopCoord.stopRoomWithStatus("room-p21-stop")
+        await p21StopCoord.waitForRoomIdle("room-p21-stop")
+        #expect(stopRes.saved)
+        #expect(Date().timeIntervalSince(stopStart) < 2.0)
+
+        // 3b. Cancelled by `turnTimeout`
+        let p21TimeoutHelper = FakeRoomsHelper()
+        let p21TimeoutPlan = Self.makeDeliveryPlan(roomId: "room-p21-timeout", seat: "oc", lane: "claude", deliveryRequestId: "e2222222-2222-4222-8222-222222222222", attempt: 1, transport: .fencedCLI, tool: .claude, network: .proxy, requiresHostApproval: true)
+        await p21TimeoutHelper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: p21TimeoutPlan) }
+        let p21TimeoutCoord = RoomTurnCoordinator(
+            helper: p21TimeoutHelper,
+            fencedLauncher: launcher,
+            cliPolicy: RoomCLILanePolicy.defaultVerified(claudeBinary: fakeBin.path, providerHostOverride: "127.0.0.1"),
+            scratchParent: root.appendingPathComponent("p21-scratch-timeout", isDirectory: true),
+            strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9999)],
+            nativeGateApprovalHandler: { _ in
+                try? await Task.sleep(for: .seconds(10))
+                return false
+            },
+            turnTimeout: .milliseconds(200)
+        )
+        let timeoutStart = Date()
+        _ = try await p21TimeoutCoord.say(roomId: "room-p21-timeout", body: "@oc gate-timeout", expectedRevision: 1)
+        await p21TimeoutCoord.waitForRoomIdle("room-p21-timeout")
+        #expect(Date().timeIntervalSince(timeoutStart) < 2.0)
+        #expect(await p21TimeoutHelper.recordCalls.contains { $0.deliveryRequestId == p21TimeoutPlan.deliveryRequestId && $0.status == "unknown" && $0.error == "turn-timeout" })
+
+        // 4. P2 #2: Permanent contract refusal (`invalid-transition` / `room-not-found`) MUST NOT retain stale
+        //    entries in `pendingTerminalCommits` or `activeDeliveryRequestIds()`, and `flushPendingTerminalCommits`
+        //    drops any previously retained entry if the helper later returns a permanent refusal!
+        let p22Helper = FakeRoomsHelper()
+        let p22PermPlan = Self.makeDeliveryPlan(roomId: "room-p22-perm", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "e3333333-3333-4333-8333-333333333331", attempt: 1, transport: .localOllama, tool: .none)
+        await p22Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: p22PermPlan) }
+        await p22Helper.setDeliveredHandler { _, _, _, _, _, _ in
+            throw EngineHelperV4Error.refused(reason: "invalid-transition", operation: "rooms.delivery.record")
+        }
+        let p22Coord = RoomTurnCoordinator(helper: p22Helper, localModelRunner: ControlledLocalRunner(immediateOutcome: .replied("Answer")), scratchParent: root)
+        _ = try await p22Coord.say(roomId: "room-p22-perm", body: "@oc hi", expectedRevision: 1)
+        await p22Coord.waitForRoomIdle("room-p22-perm")
+        #expect(await p22Coord.hasPendingTerminalCommit(in: "room-p22-perm") == false)
+        #expect(await p22Coord.activeDeliveryRequestIds().isEmpty)
+
+        // Now simulate a transient `rooms-busy` that retains the reply, followed by permanent `room-not-found` on flush!
+        let p22FlushHelper = FakeRoomsHelper()
+        let p22FlushPlan = Self.makeDeliveryPlan(roomId: "room-p22-flush", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "e3333333-3333-4333-8333-333333333332", attempt: 1, transport: .localOllama, tool: .none)
+        await p22FlushHelper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: p22FlushPlan) }
+        let busyThenGone = LockedCounter()
+        await p22FlushHelper.setDeliveredHandler { _, _, _, _, _, _ in
+            if busyThenGone.increment() <= 5 {
+                throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+            }
+            throw EngineHelperV4Error.refused(reason: "room-not-found", operation: "rooms.delivery.record")
+        }
+        let p22FlushCoord = RoomTurnCoordinator(helper: p22FlushHelper, localModelRunner: ControlledLocalRunner(immediateOutcome: .replied("Saved answer")), scratchParent: root)
+        _ = try await p22FlushCoord.say(roomId: "room-p22-flush", body: "@oc hi", expectedRevision: 1)
+        await p22FlushCoord.waitForRoomIdle("room-p22-flush")
+        #expect(await p22FlushCoord.hasPendingTerminalCommit(in: "room-p22-flush") == true)
+        #expect(await p22FlushCoord.activeDeliveryRequestIds() == [p22FlushPlan.deliveryRequestId])
+        _ = await p22FlushCoord.flushPendingTerminalCommits()
+        #expect(await p22FlushCoord.hasPendingTerminalCommit(in: "room-p22-flush") == false)
+        #expect(await p22FlushCoord.activeDeliveryRequestIds().isEmpty)
+    }
+
     private final class LockedCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0

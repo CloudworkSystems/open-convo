@@ -131,4 +131,26 @@ struct EngineJoinRoomsTests {
         #expect(session.state == .locked)
         await session.close()
     }
+
+    @Test("NativeRoomGateDecisionBroker.sanitizeEnvKeyName always satisfies CONVO-CORE ENV_KEY_NAME_RE (Round 4 P1 #1)")
+    func nativeRoomGateSanitizesEnvKeyNameForDecisionsContract() throws {
+        let envKeyPattern = try NSRegularExpression(pattern: "^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+        let samples: [(String, String)] = [
+            ("PROVIDER_HOST", "127.0.0.1"),
+            ("PROVIDER_HOST", "::1"),
+            ("PROVIDER_HOST", "api.anthropic.com"),
+            ("METERED_ROUTE", "gemini-metered"),
+            ("9BAD", "café.example.com:8443/v1"),
+            ("PROVIDER_HOST", String(repeating: "a.b-c", count: 40)),
+        ]
+        for (prefix, raw) in samples {
+            let key = NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: prefix, raw: raw)
+            let range = NSRange(location: 0, length: key.utf16.count)
+            #expect(envKeyPattern.firstMatch(in: key, range: range) != nil, "Invalid keyName: \(key)")
+            #expect(key.count <= 128)
+        }
+        #expect(NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: "PROVIDER_HOST", raw: "127.0.0.1") == "PROVIDER_HOST_127_0_0_1")
+        #expect(NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: "PROVIDER_HOST", raw: "::1") == "PROVIDER_HOST___1")
+        #expect(NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: "METERED_ROUTE", raw: "gemini-metered") == "METERED_ROUTE_GEMINI_METERED")
+    }
 }

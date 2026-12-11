@@ -293,7 +293,10 @@ public actor LocalOllamaRoomDriver {
             _ = flock(lockFd, LOCK_UN)
             _ = close(lockFd)
         }
-        guard flock(lockFd, LOCK_EX) == 0 else { return "local-model-pin-store-unreadable" }
+        while flock(lockFd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            return "local-model-pin-store-unreadable"
+        }
 
         // Read existing store strictly: ENOENT is a clean first run, ANY other error or malformed JSON fails closed!
         var onDisk: [String: String]

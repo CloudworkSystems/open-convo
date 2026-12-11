@@ -459,13 +459,22 @@ public actor EngineHelperRoomUploadGatekeeper: RoomProxyUploadGatekeeping {
         }
     }
 
+    /// Formats a host for CONVO-CORE `decisions.ts` `HOST_RE` (bracketing IPv6 literals like `::1` -> `[::1]`).
+    public static func wireHost(_ host: String) -> String {
+        let clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if clean.contains(":") && !(clean.hasPrefix("[") && clean.hasSuffix("]")) {
+            return "[\(clean)]"
+        }
+        return clean
+    }
+
     /// Canonical `actionTarget` format emitted by `CONVO-CORE/tca/bridge/src/helper/decisions.ts`.
     public static func expectedActionTarget(host: String,
                                             port: Int,
                                             method: String,
                                             path: String,
                                             jobId: String?) -> String {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanHost = wireHost(host)
         let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = (jobId?.isEmpty == false) ? " [job:\(jobId!)]" : ""
@@ -514,12 +523,13 @@ public actor EngineHelperRoomUploadGatekeeper: RoomProxyUploadGatekeeping {
         if pendingDecisionId == nil {
             let newDecisionId = "upload-\(UUID().uuidString.lowercased())"
             let newActionId = "act-\(UUID().uuidString.lowercased())"
+            let wireTargetHost = Self.wireHost(request.host)
             if let asked = try? await bridge.askDecision(
                 decisionId: newDecisionId,
                 actionId: newActionId,
-                description: "Allow one \(uploadMethod.rawValue) upload to \(request.host):\(request.port)\(request.path)",
+                description: "Allow one \(uploadMethod.rawValue) upload to \(wireTargetHost):\(request.port)\(request.path)",
                 details: .upload(
-                    host: request.host,
+                    host: wireTargetHost,
                     port: request.port,
                     method: uploadMethod,
                     path: request.path,
@@ -1492,6 +1502,8 @@ public actor RoomTurnCoordinator {
     private var invalidatedRetryApprovals: Set<String> = []
     private var sleepObserver: NSObjectProtocol?
     private var activeSidecars: [String: LoopbackRoomProxySidecar] = [:]
+    /// In-flight native gate approval waits keyed by `jobId`, cancelled on Stop/teardown/supersede/timeout.
+    private var activeGateTasks: [String: Task<Bool, Never>] = [:]
 
     public init(helper: any RoomCoordinatorHelperBridging,
                 fencedLauncher: FencedAgentLauncher? = nil,
@@ -1572,6 +1584,8 @@ public actor RoomTurnCoordinator {
     }
 
     /// Attempts to flush all retained uncommitted terminal replies/failures without re-running workers (F7).
+    /// Drops entries on permanent contract refusals (`invalid-transition`, `room-not-found`, etc.) while
+    /// retaining only transient busy/helper-disconnected failures (Proof Check Round 4 P2 #2).
     @discardableResult
     public func flushPendingTerminalCommits() async -> Int {
         var flushed = 0
@@ -1601,10 +1615,37 @@ public actor RoomTurnCoordinator {
                 pendingTerminalCommits.removeValue(forKey: roomId)
                 flushed += 1
             } catch {
-                // Keep retained for the next flush attempt.
+                if !Self.isRetainableTransientCommitError(error) {
+                    // Permanent contract refusal (e.g. already closed by another window/removal): drop stale entry.
+                    pendingTerminalCommits.removeValue(forKey: roomId)
+                }
             }
         }
         return flushed
+    }
+
+    private static func isRetainableTransientCommitError(_ error: Error) -> Bool {
+        if let v4Err = error as? EngineHelperV4Error {
+            switch v4Err {
+            case .refused(let reason, _):
+                return reason == "rooms-busy"
+            case .helper(let helperErr):
+                return isRetainableTransientCommitError(helperErr)
+            case .undoConflict:
+                return false
+            }
+        }
+        if let helperErr = error as? EngineHelperError {
+            switch helperErr {
+            case .refused(let reason):
+                return reason == "rooms-busy"
+            case .notRunning, .stopped, .stuck:
+                return true
+            case .badReply:
+                return false
+            }
+        }
+        return false
     }
 
     public func activeDelivery(in roomId: String) -> ActiveDeliverySnapshot? {
@@ -1791,7 +1832,8 @@ public actor RoomTurnCoordinator {
         // so `runPlanLoop` waking on `.stopped` cannot clear `activeDeliveries[roomId]` before the halt is saved (F6/F7).
         activeDeliveries[roomId]?.pendingHaltSave = true
 
-        // Cancel the local worker or proxy sidecar before recording terminal unknown.
+        // Cancel any in-flight native gate approval wait, local worker, and proxy sidecar immediately.
+        activeGateTasks.removeValue(forKey: active.jobId)?.cancel()
         if !active.isPendingRetryApproval {
             await stopLocalExecution(for: active)
         }
@@ -1872,6 +1914,7 @@ public actor RoomTurnCoordinator {
     }
 
     private func persistDurableHaltForUnstartedPlan(_ plan: EngineHelperRoomDeliveryPlan) async -> Bool {
+        var sentWasRecorded = false
         do {
             let sentReply = try await helper.recordRoomDeliverySent(
                 roomId: plan.roomId,
@@ -1882,6 +1925,7 @@ public actor RoomTurnCoordinator {
                 attempt: plan.attempt
             )
             guard sentReply.recorded else { return false }
+            sentWasRecorded = true
             let unknownReply = try await helper.recordRoomDeliveryUnknown(
                 roomId: plan.roomId,
                 deliveryRequestId: plan.deliveryRequestId,
@@ -1891,8 +1935,27 @@ public actor RoomTurnCoordinator {
                 error: "stopped-by-owner",
                 haltTurn: true
             )
+            if !unknownReply.recorded {
+                activeDeliveries[plan.roomId] = ActiveDelivery(
+                    roomId: plan.roomId,
+                    deliveryRequestId: plan.deliveryRequestId,
+                    localRunId: UUID().uuidString.lowercased(),
+                    messageSeq: plan.messageSeq,
+                    seat: plan.seat,
+                    planRevision: plan.roomRevision,
+                    attempt: plan.attempt,
+                    jobId: plan.jobId,
+                    transport: plan.fencePlan.transport,
+                    isRetry: false,
+                    isPendingRetryApproval: false,
+                    sentRecorded: true,
+                    pendingHaltSave: true
+                )
+            }
             return unknownReply.recorded
         } catch {
+            // Proof Check Round 4 P1 #3: Preserve exact `sentWasRecorded` so repeating Stop after a
+            // post-`sent` `unknown` failure skips re-sending `sent` and calls `unknown(haltTurn: true)` directly.
             activeDeliveries[plan.roomId] = ActiveDelivery(
                 roomId: plan.roomId,
                 deliveryRequestId: plan.deliveryRequestId,
@@ -1905,7 +1968,7 @@ public actor RoomTurnCoordinator {
                 transport: plan.fencePlan.transport,
                 isRetry: false,
                 isPendingRetryApproval: false,
-                sentRecorded: false,
+                sentRecorded: sentWasRecorded,
                 pendingHaltSave: true
             )
             return false
@@ -1920,7 +1983,7 @@ public actor RoomTurnCoordinator {
         teardownEpoch &+= 1
         let snapshot = Array(activeDeliveries.values)
 
-        // Phase 1: Immediately invalidate epochs, halt attempts, and close ALL proxy sidecars synchronously.
+        // Phase 1: Immediately invalidate epochs, halt attempts, cancel gate waits, and close ALL proxy sidecars synchronously.
         for active in snapshot {
             roomStopEpoch[active.roomId] = (roomStopEpoch[active.roomId] ?? 0) &+ 1
             let key = Self.attemptKey(deliveryRequestId: active.deliveryRequestId, attempt: active.attempt)
@@ -1928,8 +1991,13 @@ public actor RoomTurnCoordinator {
             if active.isPendingRetryApproval {
                 invalidatedRetryApprovals.insert(active.deliveryRequestId)
             }
+            activeGateTasks.removeValue(forKey: active.jobId)?.cancel()
             activeSidecars.removeValue(forKey: active.jobId)?.stop()
         }
+        for (_, gateTask) in activeGateTasks {
+            gateTask.cancel()
+        }
+        activeGateTasks.removeAll()
 
         // Phase 2: Signal cancellation to EVERY running worker & Ollama turn in parallel (never serialized behind helper I/O!).
         let launcher = await fencedLauncherProvider()
@@ -2204,15 +2272,18 @@ public actor RoomTurnCoordinator {
                             attemptIdx += 1
                             continue
                         }
-                        // F7: Retain uncommitted failure so a busy store never strands `sent`!
-                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
-                            roomId: plan.roomId,
-                            deliveryRequestId: plan.deliveryRequestId,
-                            messageSeq: plan.messageSeq,
-                            seat: plan.seat,
-                            attempt: plan.attempt,
-                            payload: .unknown(error: errorCode, haltTurn: false)
-                        )
+                        // F7 + Proof Check Round 4 P2 #2: Retain uncommitted failure ONLY for transient
+                        // busy/disconnected errors (never permanent contract refusals).
+                        if Self.isRetainableTransientCommitError(error) {
+                            pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                                roomId: plan.roomId,
+                                deliveryRequestId: plan.deliveryRequestId,
+                                messageSeq: plan.messageSeq,
+                                seat: plan.seat,
+                                attempt: plan.attempt,
+                                payload: .unknown(error: errorCode, haltTurn: false)
+                            )
+                        }
                         clearActiveIfMatching(plan)
                         return nil
                     }
@@ -2250,15 +2321,17 @@ public actor RoomTurnCoordinator {
                             attemptIdx += 1
                             continue
                         }
-                        // F7: Retain completed reply without re-running the worker when the store stays busy!
-                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
-                            roomId: plan.roomId,
-                            deliveryRequestId: plan.deliveryRequestId,
-                            messageSeq: plan.messageSeq,
-                            seat: plan.seat,
-                            attempt: plan.attempt,
-                            payload: .delivered(body: body)
-                        )
+                        // F7 + P2 #2: Retain completed reply ONLY for transient busy/disconnected errors.
+                        if Self.isRetainableTransientCommitError(v4Err) {
+                            pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                                roomId: plan.roomId,
+                                deliveryRequestId: plan.deliveryRequestId,
+                                messageSeq: plan.messageSeq,
+                                seat: plan.seat,
+                                attempt: plan.attempt,
+                                payload: .delivered(body: body)
+                            )
+                        }
                         clearActiveIfMatching(plan)
                         return nil
                     } catch let helperErr as EngineHelperError {
@@ -2270,25 +2343,19 @@ public actor RoomTurnCoordinator {
                             attemptIdx += 1
                             continue
                         }
-                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
-                            roomId: plan.roomId,
-                            deliveryRequestId: plan.deliveryRequestId,
-                            messageSeq: plan.messageSeq,
-                            seat: plan.seat,
-                            attempt: plan.attempt,
-                            payload: .delivered(body: body)
-                        )
+                        if Self.isRetainableTransientCommitError(helperErr) {
+                            pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                                roomId: plan.roomId,
+                                deliveryRequestId: plan.deliveryRequestId,
+                                messageSeq: plan.messageSeq,
+                                seat: plan.seat,
+                                attempt: plan.attempt,
+                                payload: .delivered(body: body)
+                            )
+                        }
                         clearActiveIfMatching(plan)
                         return nil
                     } catch {
-                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
-                            roomId: plan.roomId,
-                            deliveryRequestId: plan.deliveryRequestId,
-                            messageSeq: plan.messageSeq,
-                            seat: plan.seat,
-                            attempt: plan.attempt,
-                            payload: .delivered(body: body)
-                        )
                         clearActiveIfMatching(plan)
                         return nil
                     }
@@ -2497,18 +2564,23 @@ public actor RoomTurnCoordinator {
             placeholderBindings: placeholderBindings
         )
 
-        // F10: Enforce a bounded execution deadline so a silent/wedged worker cannot hold the room forever.
+        // F10 + Proof Check Round 4 P2 #1: Enforce a bounded execution deadline cancelling both
+        // any active fenced worker AND any in-flight native gate approval wait immediately!
         let timedOut = LockedFlag()
         let timeout = self.turnTimeout
         let jobId = plan.jobId
-        let timeoutTask = Task {
+        let timeoutTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: timeout)
                 timedOut.set()
+                await self?.cancelGateWait(forJobId: jobId)
                 _ = await launcher.cancelJob(jobId: jobId)
             } catch {}
         }
-        defer { timeoutTask.cancel() }
+        defer {
+            timeoutTask.cancel()
+            activeGateTasks.removeValue(forKey: jobId)?.cancel()
+        }
 
         // F3: Allow at most two native gate-approval prompts (provider host + metered spend) wired to
         // the native Decision Inbox so a fresh Test setup can approve and launch without dead-ending.
@@ -2545,7 +2617,12 @@ public actor RoomTurnCoordinator {
                 case .providerHostNotApproved(let providerId, let host):
                     if gatePromptsUsed < 2, let handler = nativeGateApprovalHandler, !host.isEmpty {
                         gatePromptsUsed += 1
-                        if await handler(.providerHost(providerId: providerId, host: host, jobId: plan.jobId)), !timedOut.get() {
+                        let approved = await runCancellableGateApproval(
+                            jobId: plan.jobId,
+                            request: .providerHost(providerId: providerId, host: host, jobId: plan.jobId),
+                            handler: handler
+                        )
+                        if approved, !timedOut.get() {
                             continue
                         }
                     }
@@ -2554,7 +2631,12 @@ public actor RoomTurnCoordinator {
                 case .meteredSpendNotConfirmed(let providerId, let route):
                     if gatePromptsUsed < 2, let handler = nativeGateApprovalHandler, !route.isEmpty {
                         gatePromptsUsed += 1
-                        if await handler(.meteredSpend(providerId: providerId, chargeableRoute: route, jobId: plan.jobId)), !timedOut.get() {
+                        let approved = await runCancellableGateApproval(
+                            jobId: plan.jobId,
+                            request: .meteredSpend(providerId: providerId, chargeableRoute: route, jobId: plan.jobId),
+                            handler: handler
+                        )
+                        if approved, !timedOut.get() {
                             continue
                         }
                     }
@@ -2577,11 +2659,28 @@ public actor RoomTurnCoordinator {
         }
     }
 
+    private func cancelGateWait(forJobId jobId: String) {
+        activeGateTasks.removeValue(forKey: jobId)?.cancel()
+    }
+
+    private func runCancellableGateApproval(jobId: String,
+                                            request: RoomNativeGateRequest,
+                                            handler: @escaping @Sendable (RoomNativeGateRequest) async -> Bool) async -> Bool {
+        let task = Task<Bool, Never> {
+            await handler(request)
+        }
+        activeGateTasks[jobId] = task
+        let approved = await task.value
+        activeGateTasks.removeValue(forKey: jobId)
+        return approved && !task.isCancelled
+    }
+
     // MARK: Cancellation Helpers
 
     private func cancelSupersededLocalDelivery(_ existing: ActiveDelivery) async {
         let key = Self.attemptKey(deliveryRequestId: existing.deliveryRequestId, attempt: existing.attempt)
         supersededAttempts.insert(key)
+        activeGateTasks.removeValue(forKey: existing.jobId)?.cancel()
         if existing.isPendingRetryApproval {
             invalidatedRetryApprovals.insert(existing.deliveryRequestId)
         } else {

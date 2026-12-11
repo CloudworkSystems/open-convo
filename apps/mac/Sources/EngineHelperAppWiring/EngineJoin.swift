@@ -773,7 +773,7 @@ extension EngineJoin {
 /// Bridges `RoomTurnCoordinator` provider-host & metered-spend gates directly into the native
 /// AppKit Decision Inbox (`decisions.ask(fenceKind: .keyBrokerFirstUse)` -> owner clicks Approve in
 /// `EngineHelperDeskControls.decide(...)` -> persists/confirms in `EngineHelperTestRoomGates` -> claims & finishes) (F3).
-private actor NativeRoomGateDecisionBroker {
+actor NativeRoomGateDecisionBroker {
     private let bridge: any RoomUploadDecisionBridging
     private let gates: EngineHelperTestRoomGates
     private var pendingByDecisionId: [String: RoomNativeGateRequest] = [:]
@@ -781,6 +781,26 @@ private actor NativeRoomGateDecisionBroker {
     init(bridge: any RoomUploadDecisionBridging, gates: EngineHelperTestRoomGates) {
         self.bridge = bridge
         self.gates = gates
+    }
+
+    /// Sanitizes an arbitrary host/route into a valid `ENV_KEY_NAME_RE` (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+    /// accepted by CONVO-CORE `decisions.ts` for `key-broker-first-use`, while keeping the readable
+    /// host/route in `description` (Proof Check Round 4 P1 #1).
+    nonisolated static func sanitizeEnvKeyName(prefix: String, raw: String) -> String {
+        let cleanPrefix = prefix.uppercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_")) ? ch : "_"
+        }
+        let mappedRaw = raw.uppercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_")) ? ch : "_"
+        }
+        var combined = String(cleanPrefix) + "_" + String(mappedRaw)
+        if combined.isEmpty || !(combined.first!.isASCII && (combined.first!.isLetter || combined.first! == "_")) {
+            combined = "_" + combined
+        }
+        if combined.count > 128 {
+            combined = String(combined.prefix(128))
+        }
+        return combined
     }
 
     func handleNativeApproval(decisionId: String) async {
@@ -795,12 +815,12 @@ private actor NativeRoomGateDecisionBroker {
         switch request {
         case .providerHost(let providerId, let host, let jid):
             service = providerId
-            keyName = host
+            keyName = Self.sanitizeEnvKeyName(prefix: "PROVIDER_HOST", raw: host)
             description = "Approve provider host \(host) for \(providerId) room seat"
             jobId = jid
         case .meteredSpend(let providerId, let route, let jid):
             service = providerId
-            keyName = route
+            keyName = Self.sanitizeEnvKeyName(prefix: "METERED_ROUTE", raw: route)
             description = "Confirm metered route \(route) spend for \(providerId) room seat"
             jobId = jid
         }
@@ -820,7 +840,8 @@ private actor NativeRoomGateDecisionBroker {
             if let status = try? await bridge.decisionStatus(decisionId: asked.decisionId) {
                 let card = status.decision
                 if card.state == "approved" {
-                    guard let digest = card.digest, !digest.isEmpty,
+                    guard !Task.isCancelled,
+                          let digest = card.digest, !digest.isEmpty,
                           let claimId = try? await bridge.claimDecision(
                               decisionId: card.decisionId,
                               actionId: card.actionId,
