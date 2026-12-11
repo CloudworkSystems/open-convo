@@ -22,7 +22,7 @@ export interface SigmaAtlasProps {
   onSession: (id: string) => void;
 }
 
-type AtlasFilter = 'all' | 'broken' | 'orphan' | 'duplicate' | 'conflict' | 'desk';
+type AtlasFilter = 'all' | 'broken' | 'orphan' | 'duplicate' | 'too-long' | 'conflict' | 'desk';
 
 interface GraphNodeAttrs {
   x: number;
@@ -30,7 +30,7 @@ interface GraphNodeAttrs {
   size: number;
   color: string;
   label: string;
-  shape: 'circle' | 'square' | 'diamond';
+  shape: 'circle' | 'square' | 'diamond' | 'triangle';
 }
 
 interface GraphEdgeAttrs {
@@ -39,6 +39,42 @@ interface GraphEdgeAttrs {
   dashSize: number;
   gapSize: number;
 }
+
+interface AtlasThemeColors {
+  theme: 'dark' | 'light';
+  labelColor: string;
+  backdropColor: string;
+  backdropBorderColor: string;
+  backdropShadowColor: string;
+  accentColor: string;
+  dimmedColor: string;
+}
+
+interface AtlasContextMenuState {
+  nodeId: string;
+  x: number;
+  y: number;
+}
+
+const DARK_THEME_FALLBACK: AtlasThemeColors = {
+  theme: 'dark',
+  labelColor: '#f7f2ee',
+  backdropColor: '#2b2320',
+  backdropBorderColor: 'rgba(247, 242, 238, 0.24)',
+  backdropShadowColor: 'rgba(0, 0, 0, 0.55)',
+  accentColor: '#e87954',
+  dimmedColor: '#4e443e',
+};
+
+const LIGHT_THEME_FALLBACK: AtlasThemeColors = {
+  theme: 'light',
+  labelColor: '#17110E',
+  backdropColor: '#EEE4DA',
+  backdropBorderColor: 'rgba(23, 17, 14, 0.24)',
+  backdropShadowColor: 'rgba(23, 17, 14, 0.18)',
+  accentColor: '#c4493b',
+  dimmedColor: '#cfc9be',
+};
 
 const KIND_LABELS: Record<AtlasNodeKind, string> = {
   'wiki-note': 'Wiki note',
@@ -63,6 +99,34 @@ const FLAG_LABELS: Record<AtlasHealthFlag, string> = {
   conflict: 'Conflict',
 };
 
+function isSigmaParsableColor(value: string): boolean {
+  return value.startsWith('#') || value.startsWith('rgb');
+}
+
+function readAtlasThemeColors(element: HTMLElement | null): AtlasThemeColors {
+  const themedRoot = element?.closest?.('[data-theme]') ?? (typeof document !== 'undefined' ? document.documentElement : null);
+  const rawTheme = themedRoot?.getAttribute?.('data-theme');
+  const theme: 'dark' | 'light' = rawTheme === 'light' ? 'light' : 'dark';
+  const fallback = theme === 'light' ? LIGHT_THEME_FALLBACK : DARK_THEME_FALLBACK;
+  if (!element || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return fallback;
+  }
+  const style = window.getComputedStyle(element);
+  const pick = (token: string, defaultColor: string) => {
+    const value = style.getPropertyValue(token).trim();
+    return isSigmaParsableColor(value) ? value : defaultColor;
+  };
+  return {
+    theme,
+    labelColor: pick('--tca-text-primary', fallback.labelColor),
+    backdropColor: pick('--tca-surface-2', fallback.backdropColor),
+    backdropBorderColor: pick('--tca-border-default', fallback.backdropBorderColor),
+    backdropShadowColor: fallback.backdropShadowColor,
+    accentColor: pick('--tca-accent-strong', fallback.accentColor),
+    dimmedColor: fallback.dimmedColor,
+  };
+}
+
 function detectWebGL2(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
   if (typeof WebGL2RenderingContext === 'undefined') return false;
@@ -79,17 +143,19 @@ function detectWebGL2(): boolean {
 }
 
 function nodeColor(node: AtlasSceneNode): string {
-  if (node.kind === 'missing-target' || node.healthFlags.includes('conflict')) return '#c4493b';
-  if (node.healthFlags.includes('orphan') || node.healthFlags.includes('duplicate')) return '#c2852a';
+  if (node.kind === 'missing-target' || node.healthFlags.includes('conflict')) return '#d95d50';
+  if (node.healthFlags.includes('orphan') || node.healthFlags.includes('duplicate')) return '#d49b3b';
+  if (node.healthFlags.includes('too-long')) return '#9c72c7';
   if (node.kind === 'domain') return '#d46a2e';
-  if (node.kind === 'session') return '#2f7f78';
-  if (node.kind === 'work') return '#8d6b38';
-  return '#4f6d8c';
+  if (node.kind === 'session') return '#2f948b';
+  if (node.kind === 'work') return '#9c7b48';
+  return '#5d89b8';
 }
 
-function nodeShape(node: AtlasSceneNode): 'circle' | 'square' | 'diamond' {
+function nodeShape(node: AtlasSceneNode): 'circle' | 'square' | 'diamond' | 'triangle' {
   if (node.kind === 'missing-target') return 'diamond';
   if (node.kind === 'domain') return 'square';
+  if (node.healthFlags.includes('too-long')) return 'triangle';
   return 'circle';
 }
 
@@ -97,21 +163,22 @@ function nodeSize(node: AtlasSceneNode): number {
   const degree = node.degree.in + node.degree.out;
   if (node.kind === 'missing-target') return 9;
   if (node.kind === 'domain') return Math.min(18, 12 + degree);
+  if (node.healthFlags.includes('too-long')) return Math.min(17, 11 + degree * 1.3);
   return Math.min(16, 8 + degree * 1.4);
 }
 
 function edgeStyle(edge: AtlasSceneEdge): GraphEdgeAttrs {
   if (edge.status === 'broken' || edge.kind === 'broken-link') {
-    return { color: '#c4493b', size: 2, dashSize: 8, gapSize: 5 };
+    return { color: '#d95d50', size: 2, dashSize: 8, gapSize: 5 };
   }
   if (edge.status === 'proposed' || edge.kind === 'proposed-edge') {
-    return { color: '#8a5ca8', size: 1.8, dashSize: 6, gapSize: 4 };
+    return { color: '#9c72c7', size: 1.8, dashSize: 6, gapSize: 4 };
   }
   if (edge.kind === 'status-edge') {
     return { color: '#d46a2e', size: 2.2, dashSize: 10_000, gapSize: 0 };
   }
   if (edge.kind === 'side-chat-of') {
-    return { color: '#2f7f78', size: 1.6, dashSize: 5, gapSize: 4 };
+    return { color: '#2f948b', size: 1.6, dashSize: 5, gapSize: 4 };
   }
   return { color: '#9aa3ad', size: 1.5, dashSize: 10_000, gapSize: 0 };
 }
@@ -167,6 +234,15 @@ function buildGraphFromScene(nodes: readonly AtlasSceneNode[], edges: readonly A
   return graph;
 }
 
+function clampMenuPosition(clientX: number, clientY: number): { x: number; y: number } {
+  const maxWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const maxHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+  return {
+    x: Math.max(8, Math.min(clientX, maxWidth - 232)),
+    y: Math.max(8, Math.min(clientY, maxHeight - 160)),
+  };
+}
+
 export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasProps) {
   const scene = useMemo(
     () =>
@@ -184,13 +260,21 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
   const [retryCount, setRetryCount] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [graphReady, setGraphReady] = useState(false);
+  const [mountCount, setMountCount] = useState(0);
+  const [themeColors, setThemeColors] = useState<AtlasThemeColors>(DARK_THEME_FALLBACK);
+  const [contextMenu, setContextMenu] = useState<AtlasContextMenuState | null>(null);
 
+  const rootRef = useRef<HTMLElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const sigmaRef = useRef<Sigma<GraphNodeAttrs, GraphEdgeAttrs> | null>(null);
   const graphRef = useRef<Graph<GraphNodeAttrs, GraphEdgeAttrs> | null>(null);
   const hoveredRef = useRef<string | null>(null);
   const selectedRef = useRef<string | null>(null);
+  const prevHighlightedRef = useRef<string | null>(null);
+  const themeColorsRef = useRef<AtlasThemeColors>(themeColors);
   selectedRef.current = selectedId;
+  themeColorsRef.current = themeColors;
 
   const onDomainRef = useRef(onDomain);
   onDomainRef.current = onDomain;
@@ -198,6 +282,8 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
   onSessionRef.current = onSession;
 
   const nodeById = useMemo(() => new Map(scene.nodes.map((node) => [node.id, node])), [scene.nodes]);
+  const nodeByIdRef = useRef(nodeById);
+  nodeByIdRef.current = nodeById;
 
   const brokenNodeIds = useMemo(() => {
     const ids = new Set<string>();
@@ -210,12 +296,13 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     return ids;
   }, [scene.edges]);
 
-  const { visibleNodes, visibleEdges } = useMemo(() => {
+  const { visibleNodes, visibleEdges, visibleNodeIds } = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     const matched = scene.nodes.filter((node) => {
       if (filter === 'broken' && !brokenNodeIds.has(node.id) && node.kind !== 'missing-target') return false;
       if (filter === 'orphan' && !node.healthFlags.includes('orphan')) return false;
       if (filter === 'duplicate' && !node.healthFlags.includes('duplicate')) return false;
+      if (filter === 'too-long' && !node.healthFlags.includes('too-long')) return false;
       if (filter === 'conflict' && !node.healthFlags.includes('conflict')) return false;
       if (filter === 'desk' && node.kind !== 'domain' && node.kind !== 'session' && node.kind !== 'work') return false;
       if (!normalizedQuery) return true;
@@ -228,15 +315,23 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     });
     const visibleIds = new Set(matched.map((node) => node.id));
     const edges = scene.edges.filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target));
-    return { visibleNodes: matched, visibleEdges: edges };
+    return { visibleNodes: matched, visibleEdges: edges, visibleNodeIds: visibleIds };
   }, [scene.nodes, scene.edges, query, filter, brokenNodeIds]);
 
+  const visibleNodeIdsRef = useRef(visibleNodeIds);
+  visibleNodeIdsRef.current = visibleNodeIds;
+
   const selectedNode = useMemo(() => {
-    if (selectedId && visibleNodes.some((node) => node.id === selectedId)) {
+    if (selectedId && visibleNodeIds.has(selectedId)) {
       return nodeById.get(selectedId) ?? null;
     }
     return null;
-  }, [selectedId, visibleNodes, nodeById]);
+  }, [selectedId, visibleNodeIds, nodeById]);
+
+  const contextMenuNode = useMemo(
+    () => (contextMenu ? nodeById.get(contextMenu.nodeId) ?? null : null),
+    [contextMenu, nodeById],
+  );
 
   const selectedOutgoing = useMemo(
     () => (selectedNode ? visibleEdges.filter((edge) => edge.source === selectedNode.id) : []),
@@ -249,8 +344,15 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
   );
 
   const openRecord = useCallback((node: AtlasSceneNode) => {
+    setContextMenu(null);
     if (node.kind === 'domain') onDomainRef.current(node.recordId);
     else if (node.kind === 'session') onSessionRef.current(node.recordId);
+  }, []);
+
+  const openNodeContextMenu = useCallback((nodeId: string, clientX: number, clientY: number) => {
+    const pos = clampMenuPosition(clientX, clientY);
+    setSelectedId(nodeId);
+    setContextMenu({ nodeId, x: pos.x, y: pos.y });
   }, []);
 
   const resetFilters = useCallback(() => {
@@ -266,11 +368,72 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
 
   const showFallback = webglUnavailable || viewMode === 'list';
 
+  // Keep Sigma label and backdrop colors synchronized with Desk's active dark/light theme.
   useEffect(() => {
-    if (showFallback || visibleNodes.length === 0) {
+    const syncTheme = () => {
+      const next = readAtlasThemeColors(rootRef.current);
+      themeColorsRef.current = next;
+      setThemeColors(next);
+      sigmaRef.current?.refresh({ skipIndexation: true });
+    };
+    syncTheme();
+
+    const themedRoot = rootRef.current?.closest?.('[data-theme]') ?? document.documentElement;
+    const observer = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => syncTheme())
+      : null;
+    observer?.observe(themedRoot, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    if (themedRoot !== document.documentElement) {
+      observer?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    }
+
+    const media = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null;
+    media?.addEventListener?.('change', syncTheme);
+
+    return () => {
+      observer?.disconnect();
+      media?.removeEventListener?.('change', syncTheme);
+    };
+  }, []);
+
+  // Dismiss context menu on outside pointerdown, Escape, or window blur.
+  useEffect(() => {
+    if (!contextMenu) return;
+    const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('button');
+    firstItem?.focus();
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (menuRef.current && event.target instanceof Node && !menuRef.current.contains(event.target)) {
+        setContextMenu(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setContextMenu(null);
+      }
+    };
+    const onBlur = () => setContextMenu(null);
+
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [contextMenu]);
+
+  // Mount Sigma once per scene/mode (filtering updates visibility via reducers without rebuilding the graph or resetting camera).
+  useEffect(() => {
+    if (showFallback) {
       sigmaRef.current?.kill();
       sigmaRef.current = null;
       graphRef.current = null;
+      prevHighlightedRef.current = null;
       setGraphReady(false);
       return;
     }
@@ -296,6 +459,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
         instance = null;
       }
       sigmaRef.current = null;
+      prevHighlightedRef.current = null;
       setGraphReady(false);
       setWebglUnavailable(true);
     };
@@ -308,13 +472,22 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
         ]);
         if (cancelled || !stageRef.current) return;
 
-        const graph = buildGraphFromScene(visibleNodes, visibleEdges);
+        const graph = buildGraphFromScene(scene.nodes, scene.edges);
         graphRef.current = graph;
+
+        const initialTheme = readAtlasThemeColors(rootRef.current);
+        themeColorsRef.current = initialTheme;
+        setThemeColors(initialTheme);
 
         instance = new SigmaCtor<GraphNodeAttrs, GraphEdgeAttrs>(graph, stageRef.current, {
           primitives: {
             nodes: {
-              shapes: [rendering.sdfCircle(), rendering.sdfSquare(), rendering.sdfDiamond()],
+              shapes: [
+                rendering.sdfCircle(),
+                rendering.sdfSquare(),
+                rendering.sdfDiamond(),
+                rendering.sdfTriangle(),
+              ],
               variables: {},
               layers: [rendering.layerFill()],
               label: {},
@@ -341,9 +514,13 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
             nodes: {
               ...DEFAULT_STYLES.nodes,
               shape: { attribute: 'shape', defaultValue: 'circle' },
+              labelColor: initialTheme.labelColor,
+              backdropColor: initialTheme.backdropColor,
+              backdropShadowColor: initialTheme.backdropShadowColor,
             },
             edges: {
               ...DEFAULT_STYLES.edges,
+              labelColor: initialTheme.labelColor,
             },
           },
           settings: {
@@ -357,57 +534,128 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
             enableNodeDrag: false,
           },
           nodeReducer: (key, data) => {
+            const visibleIds = visibleNodeIdsRef.current;
+            if (!visibleIds.has(key)) {
+              return {
+                ...data,
+                visibility: 'hidden',
+                labelVisibility: 'hidden',
+                backdropVisibility: 'hidden',
+              };
+            }
+
+            const theme = themeColorsRef.current;
             const hovered = hoveredRef.current;
             const current = selectedRef.current;
-            if (hovered && graph.hasNode(hovered)) {
+            const base = {
+              ...data,
+              visibility: 'visible' as const,
+              labelColor: theme.labelColor,
+              backdropColor: theme.backdropColor,
+              backdropShadowColor: theme.backdropShadowColor,
+              backdropCornerRadius: 6,
+              backdropArea: 'both' as const,
+            };
+
+            if (hovered && graph.hasNode(hovered) && visibleIds.has(hovered)) {
               const isRelated = key === hovered || graph.areNeighbors(hovered, key);
-              if (!isRelated) {
+              if (!isRelated && key !== current) {
                 return {
-                  ...data,
-                  color: '#cfc9be',
+                  ...base,
+                  color: theme.dimmedColor,
                   opacity: 0.25,
                   labelVisibility: 'hidden',
+                  backdropVisibility: 'hidden',
+                };
+              }
+              if (key === current) {
+                return {
+                  ...base,
+                  size: data.size * 1.45,
+                  labelVisibility: 'visible',
+                  backdropVisibility: 'visible',
+                  backdropBorderColor: theme.accentColor,
+                  backdropBorderWidth: 2,
+                  backdropPadding: 8,
+                  zIndex: 3,
                 };
               }
               return {
-                ...data,
-                highlighted: key === hovered,
+                ...base,
+                size: key === hovered ? data.size * 1.2 : data.size,
                 labelVisibility: 'visible',
+                backdropVisibility: key === hovered ? 'visible' : 'hidden',
+                backdropBorderColor: theme.backdropBorderColor,
+                backdropBorderWidth: 1,
+                backdropPadding: 6,
                 zIndex: key === hovered ? 2 : 1,
               };
             }
+
             if (current === key) {
               return {
-                ...data,
-                highlighted: true,
+                ...base,
+                size: data.size * 1.45,
                 labelVisibility: 'visible',
-                zIndex: 2,
+                backdropVisibility: 'visible',
+                backdropBorderColor: theme.accentColor,
+                backdropBorderWidth: 2,
+                backdropPadding: 8,
+                zIndex: 3,
               };
             }
-            return data;
+
+            return {
+              ...base,
+              backdropVisibility: 'hidden',
+            };
           },
           edgeReducer: (key, data) => {
+            const visibleIds = visibleNodeIdsRef.current;
+            const source = graph.source(key);
+            const target = graph.target(key);
+            if (!visibleIds.has(source) || !visibleIds.has(target)) {
+              return {
+                ...data,
+                visibility: 'hidden',
+                labelVisibility: 'hidden',
+              };
+            }
+
             const hovered = hoveredRef.current;
-            if (hovered && graph.hasNode(hovered)) {
-              const source = graph.source(key);
-              const target = graph.target(key);
+            if (hovered && graph.hasNode(hovered) && visibleIds.has(hovered)) {
               if (source !== hovered && target !== hovered) {
                 return {
                   ...data,
+                  visibility: 'visible',
                   opacity: 0.12,
                 };
               }
               return {
                 ...data,
+                visibility: 'visible',
                 opacity: 1,
                 size: data.size + 0.6,
               };
             }
-            return data;
+            return {
+              ...data,
+              visibility: 'visible',
+            };
           },
         });
 
+        // Apply initial visibility and selection states right after mount.
+        graph.forEachNode((nodeKey) => {
+          instance?.setNodeState(nodeKey, {
+            isHidden: !visibleNodeIdsRef.current.has(nodeKey),
+            isHighlighted: nodeKey === selectedRef.current,
+          });
+        });
+        prevHighlightedRef.current = selectedRef.current;
+
         instance.on('enterNode', ({ node }) => {
+          if (!visibleNodeIdsRef.current.has(node)) return;
           hoveredRef.current = node;
           instance?.refresh({ skipIndexation: true });
         });
@@ -416,19 +664,36 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
           instance?.refresh({ skipIndexation: true });
         });
         instance.on('clickNode', ({ node }) => {
+          if (!visibleNodeIdsRef.current.has(node)) return;
+          setContextMenu(null);
           setSelectedId(node);
-          instance?.refresh({ skipIndexation: true });
+          stageRef.current?.focus({ preventScroll: true });
         });
         instance.on('doubleClickNode', ({ node, preventSigmaDefault }) => {
+          if (!visibleNodeIdsRef.current.has(node)) return;
           preventSigmaDefault();
-          const target = nodeById.get(node);
+          const target = nodeByIdRef.current.get(node);
           if (target && (target.kind === 'domain' || target.kind === 'session')) {
             openRecord(target);
           }
         });
+        instance.on('rightClickNode', ({ node, event, preventSigmaDefault }) => {
+          if (!visibleNodeIdsRef.current.has(node)) return;
+          preventSigmaDefault();
+          event.original.preventDefault();
+          const mouseEvent = event.original as MouseEvent;
+          const rect = stageRef.current?.getBoundingClientRect();
+          const clientX = typeof mouseEvent.clientX === 'number' ? mouseEvent.clientX : (rect?.left ?? 0) + event.x;
+          const clientY = typeof mouseEvent.clientY === 'number' ? mouseEvent.clientY : (rect?.top ?? 0) + event.y;
+          openNodeContextMenu(node, clientX, clientY);
+        });
         instance.on('clickStage', () => {
+          setContextMenu(null);
           setSelectedId(null);
-          instance?.refresh({ skipIndexation: true });
+        });
+        instance.on('rightClickStage', ({ event }) => {
+          event.original.preventDefault();
+          setContextMenu(null);
         });
         instance.on('webglContextLost', () => handleContextLost());
 
@@ -436,6 +701,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
         stageCanvas.addEventListener('webglcontextlost', handleContextLost);
 
         sigmaRef.current = instance;
+        setMountCount((count) => count + 1);
         setGraphReady(true);
       } catch {
         if (!cancelled) {
@@ -450,6 +716,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     return () => {
       cancelled = true;
       hoveredRef.current = null;
+      prevHighlightedRef.current = null;
       if (stageCanvas) {
         stageCanvas.removeEventListener('webglcontextlost', handleContextLost);
       }
@@ -460,11 +727,37 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
       graphRef.current = null;
       setGraphReady(false);
     };
-  }, [showFallback, visibleNodes, visibleEdges, retryCount, nodeById, openRecord]);
+  }, [showFallback, scene, retryCount, openRecord, openNodeContextMenu]);
 
+  // Update node visibility in-place when search or filter pills change (no rebuild or camera jump).
   useEffect(() => {
-    sigmaRef.current?.refresh({ skipIndexation: true });
-  }, [selectedId]);
+    const instance = sigmaRef.current;
+    const graph = graphRef.current;
+    if (!instance || !graph) return;
+    if (hoveredRef.current && !visibleNodeIds.has(hoveredRef.current)) {
+      hoveredRef.current = null;
+    }
+    graph.forEachNode((nodeKey) => {
+      instance.setNodeState(nodeKey, { isHidden: !visibleNodeIds.has(nodeKey) });
+    });
+    instance.refresh({ skipIndexation: true });
+  }, [visibleNodeIds, graphReady]);
+
+  // Synchronize Sigma v4 node highlight state with the selected node.
+  useEffect(() => {
+    const instance = sigmaRef.current;
+    const graph = graphRef.current;
+    if (!instance || !graph) return;
+    const previous = prevHighlightedRef.current;
+    if (previous && previous !== selectedId && graph.hasNode(previous)) {
+      instance.setNodeState(previous, { isHighlighted: false });
+    }
+    if (selectedId && graph.hasNode(selectedId)) {
+      instance.setNodeState(selectedId, { isHighlighted: true });
+    }
+    prevHighlightedRef.current = selectedId;
+    instance.refresh({ skipIndexation: true });
+  }, [selectedId, graphReady]);
 
   const zoomCamera = (direction: 'in' | 'out') => {
     const camera = sigmaRef.current?.getCamera();
@@ -477,21 +770,38 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     void sigmaRef.current?.getCamera().reset({ duration: 180 });
   };
 
+  const handleStageKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Enter' && selectedNode && (selectedNode.kind === 'domain' || selectedNode.kind === 'session')) {
+      event.preventDefault();
+      openRecord(selectedNode);
+    } else if (event.key === 'Escape') {
+      if (contextMenu) setContextMenu(null);
+      else setSelectedId(null);
+    }
+  };
+
   const counts = {
     all: scene.nodes.length,
     broken: scene.healthSummary.brokenLinks,
     orphan: scene.healthSummary.orphans,
     duplicate: scene.healthSummary.duplicates,
+    tooLong: scene.healthSummary.tooLong,
     conflict: scene.healthSummary.conflicts,
     desk: scene.nodes.filter((n) => n.kind === 'domain' || n.kind === 'session' || n.kind === 'work').length,
   };
 
   return (
     <section
+      ref={rootRef}
       className="nexus-atlas"
       aria-label="Atlas"
       data-atlas-mode={showFallback ? 'fallback' : 'webgl'}
       data-atlas-ready={showFallback || visibleNodes.length === 0 || graphReady ? 'true' : 'false'}
+      data-atlas-theme={themeColors.theme}
+      data-atlas-label-color={themeColors.labelColor}
+      data-atlas-backdrop-color={themeColors.backdropColor}
+      data-atlas-selected-node={selectedNode?.id ?? ''}
+      data-atlas-mounts={String(mountCount)}
     >
       <div className="atlas-header">
         <div className="atlas-heading-copy">
@@ -543,6 +853,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
               ['broken', `Broken links (${counts.broken})`],
               ['orphan', `Orphans (${counts.orphan})`],
               ['duplicate', `Duplicates (${counts.duplicate})`],
+              ['too-long', `Long notes (${counts.tooLong})`],
               ['conflict', `Conflicts (${counts.conflict})`],
               ['desk', `Desk (${counts.desk})`],
             ] as const
@@ -571,66 +882,93 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
 
       <div className="atlas-workspace">
         <div className="atlas-stage-shell">
-          {visibleNodes.length === 0 ? (
-            <div key="atlas-empty" className="atlas-empty-state" role="status">
-              <p>No notes match your current filter.</p>
-              <button type="button" className="atlas-reset-btn" onClick={resetFilters}>
-                Reset filters
-              </button>
-            </div>
-          ) : showFallback ? (
-            <div key="atlas-list" className="atlas-list-view" role="region" aria-label="Atlas list and link health view">
-              <ul className="atlas-list-items">
-                {visibleNodes.map((node) => {
-                  const isSelected = selectedNode?.id === node.id;
-                  const canOpen = node.kind === 'domain' || node.kind === 'session';
-                  return (
-                    <li
-                      key={node.id}
-                      className={`atlas-list-row${isSelected ? ' selected' : ''}`}
-                      data-atlas-node-id={node.id}
-                    >
-                      <button
-                        type="button"
-                        className="atlas-list-select"
-                        aria-current={isSelected ? 'true' : undefined}
-                        onClick={() => setSelectedId(node.id)}
+          {showFallback ? (
+            visibleNodes.length === 0 ? (
+              <div key="atlas-empty-list" className="atlas-empty-state" role="status">
+                <p>No notes match your current filter.</p>
+                <button type="button" className="atlas-reset-btn" onClick={resetFilters}>
+                  Reset filters
+                </button>
+              </div>
+            ) : (
+              <div key="atlas-list" className="atlas-list-view" role="region" aria-label="Atlas list and link health view">
+                <ul className="atlas-list-items">
+                  {visibleNodes.map((node) => {
+                    const isSelected = selectedNode?.id === node.id;
+                    const canOpen = node.kind === 'domain' || node.kind === 'session';
+                    return (
+                      <li
+                        key={node.id}
+                        className={`atlas-list-row${isSelected ? ' selected' : ''}`}
+                        data-atlas-node-id={node.id}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          openNodeContextMenu(node.id, event.clientX, event.clientY);
+                        }}
                       >
-                        <span className="atlas-list-title">{node.label}</span>
-                        <span className="atlas-list-meta">
-                          <span>{KIND_LABELS[node.kind]}</span>
-                          {node.path && <span>{node.path}</span>}
-                          <span>{node.degree.in} in · {node.degree.out} out</span>
-                          {node.healthFlags.map((flag) => (
-                            <span key={flag} className={`atlas-badge flag-${flag}`}>
-                              {FLAG_LABELS[flag]}
-                            </span>
-                          ))}
-                        </span>
-                      </button>
-                      {canOpen && (
                         <button
                           type="button"
-                          className="atlas-open-btn"
-                          aria-label={`Open ${node.kind === 'domain' ? 'folder' : 'session'} ${node.label}`}
-                          onClick={() => openRecord(node)}
+                          className="atlas-list-select"
+                          aria-current={isSelected ? 'true' : undefined}
+                          onClick={() => setSelectedId(node.id)}
+                          onDoubleClick={() => {
+                            if (canOpen) openRecord(node);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' && canOpen) {
+                              event.preventDefault();
+                              openRecord(node);
+                            }
+                          }}
                         >
-                          Open
+                          <span className="atlas-list-title">{node.label}</span>
+                          <span className="atlas-list-meta">
+                            <span>{KIND_LABELS[node.kind]}</span>
+                            {node.path && <span>{node.path}</span>}
+                            <span>{node.degree.in} in · {node.degree.out} out</span>
+                            {node.healthFlags.map((flag) => (
+                              <span key={flag} className={`atlas-badge flag-${flag}`}>
+                                {FLAG_LABELS[flag]}
+                              </span>
+                            ))}
+                          </span>
                         </button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
+                        {canOpen && (
+                          <button
+                            type="button"
+                            className="atlas-open-btn"
+                            aria-label={`Open ${node.kind === 'domain' ? 'folder' : 'session'} ${node.label}`}
+                            onClick={() => openRecord(node)}
+                          >
+                            Open
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )
           ) : (
-            <div
-              key="atlas-sigma"
-              ref={stageRef}
-              className="atlas-sigma-container"
-              role="img"
-              aria-label={`Knowledge graph with ${visibleNodes.length} items and ${visibleEdges.length} links`}
-            />
+            <>
+              <div
+                key="atlas-sigma"
+                ref={stageRef}
+                tabIndex={0}
+                className="atlas-sigma-container"
+                role="img"
+                aria-label={`Knowledge graph with ${visibleNodes.length} items and ${visibleEdges.length} links`}
+                onKeyDown={handleStageKeyDown}
+              />
+              {visibleNodes.length === 0 && (
+                <div key="atlas-empty-graph" className="atlas-empty-state" role="status">
+                  <p>No notes match your current filter.</p>
+                  <button type="button" className="atlas-reset-btn" onClick={resetFilters}>
+                    Reset filters
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -656,7 +994,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
                   className="atlas-open-btn"
                   onClick={() => openRecord(selectedNode)}
                 >
-                  Open in {selectedNode.kind === 'domain' ? 'Navigator' : 'Composer'}
+                  Open {selectedNode.kind === 'domain' ? 'folder' : 'session'} in Composer
                 </button>
               )}
               <div className="atlas-inspector-section">
@@ -709,7 +1047,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
               <span className="eyebrow">ATLAS HEALTH</span>
               <h3>{scene.healthSummary.notes} sample wiki notes</h3>
               <p className="atlas-inspector-about">
-                Select any node in the graph or list to inspect its links, health markers, and repair hints. Double-click a Desk folder or session to open it without modifying saved records.
+                Select any node in the graph or list to inspect its links, health markers, and repair hints. Double-click, press Enter, or use the context menu on a Desk folder or session to open it without modifying saved records.
               </p>
               <div className="atlas-inspector-section">
                 <h4>Link &amp; note health</h4>
@@ -725,6 +1063,48 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
           )}
         </aside>
       </div>
+
+      {contextMenu && contextMenuNode && (
+        <div
+          ref={menuRef}
+          className="atlas-context-menu"
+          role="menu"
+          aria-label={`Atlas actions for ${contextMenuNode.label}`}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+        >
+          {(contextMenuNode.kind === 'domain' || contextMenuNode.kind === 'session') && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openRecord(contextMenuNode)}
+            >
+              Open
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setSelectedId(contextMenuNode.id);
+              setContextMenu(null);
+            }}
+          >
+            Inspect details
+          </button>
+          {!showFallback && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                resetCamera();
+                setContextMenu(null);
+              }}
+            >
+              Fit graph
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="atlas-footer">
         <span>Sample wiki · invented data only · 100% local, zero network requests</span>

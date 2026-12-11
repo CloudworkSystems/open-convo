@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,40 +93,88 @@ async function openAtlas(init) {
   return { context, page, atlas, errors, externalRequests };
 }
 
-test('Cloudwork Atlas mounts Sigma v4 WebGL2 graph with zero CSP violations, zero external requests, health filters, and empty-filter reset', { timeout: 30_000 }, async () => {
+test('Cloudwork Atlas mounts Sigma v4 WebGL2 graph with readable dark/light labels, health filters, keyboard/context-menu navigation, license notices, and zero CSP violations', { timeout: 30_000 }, async () => {
+  for (const licenseFile of [
+    'MIT-sigma.txt',
+    'MIT-graphology.txt',
+    'MIT-graphology-layout-forceatlas2.txt',
+    'MIT-graphology-utils.txt',
+    'MIT-events.txt',
+  ]) {
+    const noticePath = join(root, 'dist/licenses', licenseFile);
+    assert.ok(existsSync(noticePath), `Missing bundled license notice: ${licenseFile}`);
+    assert.match(readFileSync(noticePath, 'utf8'), /Permission is hereby granted/i);
+  }
+
   const { context, page, atlas, errors, externalRequests } = await openAtlas();
   try {
     await expect(atlas.getByRole('heading', { name: 'Interactive knowledge graph (2D-first, 3D-ready)', exact: true })).toBeVisible();
     await expect(atlas).toHaveAttribute('data-atlas-mode', 'webgl');
     await expect(atlas.locator('.atlas-sigma-container canvas').first()).toBeVisible();
 
+    // F1: verify both dark and light system/Desk themes set readable label and backdrop colors (never black-on-dark or stark white-on-dark).
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(atlas).toHaveAttribute('data-atlas-theme', 'dark');
+    await expect(atlas).toHaveAttribute('data-atlas-label-color', /^#f7f2ee$/i);
+    await expect(atlas).toHaveAttribute('data-atlas-backdrop-color', /^#2b2320$/i);
+
+    await page.emulateMedia({ colorScheme: 'light' });
+    await expect(atlas).toHaveAttribute('data-atlas-theme', 'light');
+    await expect(atlas).toHaveAttribute('data-atlas-label-color', /^#17110e$/i);
+    await expect(atlas).toHaveAttribute('data-atlas-backdrop-color', /^#eee4da$/i);
+
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(atlas).toHaveAttribute('data-atlas-label-color', /^#f7f2ee$/i);
+
     // Camera toolbar buttons work cleanly without errors.
     await atlas.getByRole('button', { name: 'Zoom in Atlas', exact: true }).click();
     await atlas.getByRole('button', { name: 'Zoom out Atlas', exact: true }).click();
     await atlas.getByRole('button', { name: 'Fit', exact: true }).click();
 
-    // Health filters narrow results cleanly and never crash Sigma.
+    // Health filters (including Long notes / too-long) narrow results in place without destroying Sigma.
+    await expect(atlas).toHaveAttribute('data-atlas-mounts', '1');
     await atlas.getByRole('button', { name: /^Broken links \(2\)$/ }).click();
     await expect(atlas.locator('.atlas-footer')).toContainText('Showing 4 of');
+
+    await atlas.getByRole('button', { name: /^Long notes \(1\)$/ }).click();
+    await expect(atlas.locator('.atlas-footer')).toContainText('Showing 1 of');
 
     await atlas.getByRole('button', { name: /^Orphans \(1\)$/ }).click();
     await expect(atlas.locator('.atlas-footer')).toContainText('Showing 1 of');
 
-    // Zero-match filter shows plain empty state with one-click Reset filters.
+    // Zero-match filter shows plain empty state with one-click Reset filters while keeping Sigma mounted.
     await atlas.getByRole('searchbox', { name: 'Filter Atlas items', exact: true }).fill('no-such-invented-term');
     await expect(atlas.getByText('No notes match your current filter.', { exact: true })).toBeVisible();
     await atlas.getByRole('button', { name: 'Reset filters', exact: true }).click();
     await expect(atlas.locator('.atlas-sigma-container canvas').first()).toBeVisible();
+    await expect(atlas).toHaveAttribute('data-atlas-mounts', '1');
 
-    // Switch to List & health view to inspect broken-link repair hints and open a Desk session without mutating DeskState.
+    // Switch to List & health view to inspect broken-link repair hints and test context-menu Open + Enter + double-click navigation without mutating DeskState.
     const beforeWorkspace = await readNativeRecordRaw(page, workspaceKey);
     await atlas.getByRole('button', { name: 'List & health', exact: true }).click();
     await atlas.locator('[data-atlas-node-id="wiki-note:garden/plan.md"] button.atlas-list-select').click();
+    await expect(atlas).toHaveAttribute('data-atlas-selected-node', 'wiki-note:garden/plan.md');
     await expect(atlas.getByText('Repairable → garden/seeds.md', { exact: true })).toBeVisible();
 
+    // Context-menu Open on a Desk folder navigates cleanly without mutating saved records.
     await atlas.getByRole('button', { name: /^Desk \(/ }).click();
-    const sessionRow = atlas.locator('[data-atlas-node-id^="session:"]').first();
-    await sessionRow.getByRole('button', { name: /^Open session / }).click();
+    const folderRow = atlas.locator('[data-atlas-node-id^="domain:"]').first();
+    await folderRow.click({ button: 'right' });
+    const menu = page.getByRole('menu', { name: /^Atlas actions for / });
+    await expect(menu).toBeVisible();
+    await menu.getByRole('menuitem', { name: 'Open', exact: true }).click();
+    await expect(page.locator('.nexus-atlas')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Nexus Navigator', exact: true })).toHaveAttribute('aria-current', 'page');
+    assert.equal(await readNativeRecordRaw(page, workspaceKey), beforeWorkspace);
+
+    // Return to Atlas and verify pressing Enter on a Desk session row opens it cleanly without mutating saved records.
+    await page.getByRole('button', { name: 'Cloudwork Atlas', exact: true }).click();
+    await expect(atlas).toHaveCount(1);
+    await atlas.getByRole('button', { name: 'List & health', exact: true }).click();
+    await atlas.getByRole('button', { name: /^Desk \(/ }).click();
+    const sessionSelect = atlas.locator('[data-atlas-node-id^="session:"]').first().locator('button.atlas-list-select');
+    await sessionSelect.focus();
+    await page.keyboard.press('Enter');
     await expect(page.locator('.nexus-atlas')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Nexus Navigator', exact: true })).toHaveAttribute('aria-current', 'page');
     assert.equal(await readNativeRecordRaw(page, workspaceKey), beforeWorkspace);
