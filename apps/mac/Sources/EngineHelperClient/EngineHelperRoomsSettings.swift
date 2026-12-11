@@ -1,4 +1,23 @@
+import Darwin
 import Foundation
+
+/// Role of a configured helper store so companion files (`-wal`/`-shm` for SQLite databases,
+/// `.journal.json` for the decisions JSON store) are always protected regardless of filename extension.
+public enum EngineHelperProtectedStoreRole: Equatable, Sendable {
+    case sqliteDatabase
+    case decisionsStore
+    case directoryOrFile
+}
+
+public struct EngineHelperProtectedStoreSpec: Equatable, Sendable {
+    public let path: String
+    public let role: EngineHelperProtectedStoreRole
+
+    public init(path: String, role: EngineHelperProtectedStoreRole) {
+        self.path = path
+        self.role = role
+    }
+}
 import ParticipantSupervisorCore
 
 /// Why True Convo Test refused to start `engine-helper` in Contract v4 rooms mode
@@ -254,7 +273,27 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         return protectedSecretExtensions.contains(ext)
     }
 
-    /// Expands `otherProtectedStorePaths` with SQLite `-wal`/`-shm` and `.journal.json` sidecars.
+    /// Expands role-typed store paths with their exact on-disk companion files regardless of
+    /// filename extension (`-wal`/`-shm` for SQLite databases, `.journal.json` for decisions stores).
+    public static func expandedProtectedStoreGroups(_ specs: [EngineHelperProtectedStoreSpec]) -> [[String]]? {
+        var groups: [[String]] = []
+        for spec in specs {
+            let trimmed = spec.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard let canonical = EngineHelperMemorySettings.resolveCanonical(trimmed) else { return nil }
+            switch spec.role {
+            case .sqliteDatabase:
+                groups.append([canonical, canonical + "-wal", canonical + "-shm"])
+            case .decisionsStore:
+                groups.append([canonical, canonical + ".journal.json"])
+            case .directoryOrFile:
+                groups.append([canonical])
+            }
+        }
+        return groups
+    }
+
+    /// Expands untyped `otherProtectedStorePaths` with SQLite `-wal`/`-shm` and `.journal.json` sidecars.
     public static func expandedOtherProtectedStorePaths(_ paths: [String]) -> [String]? {
         var expanded: [String] = []
         for raw in paths {
@@ -273,6 +312,36 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         return expanded
     }
 
+    /// Returns all canonical protected store paths including `--rooms-dir` and role-derived companion
+    /// files (`-wal`/`-shm` for `memoryDbPath` and `logbookPath`, `.journal.json` for `decisionsStorePath`)
+    /// regardless of filename extension, so Seatbelt `protectedDirs` and overlap guards stay complete.
+    public func requiredProtectedStorePaths(memorySettings: EngineHelperMemorySettings,
+                                            fenceSettings: EngineHelperFenceSettings,
+                                            logbookPath: String? = nil,
+                                            otherProtectedStorePaths: [String] = []) -> [String]? {
+        let trimmed = roomsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var specs: [EngineHelperProtectedStoreSpec] = [
+            EngineHelperProtectedStoreSpec(path: trimmed, role: .directoryOrFile),
+            EngineHelperProtectedStoreSpec(path: memorySettings.vaultDir, role: .directoryOrFile),
+            EngineHelperProtectedStoreSpec(path: memorySettings.memoryDbPath, role: .sqliteDatabase),
+            EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsDir, role: .directoryOrFile),
+            EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsStorePath, role: .decisionsStore),
+            EngineHelperProtectedStoreSpec(path: fenceSettings.snapshotsDir, role: .directoryOrFile),
+        ]
+        if let toolHome = fenceSettings.toolHome, !toolHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(EngineHelperProtectedStoreSpec(path: toolHome, role: .directoryOrFile))
+        }
+        if let logbookPath, !logbookPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(EngineHelperProtectedStoreSpec(path: logbookPath, role: .sqliteDatabase))
+        }
+        guard let groups = Self.expandedProtectedStoreGroups(specs),
+              let expandedOthers = Self.expandedOtherProtectedStorePaths(otherProtectedStorePaths) else {
+            return nil
+        }
+        return groups.flatMap { $0 } + expandedOthers
+    }
+
     /// Returns all canonical protected store paths including `--rooms-dir` itself so Seatbelt
     /// `requiredProtectedStorePaths` and sibling settings guards keep `--rooms-dir` denied to workers.
     public func requiredProtectedStorePaths(otherProtectedStorePaths: [String] = []) -> [String]? {
@@ -283,6 +352,58 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             return nil
         }
         return [canonicalRooms] + expandedOthers
+    }
+
+    /// Case-sensitive canonical path containment check for positive access grants (F3).
+    /// On case-sensitive APFS volumes, `Project` and `project` are distinct directories;
+    /// using actual resolved filesystem ancestry avoids false grants across sibling dirs.
+    static func isStrictlyInsideExact(_ canonicalPath: String, directory canonicalDir: String) -> Bool {
+        let p = canonicalPath.precomposedStringWithCanonicalMapping
+        let d = canonicalDir.precomposedStringWithCanonicalMapping
+        let prefix = d == "/" ? "/" : (d.hasSuffix("/") ? d : d + "/")
+        return p.hasPrefix(prefix) && p.count > prefix.count
+    }
+
+    /// Resolves an existing path via Darwin `realpath` so on-disk canonical casing is exact.
+    private static func exactRealpath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// Validates a single configured store path against Test isolation, broad roots, symlinks,
+    /// cloud sync, and protected home directories (shared across all stores in cumulative v4 startup).
+    private static func validateConfiguredStorePath(_ raw: String,
+                                                    allowRealKeychain: Bool,
+                                                    home: String,
+                                                    canonicalHome: String) -> EngineHelperRoomsSettingsRefusal? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, raw == trimmed, EngineHelperCommandLineRule.isValidPath(raw) else {
+            return .invalidPath
+        }
+        if EngineHelperFenceSettings.isLeafSymlink(trimmed) {
+            return .refusedSymlinkStore
+        }
+        guard let canonical = EngineHelperMemorySettings.resolveCanonical(trimmed) else {
+            return .invalidPath
+        }
+        if Self.isBroadRoot(canonical, canonicalHome: canonicalHome) {
+            return .refusedBroadRoomsRoot
+        }
+        if !allowRealKeychain && EngineHelperFenceSettings.overlapsRealTca(trimmed, home: home) {
+            return .refusedRealTcaPath
+        }
+        if !allowRealKeychain && Self.overlapsRealDpi(trimmed, home: home) {
+            return .refusedRealDpiPath
+        }
+        if Self.isCloudSyncedPath(trimmed) || Self.isCloudSyncedPath(canonical) {
+            return .refusedCloudSyncedRooms
+        }
+        if Self.overlapsProtectedHomeDir(trimmed, home: home)
+            || Self.overlapsProtectedHomeDir(canonical, home: home) {
+            return .refusedProtectedHomeDir
+        }
+        return nil
     }
 
     /// Returns `nil` when Contract v4 rooms settings are valid and safe; otherwise the refusal reason.
@@ -360,26 +481,34 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         guard let memorySettings, let fenceSettings else {
             return .halfConfiguredV4
         }
-        var otherStores: [String] = [
-            memorySettings.vaultDir,
-            memorySettings.memoryDbPath,
-            fenceSettings.decisionsDir,
-            fenceSettings.decisionsStorePath,
-            fenceSettings.decisionsStorePath + ".journal.json",
-            fenceSettings.snapshotsDir,
+        guard let canonicalHome = EngineHelperMemorySettings.resolveCanonical(home) else {
+            return .invalidPath
+        }
+        // Build role-typed store specs covering every configured v4 store so companion files
+        // (`-wal`/`-shm` for SQLite DBs, `.journal.json` for decisions store) are protected
+        // regardless of filename extension (F6).
+        var storeSpecs: [EngineHelperProtectedStoreSpec] = [
+            EngineHelperProtectedStoreSpec(path: roomsDir, role: .directoryOrFile),
+            EngineHelperProtectedStoreSpec(path: memorySettings.vaultDir, role: .directoryOrFile),
+            EngineHelperProtectedStoreSpec(path: memorySettings.memoryDbPath, role: .sqliteDatabase),
+            EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsDir, role: .directoryOrFile),
+            EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsStorePath, role: .decisionsStore),
+            EngineHelperProtectedStoreSpec(path: fenceSettings.snapshotsDir, role: .directoryOrFile),
         ]
         if let toolHome = fenceSettings.toolHome, !toolHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            otherStores.append(toolHome)
+            storeSpecs.append(EngineHelperProtectedStoreSpec(path: toolHome, role: .directoryOrFile))
         }
         if let logbookPath, !logbookPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            otherStores.append(logbookPath)
+            storeSpecs.append(EngineHelperProtectedStoreSpec(path: logbookPath, role: .sqliteDatabase))
         }
+
+        // First validate roomsDir own rules (keysMode, service name, etc.).
         if let roomsRefusal = refusal(allowRealKeychain: allowRealKeychain,
                                       home: home,
-                                      otherProtectedStorePaths: otherStores) {
+                                      otherProtectedStorePaths: []) {
             return roomsRefusal
         }
-        // Memory & Fence settings must also be valid and non-overlapping with `--rooms-dir`.
+        // Memory & Fence settings must also satisfy their own guards.
         if memorySettings.refusal(
             allowRealKeychain: allowRealKeychain,
             realVaultDir: (home as NSString).appendingPathComponent(".tca/memory-vault"),
@@ -387,14 +516,38 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         ) != nil {
             return .halfConfiguredV4
         }
-        var fenceOthers: [String] = [roomsDir, memorySettings.vaultDir, memorySettings.memoryDbPath]
-        if let logbookPath, !logbookPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            fenceOthers.append(logbookPath)
-        }
         if let fenceRefusal = fenceSettings.refusal(allowRealKeychain: allowRealKeychain,
                                                     home: home,
-                                                    otherProtectedStorePaths: fenceOthers) {
-            return fenceRefusal == .overlappingStores ? .overlappingStores : .halfConfiguredV4
+                                                    otherProtectedStorePaths: []) {
+            return (fenceRefusal == .overlappingStores || fenceRefusal == .overlappingDecisionStores)
+                ? .overlappingStores
+                : .halfConfiguredV4
+        }
+
+        // F4: Apply full Test isolation & safety checks (both ~/.tca and ~/.dpi, broad roots,
+        // symlinks, cloud sync, protected home dirs) to EVERY configured store path.
+        for spec in storeSpecs {
+            if let storeRefusal = Self.validateConfiguredStorePath(spec.path,
+                                                                   allowRealKeychain: allowRealKeychain,
+                                                                   home: home,
+                                                                   canonicalHome: canonicalHome) {
+                return storeRefusal
+            }
+        }
+
+        // F5 + F6: Check EVERY pair of configured stores (including role-derived companion files)
+        // for overlaps — catching e.g. logbookPath == memoryDbPath or extensionless DB WAL overlap.
+        guard let groups = Self.expandedProtectedStoreGroups(storeSpecs) else {
+            return .invalidPath
+        }
+        for i in 0..<groups.count {
+            for j in (i + 1)..<groups.count {
+                for pathA in groups[i] {
+                    for pathB in groups[j] where EngineHelperFenceSettings.pathsOverlap(pathA, pathB) {
+                        return .overlappingStores
+                    }
+                }
+            }
         }
         return nil
     }
@@ -419,8 +572,19 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         if EngineHelperFenceSettings.isLeafSymlink(trimmed) {
             return .refusedSymlinkStore
         }
+        // F7: Room and seat attachments must exist on disk as real non-symlink directories.
+        var folderStat = stat()
+        guard lstat(trimmed, &folderStat) == 0 else {
+            return .invalidPath
+        }
+        if (folderStat.st_mode & S_IFMT) == S_IFLNK {
+            return .refusedSymlinkStore
+        }
+        guard (folderStat.st_mode & S_IFMT) == S_IFDIR else {
+            return .invalidPath
+        }
         guard let canonicalHome = EngineHelperMemorySettings.resolveCanonical(home),
-              let canonicalFolder = EngineHelperMemorySettings.resolveCanonical(trimmed),
+              let canonicalFolder = Self.exactRealpath(trimmed) ?? EngineHelperMemorySettings.resolveCanonical(trimmed),
               let protectedStores = requiredProtectedStorePaths(otherProtectedStorePaths: otherProtectedStorePaths) else {
             return .invalidPath
         }
@@ -483,7 +647,10 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
         }
         let canonicalRoomFolder: String?
         if let roomFolder {
-            guard let resolved = EngineHelperMemorySettings.resolveCanonical(roomFolder) else {
+            var roomStat = stat()
+            guard lstat(roomFolder, &roomStat) == 0,
+                  (roomStat.st_mode & S_IFMT) == S_IFDIR,
+                  let resolved = Self.exactRealpath(roomFolder) else {
                 return .invalidPath
             }
             canonicalRoomFolder = resolved
@@ -504,7 +671,16 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             if EngineHelperFenceSettings.isLeafSymlink(trimmed) {
                 return .refusedSymlinkStore
             }
-            guard let canonical = EngineHelperMemorySettings.resolveCanonical(trimmed) else {
+            // F7: Every readFirst brief must exist on disk as a regular non-symlink file.
+            var entryStat = stat()
+            guard lstat(trimmed, &entryStat) == 0 else {
+                return .refusedReadFirstPath
+            }
+            if (entryStat.st_mode & S_IFMT) == S_IFLNK {
+                return .refusedSymlinkStore
+            }
+            guard (entryStat.st_mode & S_IFMT) == S_IFREG,
+                  let canonical = Self.exactRealpath(trimmed) else {
                 return .refusedReadFirstPath
             }
             if Self.isProtectedSecretFileName(trimmed) || Self.isProtectedSecretFileName(canonical) {
@@ -523,18 +699,13 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             for store in protectedStores where EngineHelperFenceSettings.pathsOverlap(canonical, store) {
                 return .overlappingStores
             }
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: canonical, isDirectory: &isDirectory),
-               isDirectory.boolValue {
+            // F3: Positive containment grant uses case-sensitive actual filesystem ancestry
+            // (so sibling `Project` vs `project` on case-sensitive APFS never cross-grant).
+            if let canonicalRoomFolder,
+               !Self.isStrictlyInsideExact(canonical, directory: canonicalRoomFolder) {
                 return .refusedReadFirstPath
             }
-            if let canonicalRoomFolder {
-                if canonical.precomposedStringWithCanonicalMapping.lowercased()
-                    == canonicalRoomFolder.precomposedStringWithCanonicalMapping.lowercased()
-                    || !EngineHelperMemorySettings.isSameOrInside(canonical, directory: canonicalRoomFolder) {
-                    return .refusedReadFirstPath
-                }
-            }
+            // Exclusions stay conservative (case-insensitive) to deny any overlap with private seat folders.
             for seatFolder in canonicalSeatFolders where EngineHelperMemorySettings.isSameOrInside(canonical, directory: seatFolder) {
                 return .refusedReadFirstPath
             }

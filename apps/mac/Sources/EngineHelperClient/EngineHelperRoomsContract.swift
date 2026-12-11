@@ -188,13 +188,24 @@ public enum EngineHelperRefusalReasonV4: String, Equatable, Sendable, CaseIterab
             return "That reply exceeded the room's 20,000-character limit and was not saved."
         case .invalidTransition:
             return "That room reply state changed before this step completed. Refresh the room and try again."
+        case .revisionConflict:
+            return "Updated elsewhere — review the latest state and try again."
         default:
             return EngineHelperRefusalReasonV3.plainWords(for: rawValue)
         }
     }
 
-    public static func plainWords(for rawReason: String) -> String {
-        EngineHelperRefusalReasonV4(rawValue: rawReason)?.plainWords ?? "The engine refused that request."
+    public static func plainWords(for rawReason: String, operation: String? = nil) -> String {
+        if rawReason == EngineHelperRefusalReasonV4.revisionConflict.rawValue,
+           let op = operation {
+            if op.hasPrefix("rooms.") {
+                return "Room updated elsewhere — review the latest room before trying again."
+            }
+            if op.hasPrefix("memory.") {
+                return "Memory updated elsewhere — review the latest item and try again."
+            }
+        }
+        return EngineHelperRefusalReasonV4(rawValue: rawReason)?.plainWords ?? "The engine refused that request."
     }
 }
 
@@ -562,6 +573,7 @@ public struct EngineHelperRoomImportLegacyReply: Equatable, Sendable, Decodable 
 /// and routing all 35 Contract v4 refusal reasons through `EngineHelperRefusalReasonV4.plainWords`.
 public enum EngineHelperV4Error: Error, Equatable, Sendable {
     case helper(EngineHelperError)
+    case refused(reason: String, operation: String)
     case undoConflict(EngineHelperUndoConflictDetails)
 
     public var plainWords: String {
@@ -571,6 +583,8 @@ public enum EngineHelperV4Error: Error, Equatable, Sendable {
                 return warning
             }
             return EngineHelperRefusalReasonV4.undoConflict.plainWords
+        case .refused(let reason, let operation):
+            return EngineHelperRefusalReasonV4.plainWords(for: reason, operation: operation)
         case .helper(.refused(let raw)):
             return EngineHelperRefusalReasonV4.plainWords(for: raw)
         case .helper(let err):
@@ -605,10 +619,16 @@ enum EngineHelperCodecV4 {
         }
     }
 
-    static func requestLine(id: String, operation: String, payload: [String: Any]) -> Data? {
-        guard !id.isEmpty, id.utf16.count <= 128 else { return nil }
-        guard EngineHelperContractV4.operations.contains(operation) else { return nil }
-        guard !payload.keys.contains("actor"), !payload.keys.contains("source") else { return nil }
+    static func encodeRequestLine(id: String, operation: String, payload: [String: Any]) -> Result<Data, EngineHelperV4Error> {
+        guard !id.isEmpty, id.utf16.count <= 128 else {
+            return .failure(.refused(reason: EngineHelperRefusalReasonV4.invalidPayload.rawValue, operation: operation))
+        }
+        guard EngineHelperContractV4.operations.contains(operation) else {
+            return .failure(.refused(reason: EngineHelperRefusalReasonV4.unknownOperation.rawValue, operation: operation))
+        }
+        guard !payload.keys.contains("actor"), !payload.keys.contains("source") else {
+            return .failure(.refused(reason: EngineHelperRefusalReasonV4.unknownField.rawValue, operation: operation))
+        }
         let object: [String: Any] = [
             "v": EngineHelperContractV4.version,
             "requestId": id,
@@ -616,12 +636,18 @@ enum EngineHelperCodecV4 {
             "payload": payload,
         ]
         guard JSONSerialization.isValidJSONObject(object),
-              var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-              data.count <= EngineHelperContractV4.maxRequestBytes else {
-            return nil
+              var data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return .failure(.refused(reason: EngineHelperRefusalReasonV4.invalidPayload.rawValue, operation: operation))
+        }
+        if data.count > EngineHelperContractV4.maxRequestBytes {
+            return .failure(.refused(reason: EngineHelperRefusalReasonV4.payloadTooLarge.rawValue, operation: operation))
         }
         data.append(0x0A)
-        return data
+        return .success(data)
+    }
+
+    static func requestLine(id: String, operation: String, payload: [String: Any]) -> Data? {
+        try? encodeRequestLine(id: id, operation: operation, payload: payload).get()
     }
 
     static func envelopeVersion(_ line: Data, id: String, operation: String) -> Int? {
@@ -659,7 +685,7 @@ enum EngineHelperCodecV4 {
                 }
                 return .failure(.undoConflict(details))
             }
-            return .failure(.helper(.refused(reason)))
+            return .failure(.refused(reason: reason, operation: operation))
         default:
             return .failure(.helper(.badReply))
         }
@@ -695,13 +721,63 @@ enum EngineHelperCodecV4 {
               plan.fencePlan.needsIsolatedReadOnlyDir == plan.fencePlan.readOnly.isEmpty else {
             return false
         }
-        if plan.fencePlan.transport == .localOllama {
-            return plan.fencePlan.network == .none
-                && plan.fencePlan.tool == .none
-                && !plan.fencePlan.requiresProviderHostApproval
-                && !plan.fencePlan.requiresMeteredSpendConfirmation
+
+        // F1: Validate transport, tool, network, subprocess restriction, and approval flags
+        // strictly against the canonical Contract v4 lane table so a faulty helper can never
+        // downgrade metered-spend confirmation, host approval, or Codex exec restriction.
+        let lane = plan.lane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let f = plan.fencePlan
+        switch lane {
+        case "claude":
+            return f.transport == .fencedCLI
+                && f.tool == .claude
+                && f.network == .proxy
+                && !f.denySubprocessExec
+                && f.requiresProviderHostApproval
+                && !f.requiresMeteredSpendConfirmation
+        case "codex":
+            return f.transport == .fencedCLI
+                && f.tool == .codex
+                && f.network == .proxy
+                && f.denySubprocessExec
+                && f.requiresProviderHostApproval
+                && !f.requiresMeteredSpendConfirmation
+        case "gemini":
+            return f.transport == .fencedCLI
+                && f.tool == .gemini
+                && f.network == .proxy
+                && !f.denySubprocessExec
+                && f.requiresProviderHostApproval
+                && f.requiresMeteredSpendConfirmation
+        case "grok":
+            return f.transport == .fencedCLI
+                && f.tool == .grok
+                && f.network == .proxy
+                && !f.denySubprocessExec
+                && f.requiresProviderHostApproval
+                && f.requiresMeteredSpendConfirmation
+        case "muse":
+            return f.transport == .fencedCLI
+                && f.tool == .muse
+                && f.network == .proxy
+                && !f.denySubprocessExec
+                && f.requiresProviderHostApproval
+                && f.requiresMeteredSpendConfirmation
+        case "ollama":
+            return f.transport == .localOllama
+                && f.tool == .none
+                && f.network == .none
+                && !f.denySubprocessExec
+                && !f.requiresProviderHostApproval
+                && !f.requiresMeteredSpendConfirmation
+        default:
+            return f.transport == .fencedCLI
+                && f.tool == .none
+                && f.network == .none
+                && !f.denySubprocessExec
+                && !f.requiresProviderHostApproval
+                && !f.requiresMeteredSpendConfirmation
         }
-        return true
     }
 
     private static func isValidDecoded<T>(_ value: T) -> Bool {
@@ -869,8 +945,10 @@ public actor EngineHelperRoomsClient {
         try Task.checkCancellation()
 
         let id = idGenerator()
-        guard let line = EngineHelperCodecV4.requestLine(id: id, operation: "hello", payload: [:]) else {
-            throw EngineHelperV4Error.helper(.badReply)
+        let line: Data
+        switch EngineHelperCodecV4.encodeRequestLine(id: id, operation: "hello", payload: [:]) {
+        case .success(let encoded): line = encoded
+        case .failure(let error): throw error
         }
         let replyLine = try await exchangeMapped(line, operation: "hello")
         if let seenVersion = EngineHelperCodecV4.envelopeVersion(replyLine, id: id, operation: "hello"),
@@ -1227,62 +1305,80 @@ public actor EngineHelperRoomsClient {
     }
 
     /// Native `RoomTurnCoordinator` only: claim a delivery (`status: "sent"`) atomically bound to
-    /// `planRevision` (and optional `attempt`). Launch a worker ONLY when `reply.recorded == true`.
+    /// `planRevision` and `attempt`. Launch a worker ONLY when `reply.recorded == true`.
     public func recordRoomDeliverySent(roomId: String,
                                        deliveryRequestId: String,
                                        messageSeq: Int,
                                        seat: String,
                                        planRevision: Int,
-                                       attempt: Int? = nil) async throws -> EngineHelperRoomDeliveryRecordReply {
-        var payload: [String: Any] = [
+                                       attempt: Int) async throws -> EngineHelperRoomDeliveryRecordReply {
+        guard attempt >= 1 else {
+            throw EngineHelperV4Error.refused(
+                reason: EngineHelperRefusalReasonV4.invalidPayload.rawValue,
+                operation: "rooms.delivery.record"
+            )
+        }
+        return try await ask(EngineHelperRoomDeliveryRecordReply.self, "rooms.delivery.record", [
             "roomId": roomId,
             "deliveryRequestId": deliveryRequestId,
             "messageSeq": messageSeq,
             "seat": seat,
             "status": EngineHelperRoomDeliveryStatus.sent.rawValue,
             "planRevision": planRevision,
-        ]
-        if let attempt { payload["attempt"] = attempt }
-        return try await ask(EngineHelperRoomDeliveryRecordReply.self, "rooms.delivery.record", payload)
+            "attempt": attempt,
+        ])
     }
 
-    /// Native `RoomTurnCoordinator` only: record a completed seat reply (`status: "delivered"`).
+    /// Native `RoomTurnCoordinator` only: record a completed seat reply (`status: "delivered"`),
+    /// bound to the active `attempt` so a late completion from attempt 1 can never finish attempt 2.
     public func recordRoomDeliveryDelivered(roomId: String,
                                             deliveryRequestId: String,
                                             messageSeq: Int,
                                             seat: String,
                                             body: String,
-                                            attempt: Int? = nil) async throws -> EngineHelperRoomDeliveryRecordReply {
-        var payload: [String: Any] = [
+                                            attempt: Int) async throws -> EngineHelperRoomDeliveryRecordReply {
+        guard attempt >= 1 else {
+            throw EngineHelperV4Error.refused(
+                reason: EngineHelperRefusalReasonV4.invalidPayload.rawValue,
+                operation: "rooms.delivery.record"
+            )
+        }
+        return try await ask(EngineHelperRoomDeliveryRecordReply.self, "rooms.delivery.record", [
             "roomId": roomId,
             "deliveryRequestId": deliveryRequestId,
             "messageSeq": messageSeq,
             "seat": seat,
             "status": EngineHelperRoomDeliveryStatus.delivered.rawValue,
             "body": body,
-        ]
-        if let attempt { payload["attempt"] = attempt }
-        return try await ask(EngineHelperRoomDeliveryRecordReply.self, "rooms.delivery.record", payload)
+            "attempt": attempt,
+        ])
     }
 
-    /// Native `RoomTurnCoordinator` only: record an interrupted or cancelled delivery (`status: "unknown"`).
+    /// Native `RoomTurnCoordinator` only: record an interrupted or cancelled delivery (`status: "unknown"`),
+    /// bound to the active `attempt` so a late cancellation from attempt 1 can never cancel attempt 2.
     /// Set `haltTurn: true` when the owner clicks Stop so multi-seat rooms stay paused across relaunch.
     public func recordRoomDeliveryUnknown(roomId: String,
                                           deliveryRequestId: String,
                                           messageSeq: Int,
                                           seat: String,
+                                          attempt: Int,
                                           error: String? = nil,
-                                          attempt: Int? = nil,
                                           haltTurn: Bool? = nil) async throws -> EngineHelperRoomDeliveryRecordReply {
+        guard attempt >= 1 else {
+            throw EngineHelperV4Error.refused(
+                reason: EngineHelperRefusalReasonV4.invalidPayload.rawValue,
+                operation: "rooms.delivery.record"
+            )
+        }
         var payload: [String: Any] = [
             "roomId": roomId,
             "deliveryRequestId": deliveryRequestId,
             "messageSeq": messageSeq,
             "seat": seat,
             "status": EngineHelperRoomDeliveryStatus.unknown.rawValue,
+            "attempt": attempt,
         ]
         if let error { payload["error"] = error }
-        if let attempt { payload["attempt"] = attempt }
         if let haltTurn { payload["haltTurn"] = haltTurn }
         return try await ask(EngineHelperRoomDeliveryRecordReply.self, "rooms.delivery.record", payload)
     }
@@ -1443,8 +1539,10 @@ public actor EngineHelperRoomsClient {
         try Task.checkCancellation()
 
         let id = idGenerator()
-        guard let line = EngineHelperCodecV4.requestLine(id: id, operation: operation, payload: payload) else {
-            throw EngineHelperV4Error.helper(.badReply)
+        let line: Data
+        switch EngineHelperCodecV4.encodeRequestLine(id: id, operation: operation, payload: payload) {
+        case .success(let encoded): line = encoded
+        case .failure(let error): throw error
         }
         let replyLine = try await exchangeMapped(line, operation: operation)
         switch EngineHelperCodecV4.decode(type, replyLine, id: id, operation: operation) {

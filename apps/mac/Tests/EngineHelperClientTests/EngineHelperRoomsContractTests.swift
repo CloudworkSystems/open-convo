@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 @testable import EngineHelperClient
 import ParticipantSupervisorCore
@@ -140,11 +141,11 @@ struct EngineHelperRoomsContractTests {
                 let expectedReason = expectObj["reason"] as! String
                 let result = EngineHelperCodecV4.head(replyBytes, id: id, operation: op)
                 #expect(EngineHelperRefusalReasonV4(rawValue: expectedReason) != nil, "unknown refusal \(expectedReason) in \(name)")
-                guard case .failure(.helper(.refused(let got))) = result else {
+                guard case .failure(.refused(reason: let got, operation: let gotOp)) = result else {
                     Issue.record("expected .refused(\(expectedReason)) in \(name), got \(result)")
                     continue
                 }
-                #expect(got == expectedReason, "\(name)")
+                #expect(got == expectedReason && gotOp == op, "\(name)")
                 if got == "build-deferred-slice-6" { sawBuildDeferredRefusal = true }
                 if got == "reply-too-long" { sawReplyTooLongRefusal = true }
                 if op == "rooms.say", got == "rule-refused" { sawUnconfirmedSubthreadRefusal = true }
@@ -237,6 +238,210 @@ struct EngineHelperRoomsContractTests {
         #expect(firstLocJobId != nil && retryLocJobId != nil && firstLocJobId != retryLocJobId)
     }
 
+    @Test("F10: EngineHelperRoomsClient encodes exact shared-vector request envelopes for every client-callable v4 case")
+    func clientReplaysAndMatchesSharedVectorRequests() async throws {
+        var replayedCount = 0
+        for entry in CasesV4.all {
+            let name = entry["name"] as! String
+            guard let sendObj = CasesV4.sendObject(entry),
+                  let version = sendObj["v"] as? Int, version == 4,
+                  let reqId = sendObj["requestId"] as? String,
+                  let op = sendObj["operation"] as? String,
+                  EngineHelperContractV4.operations.contains(op),
+                  sendObj.keys.count == 4,
+                  let payload = sendObj["payload"] as? [String: Any] else {
+                // Malformed JSON / wrong version / unknown op / unknown envelope field (4 negative decoder cases)
+                continue
+            }
+
+            let replyBytes = CasesV4.expectData(entry)
+            let transport = RecordingV4Transport(replies: [replyBytes])
+            let client = EngineHelperRoomsClient(transport: transport, idGenerator: { reqId })
+
+            // Invoke the exact typed client method matching `op` and `payload`.
+            var expectedPayload = payload
+            do {
+                switch op {
+                case "hello":
+                    _ = try await client.handshake()
+                case "bye":
+                    _ = try await client.bye()
+                case "runs.list":
+                    _ = try await client.listRuns(limit: (payload["limit"] as? Int) ?? 50)
+                case "rooms.list":
+                    let parentArg: String??
+                    if payload.keys.contains("parent") {
+                        parentArg = (payload["parent"] is NSNull) ? .some(nil) : .some(payload["parent"] as? String)
+                    } else {
+                        parentArg = nil
+                    }
+                    _ = try await client.listRooms(
+                        domain: payload["domain"] as? String,
+                        parent: parentArg,
+                        cursor: payload["cursor"] as? String,
+                        limit: payload["limit"] as? Int
+                    )
+                case "rooms.get":
+                    _ = try await client.getRoom(
+                        roomId: payload["roomId"] as! String,
+                        afterSeq: payload["afterSeq"] as? Int,
+                        limit: payload["limit"] as? Int
+                    )
+                case "rooms.say":
+                    _ = try await client.sayInRoom(
+                        roomId: payload["roomId"] as! String,
+                        body: payload["body"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int
+                    )
+                case "rooms.delivery.record":
+                    let status = payload["status"] as! String
+                    let attempt = (payload["attempt"] as? Int) ?? 1
+                    expectedPayload["attempt"] = attempt
+                    switch status {
+                    case "sent":
+                        _ = try await client.recordRoomDeliverySent(
+                            roomId: payload["roomId"] as! String,
+                            deliveryRequestId: payload["deliveryRequestId"] as! String,
+                            messageSeq: payload["messageSeq"] as! Int,
+                            seat: payload["seat"] as! String,
+                            planRevision: payload["planRevision"] as! Int,
+                            attempt: attempt
+                        )
+                    case "delivered":
+                        _ = try await client.recordRoomDeliveryDelivered(
+                            roomId: payload["roomId"] as! String,
+                            deliveryRequestId: payload["deliveryRequestId"] as! String,
+                            messageSeq: payload["messageSeq"] as! Int,
+                            seat: payload["seat"] as! String,
+                            body: payload["body"] as! String,
+                            attempt: attempt
+                        )
+                    case "unknown":
+                        _ = try await client.recordRoomDeliveryUnknown(
+                            roomId: payload["roomId"] as! String,
+                            deliveryRequestId: payload["deliveryRequestId"] as! String,
+                            messageSeq: payload["messageSeq"] as! Int,
+                            seat: payload["seat"] as! String,
+                            attempt: attempt,
+                            error: payload["error"] as? String,
+                            haltTurn: payload["haltTurn"] as? Bool
+                        )
+                    default:
+                        Issue.record("unexpected delivery status \(status) in \(name)")
+                    }
+                case "rooms.delivery.retry":
+                    _ = try await client.retryRoomDelivery(
+                        roomId: payload["roomId"] as! String,
+                        deliveryRequestId: payload["deliveryRequestId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int
+                    )
+                case "rooms.resume":
+                    _ = try await client.resumeRooms(
+                        roomId: payload["roomId"] as? String,
+                        activeDeliveryRequestIds: payload["activeDeliveryRequestIds"] as? [String]
+                    )
+                case "rooms.create":
+                    _ = try await client.createRoom(
+                        roomId: payload["roomId"] as! String,
+                        title: payload["title"] as? String,
+                        agentsMayAddress: payload["agentsMayAddress"] as? Bool,
+                        turnBudget: payload["turnBudget"] as? Int,
+                        domains: payload["domains"] as? [String],
+                        parent: payload["parent"] as? String
+                    )
+                case "rooms.member.add":
+                    _ = try await client.addRoomMember(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        name: payload["name"] as! String,
+                        lane: payload["lane"] as! String,
+                        model: payload["model"] as? String,
+                        folder: payload["folder"] as? String,
+                        speaksFor: payload["speaksFor"] as? String
+                    )
+                case "rooms.member.remove":
+                    _ = try await client.removeRoomMember(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        name: payload["name"] as! String
+                    )
+                case "rooms.attach":
+                    let folder = (payload["folder"] is NSNull) ? nil : (payload["folder"] as? String)
+                    _ = try await client.attachRoomFolder(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        folder: folder
+                    )
+                case "rooms.readFirst.set":
+                    _ = try await client.setRoomReadFirst(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        files: payload["files"] as! [String]
+                    )
+                case "rooms.label.set":
+                    _ = try await client.setRoomDomains(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        domains: payload["domains"] as! [String]
+                    )
+                case "rooms.nest.set":
+                    let parent = (payload["parent"] is NSNull) ? nil : (payload["parent"] as? String)
+                    _ = try await client.setRoomParent(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        parent: parent
+                    )
+                case "rooms.lead.set":
+                    _ = try await client.setRoomLead(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        name: payload["name"] as! String
+                    )
+                case "rooms.subthread.decide":
+                    _ = try await client.decideRoomSubthread(
+                        roomId: payload["roomId"] as! String,
+                        expectedRevision: payload["expectedRevision"] as! Int,
+                        verdict: EngineHelperRoomSubthreadVerdict(rawValue: payload["verdict"] as! String)!,
+                        note: payload["note"] as? String
+                    )
+                case "rooms.importLegacy":
+                    _ = try await client.importLegacyRooms(
+                        roomId: payload["roomId"] as? String,
+                        legacyDir: payload["legacyDir"] as? String
+                    )
+                default:
+                    Issue.record("unhandled v4 vector op \(op) in \(name)")
+                    continue
+                }
+            } catch let error as EngineHelperV4Error {
+                let expectObj = entry["expect"] as! [String: Any]
+                #expect(expectObj["outcome"] as? String == "refused", "unexpected refusal \(error) for \(name)")
+                if case .refused(let actualReason, let actualOp) = error {
+                    #expect(actualReason == (expectObj["reason"] as? String), "refusal reason mismatch for \(name)")
+                    #expect(actualOp == op, "refusal operation mismatch for \(name)")
+                } else {
+                    Issue.record("expected .refused for \(name), got \(error)")
+                }
+            }
+
+            #expect(transport.recordedRequests.count == 1, "expected 1 wire request for \(name)")
+            var expectedEnvelope: [String: Any] = [
+                "v": 4,
+                "requestId": reqId,
+                "operation": op,
+                "payload": expectedPayload,
+            ]
+            if op == "runs.list" && payload["limit"] == nil {
+                expectedEnvelope["payload"] = ["limit": 50]
+            }
+            let expectedData = try JSONSerialization.data(withJSONObject: expectedEnvelope, options: [.sortedKeys])
+            let actualData = try JSONSerialization.data(withJSONObject: transport.recordedRequests[0].request, options: [.sortedKeys])
+            #expect(actualData == expectedData, "wire envelope mismatch for \(name)")
+            replayedCount += 1
+        }
+        #expect(replayedCount == 46)
+    }
+
     @Test("EngineHelperRoomsClient encodes v4 payloads, tiered timeouts, and optional F3/F4/F6 fields accurately")
     func clientRoundTripAndEncodings() async throws {
         let helloReady = CasesV4.all.first { ($0["name"] as? String) == "hello reports rooms ready after first room created" }!
@@ -279,8 +484,8 @@ struct EngineHelperRoomsContractTests {
             deliveryRequestId: plan.deliveryRequestId,
             messageSeq: plan.messageSeq,
             seat: "loc",
-            error: "stopped-by-owner",
             attempt: 1,
+            error: "stopped-by-owner",
             haltTurn: true
         )
         _ = try await client.resumeRooms(roomId: "ops", activeDeliveryRequestIds: [plan.deliveryRequestId])
@@ -384,6 +589,76 @@ struct EngineHelperRoomsContractTests {
         ) else {
             Issue.record("expected .badReply for missing vault with non-empty spaces")
             return
+        }
+
+        // F1: Lane table enforcement — reject faulty approval/exec/transport downgrades.
+        let cloudCase = CasesV4.all.first { ($0["name"] as? String) == "rooms.say reports unknown @nobody without crashing" }!
+        let validCloudExpect = cloudCase["expect"] as! [String: Any]
+        func decodeTamperedPlan(lane: String? = nil, mutateFence: (inout [String: Any]) -> Void) throws -> Result<EngineHelperRoomSayReply, EngineHelperV4Error> {
+            var tampered = validCloudExpect
+            var p = tampered["nextDeliveryPlan"] as! [String: Any]
+            if let lane { p["lane"] = lane }
+            var f = p["fencePlan"] as! [String: Any]
+            mutateFence(&f)
+            p["fencePlan"] = f
+            tampered["nextDeliveryPlan"] = p
+            let bytes = try JSONSerialization.data(withJSONObject: tampered)
+            return EngineHelperCodecV4.decode(
+                EngineHelperRoomSayReply.self,
+                bytes,
+                id: tampered["requestId"] as! String,
+                operation: "rooms.say"
+            )
+        }
+        guard case .failure(.helper(.badReply)) = try decodeTamperedPlan(lane: "gemini", mutateFence: { f in
+            f["tool"] = "gemini"
+            f["requiresProviderHostApproval"] = true
+            f["requiresMeteredSpendConfirmation"] = false
+        }) else {
+            Issue.record("expected .badReply for gemini plan without metered spend confirmation")
+            return
+        }
+        guard case .failure(.helper(.badReply)) = try decodeTamperedPlan(lane: "codex", mutateFence: { f in
+            f["tool"] = "codex"
+            f["denySubprocessExec"] = false
+            f["requiresProviderHostApproval"] = true
+            f["requiresMeteredSpendConfirmation"] = false
+        }) else {
+            Issue.record("expected .badReply for codex plan without denySubprocessExec")
+            return
+        }
+        guard case .failure(.helper(.badReply)) = try decodeTamperedPlan(lane: "claude", mutateFence: { f in
+            f["tool"] = "claude"
+            f["requiresProviderHostApproval"] = false
+        }) else {
+            Issue.record("expected .badReply for claude plan without provider host approval")
+            return
+        }
+
+        // F2: Attempt < 1 is rejected client-side before touching transport.
+        let emptyTransport = RecordingV4Transport(replies: [])
+        let strictClient = EngineHelperRoomsClient(transport: emptyTransport)
+        do {
+            _ = try await strictClient.recordRoomDeliveryDelivered(
+                roomId: "ops", deliveryRequestId: "dr-1", messageSeq: 1, seat: "loc", body: "ok", attempt: 0
+            )
+            Issue.record("expected attempt 0 to be refused")
+        } catch let error as EngineHelperV4Error {
+            #expect(error == .refused(reason: "invalid-payload", operation: "rooms.delivery.record"))
+        }
+
+        // F8: Oversized request (> 64 KiB) throws payload-too-large refusal before touching transport, NOT .badReply.
+        do {
+            _ = try await strictClient.sayInRoom(
+                roomId: "ops",
+                body: String(repeating: "a", count: 70_000),
+                expectedRevision: 1
+            )
+            Issue.record("expected oversized rooms.say to fail with payload-too-large")
+        } catch let error as EngineHelperV4Error {
+            #expect(error == .refused(reason: "payload-too-large", operation: "rooms.say"))
+            #expect(error.plainWords == EngineHelperRefusalReasonV4.payloadTooLarge.plainWords)
+            #expect(emptyTransport.recordedRequests.isEmpty)
         }
 
         // Hex64 accepts uppercase A-F (matching CodecV3) and requestId enforces UTF-16 length <= 128.
@@ -525,9 +800,16 @@ struct EngineHelperRoomsContractTests {
             _ = try await client.sayInRoom(roomId: "ops", body: "build this", expectedRevision: 1)
             Issue.record("expected EngineHelperV4Error refusal for build-deferred-slice-6")
         } catch let error as EngineHelperV4Error {
-            #expect(error == .helper(.refused("build-deferred-slice-6")))
+            #expect(error == .refused(reason: "build-deferred-slice-6", operation: "rooms.say"))
             #expect(error.plainWords == EngineHelperRefusalReasonV4.buildDeferredSlice6.plainWords)
         }
+
+        // F9: revision-conflict uses room-specific recovery message for rooms.* and memory-specific for memory.*.
+        let roomConflict = EngineHelperV4Error.refused(reason: "revision-conflict", operation: "rooms.say")
+        let memConflict = EngineHelperV4Error.refused(reason: "revision-conflict", operation: "memory.correct")
+        #expect(roomConflict.plainWords.contains("Room updated elsewhere"))
+        #expect(memConflict.plainWords.contains("Memory updated elsewhere"))
+        #expect(!EngineHelperRefusalReasonV4.revisionConflict.plainWords.contains("Memory"))
 
         #expect(transport.recordedRequests.count == 3)
         #expect(transport.recordedRequests[0].request["v"] as? Int == 4)
@@ -619,23 +901,63 @@ struct EngineHelperRoomsContractTests {
         #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Application Support/Claude/config").path, home: fakeHome.path))
         #expect(EngineHelperRoomsSettings(roomsDir: vaultDir.appendingPathComponent("nested-rooms").path).refusal(home: fakeHome.path, otherProtectedStorePaths: [vaultDir.path]) == .overlappingStores)
 
-        // Non-.json decisionsStorePath journal sidecar is still protected in cumulative v4 startup.
+        // Non-.json decisionsStorePath journal sidecar and extensionless SQLite DB WAL/SHM companions
+        // are ALWAYS protected by store role (F6), and all stores are checked pairwise (F5) and for ~/.dpi (F4).
         let extlessDecStore = root.appendingPathComponent("decisions-store").path
+        let extlessMemDb = root.appendingPathComponent("memory-store").path
+        let extlessLogbook = root.appendingPathComponent("trace-logbook").path
+        let extlessMem = EngineHelperMemorySettings(vaultDir: vaultDir.path, memoryDbPath: extlessMemDb, keysMode: .testKeychain)
         let extlessFence = EngineHelperFenceSettings(
             decisionsDir: decDir.path,
             decisionsStorePath: extlessDecStore,
             snapshotsDir: snapDir.path,
             keysMode: .testKeychain
         )
+        let roleProtected = try #require(valid.requiredProtectedStorePaths(
+            memorySettings: extlessMem,
+            fenceSettings: extlessFence,
+            logbookPath: extlessLogbook
+        ))
+        #expect(roleProtected.contains { $0.hasSuffix("/memory-store-wal") })
+        #expect(roleProtected.contains { $0.hasSuffix("/memory-store-shm") })
+        #expect(roleProtected.contains { $0.hasSuffix("/trace-logbook-wal") })
+        #expect(roleProtected.contains { $0.hasSuffix("/trace-logbook-shm") })
+        #expect(roleProtected.contains { $0.hasSuffix("/decisions-store.journal.json") })
         #expect(EngineHelperRoomsSettings(roomsDir: extlessDecStore + ".journal.json")
-            .validateCumulativeV4Startup(memorySettings: memSettings, fenceSettings: extlessFence, home: fakeHome.path) == .overlappingStores)
+            .validateCumulativeV4Startup(memorySettings: extlessMem, fenceSettings: extlessFence, home: fakeHome.path) == .overlappingStores)
+        #expect(EngineHelperRoomsSettings(roomsDir: extlessMemDb + "-wal")
+            .validateCumulativeV4Startup(memorySettings: extlessMem, fenceSettings: extlessFence, home: fakeHome.path) == .overlappingStores)
 
-        // F1: Pairwise disjointness between room folder and private seat folders, failing closed on bad existingRoomFolder.
+        // F5: Pairwise overlap between logbookPath and memoryDbPath is refused even when rooms/fence are distinct.
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: memSettings,
+            fenceSettings: fenceSettings,
+            logbookPath: memDb,
+            home: fakeHome.path
+        ) == .overlappingStores)
+
+        // F4: Test isolation applies to EVERY configured store (e.g. decisions store under ~/.dpi refused).
+        let dpiFence = EngineHelperFenceSettings(
+            decisionsDir: decDir.path,
+            decisionsStorePath: realDpi.appendingPathComponent("decisions.json").path,
+            snapshotsDir: snapDir.path,
+            keysMode: .testKeychain
+        )
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: memSettings,
+            fenceSettings: dpiFence,
+            logbookPath: logbook,
+            home: fakeHome.path
+        ) == .refusedRealDpiPath)
+
+        // F1 & F7: Pairwise disjointness between room folder and private seat folders, failing closed
+        // on bad existingRoomFolder, missing directories, and regular files.
         #expect(valid.validateRoomOrSeatFolder(projB.path, existingRoomFolder: projA.path, home: fakeHome.path) == nil)
         #expect(valid.validateRoomOrSeatFolder(nestedInA.path, existingRoomFolder: projA.path, home: fakeHome.path) == .overlappingRoomOrSeatFolders)
         #expect(valid.validateRoomOrSeatFolder(projA.path, existingSeatFolders: [nestedInA.path], home: fakeHome.path) == .overlappingRoomOrSeatFolders)
         #expect(valid.validateRoomOrSeatFolder(projB.path, existingRoomFolder: "relative/not-canonical", home: fakeHome.path) == .invalidPath)
         #expect(valid.validateRoomOrSeatFolder(roomsDir.path, home: fakeHome.path) == .overlappingStores)
+        #expect(valid.validateRoomOrSeatFolder(root.appendingPathComponent("does-not-exist").path, home: fakeHome.path) == .invalidPath)
 
         // Secret filename parity with tools/fence/profile.mjs PROTECTED_NAMES.
         for secretName in ["prod.env", ".envrc", "vault.kdbx", "id_rsa.pub", "id_ed25519.pub",
@@ -645,17 +967,29 @@ struct EngineHelperRoomsContractTests {
             #expect(EngineHelperRoomsSettings.isProtectedSecretFileName(projA.appendingPathComponent(secretName).path))
         }
 
-        // readFirst validation: regular brief inside roomFolder passes; roomFolder itself, directories, .env, symlink, private seat file, outside file, and >20 files fail.
+        // F3: Positive containment check is case-sensitive so sibling `Project` vs `project` never cross-grant.
+        #expect(EngineHelperRoomsSettings.isStrictlyInsideExact("/tmp/Project/BRIEF.md", directory: "/tmp/Project"))
+        #expect(!EngineHelperRoomsSettings.isStrictlyInsideExact("/tmp/project/BRIEF.md", directory: "/tmp/Project"))
+        #expect(!EngineHelperRoomsSettings.isStrictlyInsideExact("/tmp/Project", directory: "/tmp/Project"))
+
+        // readFirst validation: regular brief inside roomFolder passes; roomFolder itself, directories,
+        // missing files, FIFOs (F7), .env, symlink, private seat file, outside file, and >20 files fail.
         let brief = projA.appendingPathComponent("BRIEF.md").path
         let secretEnv = projA.appendingPathComponent(".env").path
         let seatFile = projB.appendingPathComponent("SEAT-B.md").path
         let symBrief = projA.appendingPathComponent("SYM-BRIEF.md").path
+        let missingBrief = projA.appendingPathComponent("MISSING.md").path
+        let fifoBrief = projA.appendingPathComponent("pipe.fifo").path
         FileManager.default.createFile(atPath: brief, contents: Data("# Brief".utf8))
         FileManager.default.createFile(atPath: secretEnv, contents: Data("SECRET=1".utf8))
         FileManager.default.createFile(atPath: seatFile, contents: Data("private".utf8))
         try FileManager.default.createSymbolicLink(atPath: symBrief, withDestinationPath: brief)
+        #expect(mkfifo(fifoBrief, 0o600) == 0)
 
+        #expect(valid.validateRoomOrSeatFolder(brief, home: fakeHome.path) == .invalidPath)
         #expect(valid.validateReadFirstFiles([brief], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == nil)
+        #expect(valid.validateReadFirstFiles([missingBrief], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
+        #expect(valid.validateReadFirstFiles([fifoBrief], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
         #expect(valid.validateReadFirstFiles([projA.path], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
         #expect(valid.validateReadFirstFiles([nestedInA.path], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
         #expect(valid.validateReadFirstFiles([secretEnv], roomFolder: projA.path, seatFolders: [projB.path], home: fakeHome.path) == .refusedReadFirstPath)
