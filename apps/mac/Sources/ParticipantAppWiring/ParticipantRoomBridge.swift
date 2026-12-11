@@ -46,10 +46,11 @@ public struct ParticipantRoomLocalRunner: Sendable {
 public enum ParticipantRoomBridge {
     /// Returns a pinned `127.0.0.1:11434` local-only Ollama room runner in True Convo Test only;
     /// returns `nil` in the real shipping app.
-    public static func makeLocalRunner(for identity: AppIdentity) -> ParticipantRoomLocalRunner? {
+    public static func makeLocalRunner(for identity: AppIdentity,
+                                       pinnedDigestsFileURL: URL? = nil) -> ParticipantRoomLocalRunner? {
         guard identity.kind == .test, identity.bundleIdentifier == AppIdentity.testBundleIdentifier else {
             return nil
         }
-        return ParticipantRoomLocalRunner(driver: LocalOllamaRoomDriver())
+        return ParticipantRoomLocalRunner(driver: LocalOllamaRoomDriver(pinnedDigestsFileURL: pinnedDigestsFileURL))
     }
 }

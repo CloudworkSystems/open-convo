@@ -59,6 +59,8 @@ public final class EngineJoin {
     public let fenceMaintenance: EngineHelperFenceMaintenance
     /// Test-only D5 provider host approvals & in-memory per-launch metered spend consent gates.
     public let roomGates: EngineHelperTestRoomGates
+    /// Single-use Decision Inbox upload gatekeeper enforced by per-job loopback proxy sidecars (F2).
+    public let roomUploadGatekeeper: EngineHelperRoomUploadGatekeeper
     /// Per-room multi-seat turn coordinator (Test only).
     public let roomCoordinator: RoomTurnCoordinator
     /// Gated WebView lane admitting ONLY the 6 non-authority room operations (Test only; nil in real app).
@@ -100,6 +102,8 @@ public final class EngineJoin {
             workspaceCenter: NSWorkspace.shared.notificationCenter
         )
         self.roomGates = gates
+        let uploadGatekeeper = EngineHelperRoomUploadGatekeeper(bridge: fenceBridge)
+        self.roomUploadGatekeeper = uploadGatekeeper
         let scratchRoot = baseWork.appendingPathComponent("room-jobs", isDirectory: true)
         let coordinator = RoomTurnCoordinator(
             helper: EngineHelperConnectionRoomsBridge(connection: connection),
@@ -113,6 +117,7 @@ public final class EngineJoin {
             cliPolicy: cliPolicy,
             scratchParent: scratchRoot,
             strictProxyTargets: strictProxyTargets,
+            uploadGatekeeper: uploadGatekeeper,
             workspaceCenter: NSWorkspace.shared.notificationCenter,
             log: log
         )
@@ -255,13 +260,14 @@ public final class EngineJoin {
         let codexBin = (defaults.string(forKey: SettingsKey.codexBinary) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let proxyHost = (defaults.string(forKey: SettingsKey.testProxyTargetHost) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let proxyPort = defaults.integer(forKey: SettingsKey.testProxyTargetPort)
-        let proxyTargets: [RoomAllowedProxyTarget] = (!proxyHost.isEmpty && (1...65535).contains(proxyPort))
+        let isValidLoopbackProxy = LoopbackRoomProxySidecar.isNumericLoopbackHost(proxyHost) && (1...65535).contains(proxyPort)
+        let proxyTargets: [RoomAllowedProxyTarget] = isValidLoopbackProxy
             ? [RoomAllowedProxyTarget(host: proxyHost, port: proxyPort)]
             : []
         let cliPolicy = RoomCLILanePolicy.defaultVerified(
             claudeBinary: claudeBin.isEmpty ? nil : claudeBin,
             codexBinary: codexBin.isEmpty ? nil : codexBin,
-            providerHostOverride: proxyHost.isEmpty ? nil : proxyHost
+            providerHostOverride: isValidLoopbackProxy ? proxyHost : nil
         )
         log("engine.wiring.on", "")
         return EngineJoin(connection: connection,
@@ -472,8 +478,14 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty else {
                     return .refused(.malformedEnvelope, echo: request.echo)
                 }
-                let stopped = await coordinator.stopRoom(roomId)
-                return .ok(request.echo, ["stopped": .bool(stopped)])
+                let stopResult = await coordinator.stopRoomWithStatus(roomId)
+                if stopResult.hadActiveTurn && !stopResult.saved {
+                    return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                        "reason": .string("rooms-stop-not-saved"),
+                        "detail": .string("Stopped the active participant locally, but could not save the stop yet. Press Stop again to save it."),
+                    ])
+                }
+                return .ok(request.echo, ["stopped": .bool(stopResult.hadActiveTurn && stopResult.saved)])
 
             case .deliveryRetry:
                 let allowedKeys: Set<String> = ["roomId", "deliveryRequestId", "expectedRevision"]

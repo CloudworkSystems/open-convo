@@ -1310,6 +1310,31 @@ public final class EngineHelperConnectionFenceBridge: FencedAgentHelperBridging,
         )
     }
 
+    public func askDecision(decisionId: String,
+                            actionId: String,
+                            description: String,
+                            details: EngineHelperDecisionAskDetails) async throws -> EngineHelperDecisionAskReply {
+        try await connection.runFenceCumulative(
+            v3: { try await $0.askDecision(decisionId: decisionId, actionId: actionId, description: description, details: details) },
+            v4: { try await $0.askDecision(decisionId: decisionId, actionId: actionId, description: description, details: details) }
+        )
+    }
+
+    public func decisionsInbox(limit: Int = 200,
+                               afterCursor: String? = nil) async throws -> EngineHelperDecisionsInbox {
+        try await connection.runFenceCumulative(
+            v3: { try await $0.decisionsInbox(limit: limit, afterCursor: afterCursor) },
+            v4: { try await $0.decisionsInbox(limit: limit, afterCursor: afterCursor) }
+        )
+    }
+
+    public func decisionStatus(decisionId: String) async throws -> EngineHelperDecisionStatusReply {
+        try await connection.runFenceCumulative(
+            v3: { try await $0.decisionStatus(decisionId: decisionId) },
+            v4: { try await $0.decisionStatus(decisionId: decisionId) }
+        )
+    }
+
     public func createSnapshot(jobId: String, workDir: String) async throws {
         _ = try await connection.runFenceCumulative(
             v3: { try await $0.createSnapshot(jobId: jobId, workDir: workDir) },

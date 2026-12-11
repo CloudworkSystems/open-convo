@@ -52,4 +52,83 @@ struct EngineJoinRoomsTests {
         #expect(EngineJoin.requiredProtectedStorePaths(for: parsed).contains("/Users/invented/test-rooms"))
         #expect(EngineJoin.logName(.roomsSettingsRefused("bad")) == "rooms-settings-refused")
     }
+
+    @Test("DeskSession.lock transitions to locked state synchronously before slow rooms worker teardown finishes (F6)")
+    @MainActor
+    func deskSessionLocksBeforeWaitingForRoomWorkers() async throws {
+        actor SlowRoomsLane: DeskRoomsWebViewLane {
+            var stateObservedOnClose: DeskSession.State?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var entered = false
+            private let readState: @MainActor () -> DeskSession.State
+
+            init(readState: @escaping @MainActor () -> DeskSession.State) {
+                self.readState = readState
+            }
+
+            func handle(_ request: DeskRoomsWebViewRequest) async -> HostResponse {
+                .ok(request.echo, [:])
+            }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { cont in
+                    enteredContinuation = cont
+                }
+            }
+
+            func releaseClose() {
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+
+            func handleWindowClosed() async {
+                if entered { return }
+                stateObservedOnClose = await readState()
+                entered = true
+                enteredContinuation?.resume()
+                enteredContinuation = nil
+                await withCheckedContinuation { cont in
+                    releaseContinuation = cont
+                }
+            }
+        }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("desk-lock-f6-\(UUID().uuidString)", isDirectory: true)
+        let fakeBundleDir = base.appendingPathComponent("desk-bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBundleDir, withIntermediateDirectories: true)
+        try "<!doctype html><html><body>desk</body></html>".write(
+            to: fakeBundleDir.appendingPathComponent("index.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+        let paths = DeskPaths(applicationSupport: base)
+        var sessionRef: DeskSession?
+        let slowLane = SlowRoomsLane {
+            sessionRef?.state ?? .closed
+        }
+        let session = DeskSession(
+            paths: paths,
+            bundle: DeskBundleLocation(directory: fakeBundleDir, manifestURL: nil, source: .developmentFolder),
+            info: HostInfo(appVersion: "1.0.0-test", hostBuild: "test"),
+            roomsLane: slowLane
+        )
+        sessionRef = session
+        await session.unlock(verifier: StubUnlockVerifier(.verified))
+        #expect(session.state == .open)
+
+        let lockTask = Task { @MainActor in
+            await session.lock(reason: .lockButton)
+        }
+        await slowLane.waitUntilEntered()
+        // F6: Desk MUST already transition `.open -> .locked` synchronously BEFORE `roomsLane.handleWindowClosed()` returns!
+        #expect(session.state == .locked)
+        #expect(await slowLane.stateObservedOnClose == .locked)
+        await slowLane.releaseClose()
+        await lockTask.value
+        #expect(session.state == .locked)
+        await session.close()
+    }
 }

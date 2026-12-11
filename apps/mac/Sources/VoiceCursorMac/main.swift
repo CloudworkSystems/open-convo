@@ -9104,7 +9104,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The engine join's pull request 6: the engine's read-only helper,
             // started once at launch with no network. True Convo Test only;
             // nil in the real app, where nothing is started or shown.
-            let localRoomBridge: EngineJoinLocalRoomBridge? = ParticipantRoomBridge.makeLocalRunner(for: AppIdentity.current).map { bridge in
+            let pinnedOllamaDigestsURL: URL? = AppIdentity.current.kind == .test
+                ? (try? paths.prepareBase())?.appendingPathComponent("ollama-room-digests.json")
+                : nil
+            let localRoomBridge: EngineJoinLocalRoomBridge? = ParticipantRoomBridge.makeLocalRunner(
+                for: AppIdentity.current,
+                pinnedDigestsFileURL: pinnedOllamaDigestsURL
+            ).map { bridge in
                 EngineJoinLocalRoomBridge(
                     run: { runId, sessionId, model, prompt in
                         switch await bridge.runTurn(runId: runId, sessionId: sessionId, requestedModel: model, prompt: prompt) {

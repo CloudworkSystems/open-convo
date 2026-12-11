@@ -158,7 +158,12 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
                 if let participantLane, request.operation.waitsForOwedParticipantWrites {
                     await participantLane.reconcileBeforeStoreWork(ahead: request, host: hostProtocol)
                 }
-                response = await hostProtocol.handle(request)
+                let rawResponse = await hostProtocol.handle(request)
+                if request.operation == .capabilities, self?.roomsLane != nil {
+                    response = Self.augmentCapabilitiesWithRooms(rawResponse)
+                } else {
+                    response = rawResponse
+                }
             }
             if let hold = self?.answerWillBeChecked { await hold(request) }
             guard let self, !self.isShutDown else {
@@ -249,6 +254,24 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
             self.observer?(.replied(response))
             replyHandler(JSONBridge.foundationObject(from: response.jsonValue), nil)
         }
+    }
+
+    /// Appends the exact 6 WebView-allowed meeting-room operations to `host.capabilities.operations`
+    /// when a rooms lane is attached (True Convo Test only; real app leaves `capabilities` unchanged).
+    static func augmentCapabilitiesWithRooms(_ response: HostResponse) -> HostResponse {
+        guard response.outcome == .ok,
+              case .object(var caps)? = response.fields["capabilities"],
+              case .array(var ops)? = caps["operations"] else {
+            return response
+        }
+        let existing = Set(ops.compactMap(\.stringValue))
+        for op in DeskRoomsWebViewOperation.allCases where !existing.contains(op.rawValue) {
+            ops.append(.string(op.rawValue))
+        }
+        caps["operations"] = .array(ops)
+        var fields = response.fields
+        fields["capabilities"] = .object(caps)
+        return HostResponse(echo: response.echo, outcome: response.outcome, fields: fields)
     }
 
     /// On the main thread when an answer is ready: whether its request's

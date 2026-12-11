@@ -34,6 +34,8 @@ struct LocalOllamaRoomDriverTests {
         private var _deletedAliases: [String] = []
         private var _copiedAliases: [String] = []
         private var activeFds: Set<Int32> = []
+        private var acceptSource: DispatchSourceRead?
+        private let acceptQueue: DispatchQueue
         private let queue: DispatchQueue
 
         var chatRequestCount: Int { lock.withLock { _chatRequests.count } }
@@ -41,12 +43,17 @@ struct LocalOllamaRoomDriverTests {
         var deletedAliases: [String] { lock.withLock { _deletedAliases } }
         var copiedAliases: [String] { lock.withLock { _copiedAliases } }
 
+        func updateModelsJSON(_ newModels: [[String: Any]]) {
+            lock.withLock { behavior.modelsJSON = newModels }
+        }
+
         init(behavior: Behavior) throws {
             self.behavior = behavior
             let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else { throw NSError(domain: "FakeOllama", code: Int(errno)) }
             var reuse: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
@@ -68,46 +75,82 @@ struct LocalOllamaRoomDriverTests {
                     Darwin.getsockname(fd, $0, &len)
                 }
             }
+            let flags = fcntl(fd, F_GETFL)
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
             self.port = UInt16(bigEndian: actual.sin_port)
             self.listenFd = fd
+            self.acceptQueue = DispatchQueue(label: "fake-ollama-accept-\(self.port)")
             self.queue = DispatchQueue(label: "fake-ollama-\(self.port)", attributes: .concurrent)
             startAccepting()
         }
 
         deinit { stop() }
 
+        /// F17: Idempotent listener shutdown + single closer per socket (`acceptSource` cancel handler
+        /// owns `close(listenFd)`, each `serve` task's `defer` owns `close(clientFd)`).
         func stop() {
-            let fds: [Int32] = lock.withLock {
-                if stopped { return [] }
+            let source: DispatchSourceRead? = lock.withLock {
+                if stopped { return nil }
                 stopped = true
-                let list = Array(activeFds)
-                activeFds.removeAll()
-                return list
+                let s = acceptSource
+                acceptSource = nil
+                for fd in activeFds {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)
+                }
+                return s
             }
-            _ = Darwin.shutdown(listenFd, SHUT_RDWR)
-            _ = Darwin.close(listenFd)
-            for fd in fds {
-                _ = Darwin.shutdown(fd, SHUT_RDWR)
-                _ = Darwin.close(fd)
-            }
+            source?.cancel()
         }
 
         private func startAccepting() {
-            queue.async { [weak self] in
-                guard let self else { return }
-                while !self.lock.withLock({ self.stopped }) {
-                    var caddr = sockaddr_in()
-                    var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                    let cfd = withUnsafeMutablePointer(to: &caddr) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            Darwin.accept(self.listenFd, $0, &clen)
-                        }
+            let fd = self.listenFd
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+            source.setEventHandler { [weak self] in
+                self?.drainAccepts()
+            }
+            source.setCancelHandler {
+                _ = Darwin.close(fd)
+            }
+            lock.withLock { acceptSource = source }
+            source.resume()
+        }
+
+        private func drainAccepts() {
+            while true {
+                if lock.withLock({ stopped }) { break }
+                var caddr = sockaddr_in()
+                var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &caddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(self.listenFd, $0, &clen)
                     }
-                    if cfd < 0 { break }
-                    var noSig: Int32 = 1
-                    _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
-                    self.lock.withLock { _ = self.activeFds.insert(cfd) }
-                    self.queue.async { [weak self] in self?.serve(cfd) }
+                }
+                if cfd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                let rejectPostStop: Bool = lock.withLock {
+                    if stopped { return true }
+                    _ = activeFds.insert(cfd)
+                    return false
+                }
+                if rejectPostStop {
+                    _ = Darwin.close(cfd)
+                    break
+                }
+                _ = fcntl(cfd, F_SETFD, FD_CLOEXEC)
+                let cflags = fcntl(cfd, F_GETFL)
+                if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
+                    _ = fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK)
+                }
+                var noSig: Int32 = 1
+                _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+                queue.async { [weak self] in
+                    guard let self else {
+                        _ = Darwin.close(cfd)
+                        return
+                    }
+                    self.serve(cfd)
                 }
             }
         }
@@ -420,5 +463,69 @@ struct LocalOllamaRoomDriverTests {
         await slowDriver.cancel(runId: runId)
         let stoppedOutcome = await task.value
         #expect(stoppedOutcome == .stopped)
+    }
+
+    @Test("Plain model tag pins approved digest across turns/retries/restarts (F11) and counts UTF-16 code units for emoji (F8)")
+    func plainModelDigestPersistenceAndEmojiUTF16Cap() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ollama-digest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let digestFile = dir.appendingPathComponent("digests.json")
+
+        let server = try FakeOllamaServer(behavior: .init(
+            modelsJSON: [[
+                "name": "llama3.2:latest",
+                "digest": Self.goodDigest,
+                "capabilities": ["completion"],
+            ]],
+            chatChunks: ["First turn ok."]
+        ))
+        defer { server.stop() }
+
+        // Turn 1 with plain model tag (no `@digest`) succeeds and persists approved digest.
+        let driver1 = LocalOllamaRoomDriver(endpoint: OllamaEndpoint(port: server.port), pinnedDigestsFileURL: digestFile)
+        let first = await driver1.runTurn(
+            runId: UUID().uuidString.lowercased(),
+            sessionId: "room-pin",
+            requestedModel: "llama3.2:latest",
+            prompt: "Turn 1"
+        )
+        #expect(first == .replied("First turn ok."))
+        #expect(server.chatRequestCount == 1)
+
+        // Tag silently changes digest before Turn 2 / Retry (even across a fresh driver instance simulating restart).
+        server.updateModelsJSON([[
+            "name": "llama3.2:latest",
+            "digest": Self.otherDigest,
+            "capabilities": ["completion"],
+        ]])
+        let driver2 = LocalOllamaRoomDriver(endpoint: OllamaEndpoint(port: server.port), pinnedDigestsFileURL: digestFile)
+        let retryAfterSwap = await driver2.runTurn(
+            runId: UUID().uuidString.lowercased(),
+            sessionId: "room-pin",
+            requestedModel: "llama3.2:latest",
+            prompt: "Retry turn"
+        )
+        #expect(retryAfterSwap == .refused(reason: "local-model-changed"))
+        #expect(server.chatRequestCount == 1) // Zero /api/chat sent after digest swap!
+
+        // F8: 10,001 emoji == 10,001 Swift Characters, but 20,002 UTF-16 code units > 20,000 -> replyTooLong!
+        let emojiServer = try FakeOllamaServer(behavior: .init(
+            modelsJSON: [[
+                "name": "llama3.2:latest",
+                "digest": Self.goodDigest,
+                "capabilities": ["completion"],
+            ]],
+            chatChunks: [String(repeating: "😀", count: 10_001)]
+        ))
+        defer { emojiServer.stop() }
+        let emojiDriver = LocalOllamaRoomDriver(endpoint: OllamaEndpoint(port: emojiServer.port))
+        let emojiRes = await emojiDriver.runTurn(
+            runId: UUID().uuidString.lowercased(),
+            sessionId: "room-emoji",
+            requestedModel: "llama3.2:latest",
+            prompt: "Send emoji"
+        )
+        #expect(emojiRes == .replyTooLong)
     }
 }

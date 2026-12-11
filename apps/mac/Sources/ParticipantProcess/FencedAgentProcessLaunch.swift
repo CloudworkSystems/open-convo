@@ -872,6 +872,15 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
     /// Optional bounded stdout capture cap (in bytes). Nil preserves unlimited/default spawner behavior
     /// for non-room build/test workers; room turns set e.g. `256 * 1024` to enforce reply bounds.
     public var maxCapturedStdoutBytes: Int?
+    /// Optional streaming UTF-16 code-unit cap (e.g. `20_000` for rooms) enforced as output arrives,
+    /// terminating the worker process group immediately once exceeded while keeping `maxCapturedStdoutBytes`
+    /// as a separate byte safeguard.
+    public var maxCapturedStdoutUTF16Units: Int?
+    /// Optional loopback-only provider base URL overrides (e.g. `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`)
+    /// validated by `FencedAgentEnvironmentRule.build`.
+    public var baseURLOverrides: [String: String]
+    /// Optional `tca-placeholder-*` key bindings validated by `FencedAgentEnvironmentRule.build`.
+    public var placeholderBindings: [String: String]
 
     public init(jobId: String,
                 workerKind: FencedAgentWorkerKind,
@@ -890,7 +899,10 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
                 unfencedOverride: FencedAgentUnfencedOverrideApproval? = nil,
                 writable: Bool = true,
                 stdinData: Data = Data(),
-                maxCapturedStdoutBytes: Int? = nil) {
+                maxCapturedStdoutBytes: Int? = nil,
+                maxCapturedStdoutUTF16Units: Int? = nil,
+                baseURLOverrides: [String: String] = [:],
+                placeholderBindings: [String: String] = [:]) {
         self.jobId = jobId
         self.workerKind = workerKind
         self.workerBinary = workerBinary
@@ -909,6 +921,9 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
         self.writable = writable
         self.stdinData = stdinData
         self.maxCapturedStdoutBytes = maxCapturedStdoutBytes
+        self.maxCapturedStdoutUTF16Units = maxCapturedStdoutUTF16Units
+        self.baseURLOverrides = baseURLOverrides
+        self.placeholderBindings = placeholderBindings
     }
 }
 
@@ -949,6 +964,8 @@ public struct FencedAgentSpawnSpec: Equatable, Sendable {
     public var stdinData: Data
     /// Optional bounded stdout capture cap (in bytes); nil leaves stdout uncaptured/unterminated for non-room workers.
     public var maxCapturedStdoutBytes: Int?
+    /// Optional streaming UTF-16 code-unit cap enforced as stdout chunks arrive.
+    public var maxCapturedStdoutUTF16Units: Int?
 
     public init(jobId: String,
                 fenced: Bool,
@@ -958,7 +975,8 @@ public struct FencedAgentSpawnSpec: Equatable, Sendable {
                 environment: [String],
                 compiledSBPL: String?,
                 stdinData: Data = Data(),
-                maxCapturedStdoutBytes: Int? = nil) {
+                maxCapturedStdoutBytes: Int? = nil,
+                maxCapturedStdoutUTF16Units: Int? = nil) {
         self.jobId = jobId
         self.fenced = fenced
         self.binary = binary
@@ -968,6 +986,7 @@ public struct FencedAgentSpawnSpec: Equatable, Sendable {
         self.compiledSBPL = compiledSBPL
         self.stdinData = stdinData
         self.maxCapturedStdoutBytes = maxCapturedStdoutBytes
+        self.maxCapturedStdoutUTF16Units = maxCapturedStdoutUTF16Units
     }
 }
 
@@ -1036,7 +1055,79 @@ public final class SupervisedFencedAgentSpawner: FencedAgentSpawning, @unchecked
 
     public func spawn(_ spec: FencedAgentSpawnSpec) async throws -> any FencedAgentRunningHandle {
         let spawned = try spawner.spawn(spec, supervisorPath: supervisorPath, home: home)
-        return SupervisedFencedAgentHandle(spawned: spawned, maxCapturedStdoutBytes: spec.maxCapturedStdoutBytes)
+        return SupervisedFencedAgentHandle(
+            spawned: spawned,
+            maxCapturedStdoutBytes: spec.maxCapturedStdoutBytes,
+            maxCapturedStdoutUTF16Units: spec.maxCapturedStdoutUTF16Units
+        )
+    }
+}
+
+private struct StreamingUTF16Counter {
+    private var pending: [UInt8] = []
+    private(set) var utf16Units: Int = 0
+
+    mutating func append(_ chunk: Data) {
+        if pending.isEmpty {
+            process(Array(chunk))
+        } else {
+            pending.append(contentsOf: chunk)
+            let bytes = pending
+            pending.removeAll(keepingCapacity: true)
+            process(bytes)
+        }
+    }
+
+    private mutating func process(_ bytes: [UInt8]) {
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b0 = bytes[i]
+            if b0 < 0x80 {
+                utf16Units += 1
+                i += 1
+            } else if b0 >= 0xC2 && b0 <= 0xDF {
+                if i + 1 >= n {
+                    pending = Array(bytes[i..<n])
+                    return
+                }
+                if (bytes[i + 1] & 0xC0) == 0x80 {
+                    utf16Units += 1
+                    i += 2
+                } else {
+                    utf16Units += 1
+                    i += 1
+                }
+            } else if b0 >= 0xE0 && b0 <= 0xEF {
+                if i + 2 >= n {
+                    pending = Array(bytes[i..<n])
+                    return
+                }
+                if (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 {
+                    utf16Units += 1
+                    i += 3
+                } else {
+                    utf16Units += 1
+                    i += 1
+                }
+            } else if b0 >= 0xF0 && b0 <= 0xF4 {
+                if i + 3 >= n {
+                    pending = Array(bytes[i..<n])
+                    return
+                }
+                if (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80 {
+                    // Valid 4-byte UTF-8 supplementary scalar encodes as a UTF-16 surrogate pair (2 code units).
+                    utf16Units += 2
+                    i += 4
+                } else {
+                    utf16Units += 1
+                    i += 1
+                }
+            } else {
+                utf16Units += 1
+                i += 1
+            }
+        }
     }
 }
 
@@ -1047,13 +1138,16 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
     private var onWorkerPgid: (@Sendable (pid_t) -> Void)?
     private var exitTask: Task<FencedAgentRunExit, Never>!
 
-    init(spawned: SpawnedParticipant, maxCapturedStdoutBytes: Int?) {
+    init(spawned: SpawnedParticipant,
+         maxCapturedStdoutBytes: Int?,
+         maxCapturedStdoutUTF16Units: Int?) {
         self.spawned = spawned
         self.exitTask = Task { [weak self] in
             var exitStatus: Int32?
             var sawCleared = false
             var capturedStdout = Data()
             var stdoutLimitReached = false
+            var utf16Counter = StreamingUTF16Counter()
             for await event in spawned.events {
                 switch event {
                 case .control(.spawned):
@@ -1061,20 +1155,31 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
                         self?.notifyWorkerProcessGroup(pgid)
                     }
                 case .stdout(let chunk):
-                    if let limit = maxCapturedStdoutBytes, !stdoutLimitReached {
-                        let remaining = limit - capturedStdout.count
-                        if chunk.count <= remaining {
-                            capturedStdout.append(chunk)
-                        } else {
-                            if remaining > 0 {
-                                capturedStdout.append(chunk.prefix(remaining))
+                    if (maxCapturedStdoutBytes != nil || maxCapturedStdoutUTF16Units != nil), !stdoutLimitReached {
+                        if let byteLimit = maxCapturedStdoutBytes {
+                            let remaining = byteLimit - capturedStdout.count
+                            if chunk.count <= remaining {
+                                capturedStdout.append(chunk)
+                            } else {
+                                if remaining > 0 {
+                                    capturedStdout.append(chunk.prefix(remaining))
+                                }
+                                stdoutLimitReached = true
+                                spawned.sendStop()
                             }
-                            stdoutLimitReached = true
-                            spawned.sendStop()
+                        } else {
+                            capturedStdout.append(chunk)
+                        }
+                        if !stdoutLimitReached, let utf16Limit = maxCapturedStdoutUTF16Units {
+                            utf16Counter.append(chunk)
+                            if utf16Counter.utf16Units > utf16Limit {
+                                stdoutLimitReached = true
+                                spawned.sendStop()
+                            }
                         }
                     }
                 case .stdoutLimitReached:
-                    if maxCapturedStdoutBytes != nil {
+                    if maxCapturedStdoutBytes != nil || maxCapturedStdoutUTF16Units != nil {
                         stdoutLimitReached = true
                         spawned.sendStop()
                     }
@@ -1648,6 +1753,8 @@ public actor FencedAgentLauncher {
                 toolHome: request.toolHome,
                 proxyPort: request.proxyPorts.first,
                 extraPathDirs: resolvedInterpreterPathDirs,
+                baseURLOverrides: request.baseURLOverrides,
+                placeholderBindings: request.placeholderBindings,
                 realHome: home
             ) else {
                 try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
@@ -1674,7 +1781,8 @@ public actor FencedAgentLauncher {
                 environment: env,
                 compiledSBPL: sbpl,
                 stdinData: request.stdinData,
-                maxCapturedStdoutBytes: request.maxCapturedStdoutBytes
+                maxCapturedStdoutBytes: request.maxCapturedStdoutBytes,
+                maxCapturedStdoutUTF16Units: request.maxCapturedStdoutUTF16Units
             )
         } else {
             // Simulated unfenced override (exclusively `.simulatedTestWorker`).
@@ -1684,6 +1792,8 @@ public actor FencedAgentLauncher {
                 toolHome: request.toolHome,
                 proxyPort: request.proxyPorts.first,
                 extraPathDirs: resolvedInterpreterPathDirs,
+                baseURLOverrides: request.baseURLOverrides,
+                placeholderBindings: request.placeholderBindings,
                 realHome: home
             ) else {
                 try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
@@ -1701,7 +1811,8 @@ public actor FencedAgentLauncher {
                 environment: env,
                 compiledSBPL: nil,
                 stdinData: request.stdinData,
-                maxCapturedStdoutBytes: request.maxCapturedStdoutBytes
+                maxCapturedStdoutBytes: request.maxCapturedStdoutBytes,
+                maxCapturedStdoutUTF16Units: request.maxCapturedStdoutUTF16Units
             )
         }
 

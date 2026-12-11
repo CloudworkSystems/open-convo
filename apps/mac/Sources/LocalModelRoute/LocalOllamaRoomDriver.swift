@@ -32,26 +32,36 @@ public actor LocalOllamaRoomDriver {
     private let client: OllamaClient
     private let limits: LocalChatLimits
     private let reservedOutputBytes: Int
+    private let pinnedDigestsFileURL: URL?
+    /// Tracks approved local model digests per `(sessionId, modelName)` across turns, retries,
+    /// and (when `pinnedDigestsFileURL` is set) across app restarts (Requirement #6 / F11).
+    private var approvedDigests: [String: String]
     private var activeRuns: [String: LocalChatRun] = [:]
     private var cancelledRunIds: Set<String> = []
     private var cancelAllEpoch: UInt64 = 0
 
     /// Production initializer: permanently pinned to `OllamaEndpoint.fixed` (`http://127.0.0.1:11434`).
     public init(limits: LocalChatLimits = .contract,
-                reservedOutputBytes: Int = LocalOllamaRoomDriver.defaultReservedOutputBytes) {
+                reservedOutputBytes: Int = LocalOllamaRoomDriver.defaultReservedOutputBytes,
+                pinnedDigestsFileURL: URL? = nil) {
         self.client = OllamaClient()
         self.limits = limits
         self.reservedOutputBytes = max(1_024, min(reservedOutputBytes, limits.maxContextInputOutputBytes - 1_024))
+        self.pinnedDigestsFileURL = pinnedDigestsFileURL
+        self.approvedDigests = Self.loadPinnedDigests(from: pinnedDigestsFileURL)
     }
 
     /// Internal test initializer for hitting a local fake Ollama HTTP server on a loopback port.
     init(endpoint: OllamaEndpoint,
          requestTimeout: TimeInterval = 5,
          limits: LocalChatLimits = .contract,
-         reservedOutputBytes: Int = LocalOllamaRoomDriver.defaultReservedOutputBytes) {
+         reservedOutputBytes: Int = LocalOllamaRoomDriver.defaultReservedOutputBytes,
+         pinnedDigestsFileURL: URL? = nil) {
         self.client = OllamaClient(endpoint: endpoint, requestTimeout: requestTimeout)
         self.limits = limits
         self.reservedOutputBytes = max(1_024, min(reservedOutputBytes, limits.maxContextInputOutputBytes - 1_024))
+        self.pinnedDigestsFileURL = pinnedDigestsFileURL
+        self.approvedDigests = Self.loadPinnedDigests(from: pinnedDigestsFileURL)
     }
 
     /// Cancels an active local Ollama turn immediately (Stop / window close / sleep / quit).
@@ -141,6 +151,18 @@ public actor LocalOllamaRoomDriver {
         if let pinnedDigest, entry.digest != pinnedDigest {
             return .refused(reason: "local-model-changed")
         }
+        // Requirement #6 (F11): Even for a plain model tag without `@<digest>`, pin the first
+        // verified local digest per `(sessionId, modelName)` and refuse any later turn or Retry
+        // if the local tag's digest silently changed.
+        let digestKey = "\(sessionId)::\(targetName)"
+        if let previouslyApproved = approvedDigests[digestKey] {
+            if entry.digest != previouslyApproved {
+                return .refused(reason: "local-model-changed")
+            }
+        } else {
+            approvedDigests[digestKey] = entry.digest
+            Self.savePinnedDigests(approvedDigests, to: pinnedDigestsFileURL)
+        }
 
         if isCancelled() {
             return .stopped
@@ -198,7 +220,7 @@ public actor LocalOllamaRoomDriver {
             case .event(let event):
                 if event.type == .text, let chunk = event.text {
                     if !exceededRoomCharCap {
-                        if collected.count + chunk.count > Self.maxRoomReplyChars {
+                        if collected.utf16.count + chunk.utf16.count > Self.maxRoomReplyChars {
                             exceededRoomCharCap = true
                             run.stop()
                         } else {
@@ -231,6 +253,36 @@ public actor LocalOllamaRoomDriver {
             return await finishDeletingAlias(.failed(reason: terminal.reason ?? "local-chat-failed"))
         default:
             return await finishDeletingAlias(.failed(reason: "local-chat-unexpected-terminal"))
+        }
+    }
+
+    private static func loadPinnedDigests(from url: URL?) -> [String: String] {
+        guard let url, let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func savePinnedDigests(_ digests: [String: String], to url: URL?) {
+        guard let url, let data = try? JSONEncoder().encode(digests) else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let wrote = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 { offset += n } else if n < 0, errno == EINTR { continue } else { return false }
+            }
+            return true
+        }
+        _ = close(fd)
+        if !wrote || rename(tmp.path, url.path) != 0 {
+            _ = unlink(tmp.path)
         }
     }
 

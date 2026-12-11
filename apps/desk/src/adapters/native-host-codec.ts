@@ -16,10 +16,14 @@ export const NATIVE_PROOF_LIMITS = Object.freeze({
 export const NATIVE_PROOF_OPERATIONS: readonly NativeProofOperation[] = Object.freeze([
   'host.capabilities', 'workspace.read', 'workspace.commitProof', 'dictation.bindDraft', 'dictation.unbindDraft',
 ]);
-/** Reconcile and dictation receipts remain advertised-only; participant methods are issuable extensions. */
-export type NativeAdvertisedOperation = NativeProofOperation | 'workspace.reconcile' | 'dictation.receipt';
+export const NATIVE_ROOMS_OPERATIONS = Object.freeze([
+  'rooms.list', 'rooms.get', 'rooms.say', 'rooms.stop', 'rooms.delivery.retry', 'rooms.manageOpen',
+] as const);
+export type NativeRoomsOperation = typeof NATIVE_ROOMS_OPERATIONS[number];
+/** Reconcile and dictation receipts remain advertised-only; participant and room methods are issuable extensions. */
+export type NativeAdvertisedOperation = NativeProofOperation | 'workspace.reconcile' | 'dictation.receipt' | NativeRoomsOperation;
 const advertisedOperations: readonly NativeAdvertisedOperation[] = [
-  ...NATIVE_PROOF_OPERATIONS, 'workspace.reconcile', 'dictation.receipt', ...NATIVE_PARTICIPANT_OPERATIONS,
+  ...NATIVE_PROOF_OPERATIONS, 'workspace.reconcile', 'dictation.receipt', ...NATIVE_PARTICIPANT_OPERATIONS, ...NATIVE_ROOMS_OPERATIONS,
 ];
 const reasons = [
   'unknown-connection', 'stale-generation', 'unknown-operation', 'malformed-envelope', 'unknown-field',

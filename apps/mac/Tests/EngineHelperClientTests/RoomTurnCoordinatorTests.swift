@@ -98,9 +98,14 @@ struct RoomTurnCoordinatorTests {
         }
 
         var sayHandler: (@Sendable (String, String, Int) throws -> EngineHelperRoomSayReply)?
+        var sayAsyncHandler: (@Sendable (String, String, Int) async throws -> EngineHelperRoomSayReply)?
         var removeHandler: (@Sendable (String, Int, String) throws -> EngineHelperRoomMemberRemoveReply)?
         var retryHandler: (@Sendable (String, String, Int) throws -> EngineHelperRoomDeliveryRetryReply)?
+        var retryAsyncHandler: (@Sendable (String, String, Int) async throws -> EngineHelperRoomDeliveryRetryReply)?
         var sentHandler: (@Sendable (String, String, Int, String, Int, Int) throws -> EngineHelperRoomDeliveryRecordReply)?
+        var sentAsyncHandler: (@Sendable (String, String, Int, String, Int, Int) async throws -> EngineHelperRoomDeliveryRecordReply)?
+        var deliveredHandler: (@Sendable (String, String, Int, String, String, Int) throws -> EngineHelperRoomDeliveryRecordReply)?
+        var unknownHandler: (@Sendable (String, String, Int, String, Int, String?, Bool?) throws -> EngineHelperRoomDeliveryRecordReply)?
         var deliveredNextPlan: EngineHelperRoomDeliveryPlan? = nil
 
         private(set) var recordCalls: [RecordCall] = []
@@ -110,14 +115,29 @@ struct RoomTurnCoordinatorTests {
         func setSayHandler(_ h: @escaping @Sendable (String, String, Int) throws -> EngineHelperRoomSayReply) {
             sayHandler = h
         }
+        func setSayAsyncHandler(_ h: @escaping @Sendable (String, String, Int) async throws -> EngineHelperRoomSayReply) {
+            sayAsyncHandler = h
+        }
         func setRemoveHandler(_ h: @escaping @Sendable (String, Int, String) throws -> EngineHelperRoomMemberRemoveReply) {
             removeHandler = h
         }
         func setRetryHandler(_ h: @escaping @Sendable (String, String, Int) throws -> EngineHelperRoomDeliveryRetryReply) {
             retryHandler = h
         }
+        func setRetryAsyncHandler(_ h: @escaping @Sendable (String, String, Int) async throws -> EngineHelperRoomDeliveryRetryReply) {
+            retryAsyncHandler = h
+        }
         func setSentHandler(_ h: @escaping @Sendable (String, String, Int, String, Int, Int) throws -> EngineHelperRoomDeliveryRecordReply) {
             sentHandler = h
+        }
+        func setSentAsyncHandler(_ h: @escaping @Sendable (String, String, Int, String, Int, Int) async throws -> EngineHelperRoomDeliveryRecordReply) {
+            sentAsyncHandler = h
+        }
+        func setDeliveredHandler(_ h: @escaping @Sendable (String, String, Int, String, String, Int) throws -> EngineHelperRoomDeliveryRecordReply) {
+            deliveredHandler = h
+        }
+        func setUnknownHandler(_ h: @escaping @Sendable (String, String, Int, String, Int, String?, Bool?) throws -> EngineHelperRoomDeliveryRecordReply) {
+            unknownHandler = h
         }
         func setDeliveredNextPlan(_ plan: EngineHelperRoomDeliveryPlan?) {
             deliveredNextPlan = plan
@@ -132,6 +152,9 @@ struct RoomTurnCoordinatorTests {
         }
 
         func sayInRoom(roomId: String, body: String, expectedRevision: Int) async throws -> EngineHelperRoomSayReply {
+            if let sayAsyncHandler {
+                return try await sayAsyncHandler(roomId, body, expectedRevision)
+            }
             if let sayHandler {
                 return try sayHandler(roomId, body, expectedRevision)
             }
@@ -146,6 +169,9 @@ struct RoomTurnCoordinatorTests {
         }
 
         func retryRoomDelivery(roomId: String, deliveryRequestId: String, expectedRevision: Int) async throws -> EngineHelperRoomDeliveryRetryReply {
+            if let retryAsyncHandler {
+                return try await retryAsyncHandler(roomId, deliveryRequestId, expectedRevision)
+            }
             if let retryHandler {
                 return try retryHandler(roomId, deliveryRequestId, expectedRevision)
             }
@@ -168,6 +194,9 @@ struct RoomTurnCoordinatorTests {
                 error: nil,
                 haltTurn: nil
             ))
+            if let sentAsyncHandler {
+                return try await sentAsyncHandler(roomId, deliveryRequestId, messageSeq, seat, planRevision, attempt)
+            }
             if let sentHandler {
                 return try sentHandler(roomId, deliveryRequestId, messageSeq, seat, planRevision, attempt)
             }
@@ -200,6 +229,9 @@ struct RoomTurnCoordinatorTests {
                 error: nil,
                 haltTurn: nil
             ))
+            if let deliveredHandler {
+                return try deliveredHandler(roomId, deliveryRequestId, messageSeq, seat, body, attempt)
+            }
             let next = deliveredNextPlan
             deliveredNextPlan = nil
             return EngineHelperRoomDeliveryRecordReply(
@@ -230,6 +262,9 @@ struct RoomTurnCoordinatorTests {
                 error: error,
                 haltTurn: haltTurn
             ))
+            if let unknownHandler {
+                return try unknownHandler(roomId, deliveryRequestId, messageSeq, seat, attempt, error, haltTurn)
+            }
             return EngineHelperRoomDeliveryRecordReply(
                 roomRevision: 99,
                 recorded: true,
@@ -869,14 +904,24 @@ struct RoomTurnCoordinatorTests {
 
     // MARK: - Requirement #4: Per-Job Loopback Proxy Sidecar (`strictAllowedTargets`)
 
-    @Test("LoopbackRoomProxySidecar forwards strictly allowed local mock target and returns 403 for disallowed targets")
-    func loopbackProxyStrictAllowedTargets() throws {
-        // Empty strictAllowedTargets MUST fail closed.
+    @Test("LoopbackRoomProxySidecar enforces numeric-loopback targets (F1), single-use upload gatekeeping + CONNECT refusal (F2), local broker routing (F3), and two-sided socket shutdown (F16)")
+    func loopbackProxyStrictAllowedTargets() async throws {
+        // Empty or non-numeric-loopback targets MUST fail closed at init (F1).
         #expect(throws: LoopbackRoomProxyError.emptyStrictAllowedTargets) {
             _ = try LoopbackRoomProxySidecar(strictAllowedTargets: [])
         }
+        #expect(throws: LoopbackRoomProxyError.invalidTarget("example.com:443")) {
+            _ = try LoopbackRoomProxySidecar(strictAllowedTargets: [RoomAllowedProxyTarget(host: "example.com", port: 443)])
+        }
+        #expect(throws: LoopbackRoomProxyError.invalidTarget("localhost:8080")) {
+            _ = try LoopbackRoomProxySidecar(strictAllowedTargets: [RoomAllowedProxyTarget(host: "localhost", port: 8080)])
+        }
+        #expect(LoopbackRoomProxySidecar.isNumericLoopbackHost("127.0.0.1"))
+        #expect(LoopbackRoomProxySidecar.isNumericLoopbackHost("::1"))
+        #expect(!LoopbackRoomProxySidecar.isNumericLoopbackHost("localhost"))
+        #expect(!LoopbackRoomProxySidecar.isNumericLoopbackHost("8.8.8.8"))
 
-        // Start a tiny local mock HTTP server on 127.0.0.1:0 returning "MOCK-OK".
+        // Start a tiny local mock HTTP server on 127.0.0.1:0 handling up to 4 connections.
         let mockFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         #expect(mockFd >= 0)
         defer { _ = Darwin.close(mockFd) }
@@ -893,7 +938,7 @@ struct RoomTurnCoordinatorTests {
             }
         }
         #expect(bound == 0)
-        #expect(Darwin.listen(mockFd, 4) == 0)
+        #expect(Darwin.listen(mockFd, 8) == 0)
         var actual = sockaddr_in()
         var alen = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &actual) {
@@ -902,26 +947,130 @@ struct RoomTurnCoordinatorTests {
             }
         }
         let mockPort = Int(UInt16(bigEndian: actual.sin_port))
-        DispatchQueue.global().async {
-            var ca = sockaddr_in()
-            var cl = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let cfd = withUnsafeMutablePointer(to: &ca) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(mockFd, $0, &cl) }
-            }
-            if cfd >= 0 {
-                var buf = [UInt8](repeating: 0, count: 4096)
-                _ = Darwin.read(cfd, &buf, buf.count)
-                let resp = Data("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nMOCK-OK".utf8)
-                resp.withUnsafeBytes { raw in
-                    if let base = raw.baseAddress { _ = Darwin.write(cfd, base, raw.count) }
+        let mockAcceptQueue = DispatchQueue(label: "mock-proxy-target-\(mockPort)", attributes: .concurrent)
+        final class SignalFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private var cont: CheckedContinuation<Void, Never>?
+            func signal() {
+                let c: CheckedContinuation<Void, Never>? = lock.withLock {
+                    done = true
+                    let existing = cont
+                    cont = nil
+                    return existing
                 }
-                _ = Darwin.close(cfd)
+                c?.resume()
+            }
+            func wait() async {
+                let already = lock.withLock { done }
+                if already { return }
+                await withCheckedContinuation { c in
+                    let resumeNow: Bool = lock.withLock {
+                        if done { return true }
+                        cont = c
+                        return false
+                    }
+                    if resumeNow { c.resume() }
+                }
+            }
+        }
+        let stalledUpstreamStarted = SignalFlag()
+        mockAcceptQueue.async {
+            for _ in 0..<4 {
+                var ca = sockaddr_in()
+                var cl = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &ca) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(mockFd, $0, &cl) }
+                }
+                if cfd < 0 { break }
+                mockAcceptQueue.async {
+                    defer { _ = Darwin.close(cfd) }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    let n = Darwin.read(cfd, &buf, buf.count)
+                    let reqText = n > 0 ? String(decoding: buf[0..<n], as: UTF8.self) : ""
+                    if reqText.contains("/stall") {
+                        stalledUpstreamStarted.signal()
+                        // Hold connection open without sending response until peer shuts down (F16).
+                        _ = Darwin.read(cfd, &buf, buf.count)
+                        return
+                    }
+                    let resp = Data("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nMOCK-OK".utf8)
+                    resp.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress { _ = Darwin.write(cfd, base, raw.count) }
+                    }
+                }
             }
         }
 
-        let proxy = try LoopbackRoomProxySidecar(strictAllowedTargets: [
-            RoomAllowedProxyTarget(host: "127.0.0.1", port: mockPort)
-        ])
+        // Single-use decision ledger mock proving F2 (one upload allowed, second upload refused 403!).
+        actor FakeUploadDecisionBridge: RoomUploadDecisionBridging {
+            let targetPort: Int
+            var cards: [String: EngineHelperDecisionCard] = [:]
+            var askedCount = 0
+            var finishedOutcomes: [(String, String, String)] = []
+
+            init(targetPort: Int) {
+                self.targetPort = targetPort
+            }
+
+            func seedApprovedUpload(decisionId: String, actionId: String, digest: String) {
+                cards[decisionId] = EngineHelperDecisionCard(
+                    decisionId: decisionId, actionId: actionId, kind: "upload", fenceKind: .upload,
+                    actionTarget: "127.0.0.1:\(targetPort)", digest: digest, description: "Allow one POST",
+                    askedAt: nil, expiresAt: nil, state: "approved", answer: "approve", answeredAt: nil,
+                    source: "test", withdrawnAt: nil, claimId: nil, completionOutcome: nil
+                )
+            }
+
+            func askDecision(decisionId: String, actionId: String, description: String, details: EngineHelperDecisionAskDetails) async throws -> EngineHelperDecisionAskReply {
+                askedCount += 1
+                cards[decisionId] = EngineHelperDecisionCard(
+                    decisionId: decisionId, actionId: actionId, kind: "upload", fenceKind: .upload,
+                    actionTarget: "127.0.0.1:\(targetPort)", digest: "dig-pending", description: description,
+                    askedAt: nil, expiresAt: nil, state: "pending", answer: nil, answeredAt: nil,
+                    source: nil, withdrawnAt: nil, claimId: nil, completionOutcome: nil
+                )
+                return EngineHelperDecisionAskReply(
+                    decisionId: decisionId, actionId: actionId, fenceKind: .upload, kind: "upload",
+                    actionTarget: "127.0.0.1:\(targetPort)", description: description, digest: "dig-pending", status: "pending"
+                )
+            }
+
+            func decisionStatus(decisionId: String) async throws -> EngineHelperDecisionStatusReply {
+                guard let card = cards[decisionId] else {
+                    throw EngineHelperV4Error.refused(reason: "decision-not-found", operation: "decisions.status")
+                }
+                return EngineHelperDecisionStatusReply(decision: card)
+            }
+
+            func claimDecision(decisionId: String, actionId: String, digest: String) async throws -> String {
+                guard let card = cards[decisionId], card.state == "approved", card.claimId == nil, card.digest == digest else {
+                    throw EngineHelperV4Error.refused(reason: "decision-conflict", operation: "decisions.claim")
+                }
+                let claimId = "claim-\(UUID().uuidString.prefix(8))"
+                cards[decisionId] = EngineHelperDecisionCard(
+                    decisionId: card.decisionId, actionId: card.actionId, kind: card.kind, fenceKind: card.fenceKind,
+                    actionTarget: card.actionTarget, digest: card.digest, description: card.description,
+                    askedAt: nil, expiresAt: nil, state: "claimed", answer: card.answer, answeredAt: nil,
+                    source: card.source, withdrawnAt: nil, claimId: claimId, completionOutcome: nil
+                )
+                return claimId
+            }
+
+            func finishDecision(decisionId: String, claimId: String, outcome: String) async throws {
+                finishedOutcomes.append((decisionId, claimId, outcome))
+            }
+        }
+
+        let decisionBridge = FakeUploadDecisionBridge(targetPort: mockPort)
+        let gatekeeper = EngineHelperRoomUploadGatekeeper(bridge: decisionBridge)
+        let brokerTarget = RoomAllowedProxyTarget(host: "127.0.0.1", port: mockPort)
+        let proxy = try LoopbackRoomProxySidecar(
+            strictAllowedTargets: [brokerTarget],
+            defaultBrokerTarget: brokerTarget,
+            jobId: "job-proxy-1",
+            uploadGatekeeper: gatekeeper
+        )
         defer { proxy.stop() }
 
         func sendRaw(_ text: String) -> String {
@@ -951,29 +1100,53 @@ struct RoomTurnCoordinatorTests {
             return String(data: out, encoding: .utf8) ?? ""
         }
 
-        // 1. Disallowed external target -> 403 Forbidden immediately!
+        // 1. Disallowed external target & opaque CONNECT tunnel -> 403 Forbidden immediately!
         let blocked = sendRaw("GET http://example.com:80/secret HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
         #expect(blocked.hasPrefix("HTTP/1.1 403 Forbidden"))
-        #expect(proxy.rejectedCount == 1)
+        let blockedConnect = sendRaw("CONNECT 127.0.0.1:\(mockPort) HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\n\r\n")
+        #expect(blockedConnect.hasPrefix("HTTP/1.1 403 Forbidden"))
 
-        // 2. Strictly allowed local mock target -> 200 OK with MOCK-OK!
-        let allowed = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nConnection: close\r\n\r\n")
-        #expect(allowed.contains("200 OK"))
-        #expect(allowed.contains("MOCK-OK"))
-        #expect(proxy.forwardedCount == 1)
+        // 2. Read-only GET to strictly allowed local mock target -> 200 OK!
+        let allowedGet = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nConnection: close\r\n\r\n")
+        #expect(allowedGet.contains("200 OK"))
+        #expect(allowedGet.contains("MOCK-OK"))
 
-        // 3. HTTP smuggling attempts (Transfer-Encoding, duplicate Content-Length, mismatched Host) -> 400 Bad Request!
+        // 3. F2: POST upload WITHOUT single-use approval -> 403 Forbidden & posts pending decision card!
+        let unapprovedPost = sendRaw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
+        #expect(unapprovedPost.hasPrefix("HTTP/1.1 403 Forbidden"))
+        #expect(await decisionBridge.askedCount == 1)
+
+        // 4. F2 + F3: Seed ONE approved single-use upload decision -> origin-form broker POST succeeds ONCE,
+        //    finishes the decision, and a SECOND POST is refused 403!
+        await decisionBridge.seedApprovedUpload(decisionId: "dec-upload-1", actionId: "act-1", digest: "dig-1")
+        await gatekeeper.registerUploadDecision(decisionId: "dec-upload-1", jobId: "job-proxy-1", host: "127.0.0.1", port: mockPort, method: "POST")
+        let approvedPost = sendRaw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
+        #expect(approvedPost.contains("200 OK"))
+        #expect(approvedPost.contains("MOCK-OK"))
+        #expect(await decisionBridge.finishedOutcomes.count == 1)
+        #expect(await decisionBridge.finishedOutcomes.first?.2 == "done")
+
+        let secondPost = sendRaw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
+        #expect(secondPost.hasPrefix("HTTP/1.1 403 Forbidden"))
+
+        // 5. HTTP smuggling attempts (Transfer-Encoding, duplicate Content-Length, mismatched Host) -> 400 Bad Request!
         let teSmuggle = sendRaw("POST http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         #expect(teSmuggle.hasPrefix("HTTP/1.1 400 Bad Request"))
         let dupCL = sendRaw("POST http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n")
         #expect(dupCL.hasPrefix("HTTP/1.1 400 Bad Request"))
         let mismatchHost = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: evil.example:80\r\nConnection: close\r\n\r\n")
         #expect(mismatchHost.hasPrefix("HTTP/1.1 400 Bad Request"))
-        #expect(proxy.forwardedCount == 1)
 
-        // 4. Stopping the sidecar releases its listening socket & port immediately on macOS!
+        // 6. F16: Stopping the sidecar while an upstream HTTP read is stalled immediately unblocks BOTH ends and closes the listener!
+        let stalledDone = SignalFlag()
+        DispatchQueue.global().async {
+            _ = sendRaw("GET http://127.0.0.1:\(mockPort)/stall HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nConnection: close\r\n\r\n")
+            stalledDone.signal()
+        }
+        await stalledUpstreamStarted.wait()
         proxy.stop()
-        usleep(50_000)
+        await stalledDone.wait()
+        try await Task.sleep(for: .milliseconds(50))
         let afterStop = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nConnection: close\r\n\r\n")
         #expect(afterStop.isEmpty)
     }
@@ -1190,10 +1363,14 @@ struct RoomTurnCoordinatorTests {
         #expect(runId == runId.lowercased())
         #expect(UUID(uuidString: runId) != nil)
 
-        // 2. Immediate `stopRoom` right after `say` returns (before `runPlanLoop` wakes) MUST see the queued turn!
+        // 2. Immediate `stopRoom` right after `say` returns (while `sent` is still queued/in-flight) MUST stop before dispatch!
         let helper2 = FakeRoomsHelper()
         await helper2.setSayHandler { _, _, _ in
             Self.makeSayReply(roomRevision: 5, message: msg, nextDeliveryPlan: plan)
+        }
+        await helper2.setSentAsyncHandler { _, _, _, _, rev, _ in
+            try? await Task.sleep(for: .milliseconds(60))
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: rev + 1, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: nil)
         }
         let runner2 = ControlledLocalRunner(immediateOutcome: .replied("Should not run"))
         let coord2 = RoomTurnCoordinator(helper: helper2, localModelRunner: runner2, scratchParent: root)
@@ -1213,6 +1390,10 @@ struct RoomTurnCoordinatorTests {
         await helper3.setRetryHandler { _, _, _ in
             EngineHelperRoomDeliveryRetryReply(roomRevision: 9, nextDeliveryPlan: retryPlan)
         }
+        await helper3.setSentAsyncHandler { _, _, _, _, rev, _ in
+            try? await Task.sleep(for: .milliseconds(60))
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: rev + 1, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: nil)
+        }
         let runner3 = ControlledLocalRunner(immediateOutcome: .replied("Should not run"))
         let coord3 = RoomTurnCoordinator(helper: helper3, localModelRunner: runner3, scratchParent: root)
         _ = try await coord3.retryDelivery(roomId: "room-1", deliveryRequestId: realStyleDeliveryId, expectedRevision: 8)
@@ -1221,5 +1402,345 @@ struct RoomTurnCoordinatorTests {
         #expect(await runner3.startedRunIds.isEmpty)
         let calls3 = await helper3.recordCalls
         #expect(calls3.contains { $0.status == "unknown" && $0.deliveryRequestId == realStyleDeliveryId && $0.attempt == 2 && $0.haltTurn == true })
+    }
+
+    // MARK: - Codex Round 1 Hardening Proofs (F3, F4, F5, F7, F8, F9, F10, F12, F13, F14)
+
+    @Test("CLI policy enforces consultation-only tools (F4) & Codex non-Git flag (F12); real supervised worker routes via ANTHROPIC_BASE_URL, enforces streaming UTF-16 cap (F8/F9), and respects turnTimeout (F10)")
+    func cliPolicyBrokerStreamingLimitAndTimeout() async throws {
+        let root = try Self.makeTempRoot("cli-broker-stream-timeout")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. F4 & F12: Default Claude/Codex specs enforce read-only consultation flags; unsafe specs are refused!
+        let defaultPolicy = RoomCLILanePolicy.defaultVerified(claudeBinary: "/usr/bin/true", codexBinary: "/usr/bin/true")
+        let claudeSpec = try #require(defaultPolicy.verifiedSpec(for: "claude"))
+        #expect(claudeSpec.noHistoryArguments.contains("--no-session-persistence"))
+        #expect(claudeSpec.noHistoryArguments.contains("--tools"))
+        #expect(claudeSpec.noHistoryArguments.contains("Read,Glob,Grep"))
+        #expect(claudeSpec.noHistoryArguments.contains("--permission-mode"))
+        #expect(claudeSpec.baseURLEnvName == "ANTHROPIC_BASE_URL")
+
+        let codexSpec = try #require(defaultPolicy.verifiedSpec(for: "codex"))
+        #expect(codexSpec.noHistoryArguments.contains("--ephemeral"))
+        #expect(codexSpec.noHistoryArguments.contains("--skip-git-repo-check"))
+        #expect(codexSpec.noHistoryArguments.contains("read-only"))
+        #expect(codexSpec.noHistoryArguments.contains("shell_tool"))
+        #expect(codexSpec.baseURLEnvName == "OPENAI_BASE_URL")
+
+        let unsafeClaude = RoomCLILanePolicy(specs: [
+            RoomCLILaneSpec(lane: "claude", binaryPath: "/usr/bin/true", noHistoryArguments: ["-p", "--no-session-persistence", "--tools", "Bash,Edit", "--permission-mode", "dontAsk"])
+        ])
+        #expect(unsafeClaude.verifiedSpec(for: "claude") == nil)
+        let missingSkipGitCodex = RoomCLILanePolicy(specs: [
+            RoomCLILaneSpec(lane: "codex", binaryPath: "/usr/bin/true", noHistoryArguments: ["exec", "--ephemeral", "-s", "read-only", "--disable", "shell_tool", "-"])
+        ])
+        #expect(missingSkipGitCodex.verifiedSpec(for: "codex") == nil)
+
+        // 2. Real supervised worker proofs (F3 local broker env, F9 streaming 20,001-char cutoff, F10 timeout)!
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let roomsStore = root.appendingPathComponent("rooms-store", isDirectory: true)
+        let fenceCode = root.appendingPathComponent("tools/fence", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: roomsStore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fenceCode, withIntermediateDirectories: true)
+
+        // Start a mock loopback broker server returning "BROKER-REPLY".
+        let mockFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(mockFd >= 0)
+        defer { _ = Darwin.close(mockFd) }
+        var reuse: Int32 = 1
+        _ = setsockopt(mockFd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var maddr = sockaddr_in()
+        maddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        maddr.sin_family = sa_family_t(AF_INET)
+        maddr.sin_port = 0
+        maddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        #expect(withUnsafePointer(to: &maddr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(mockFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0)
+        #expect(Darwin.listen(mockFd, 4) == 0)
+        var actual = sockaddr_in()
+        var alen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actual) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(mockFd, $0, &alen) } }
+        let mockPort = Int(UInt16(bigEndian: actual.sin_port))
+        DispatchQueue.global().async {
+            var ca = sockaddr_in()
+            var cl = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &ca) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(mockFd, $0, &cl) } }
+            if cfd >= 0 {
+                defer { _ = Darwin.close(cfd) }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                _ = Darwin.read(cfd, &buf, buf.count)
+                let resp = Data("HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nBROKER-REPLY".utf8)
+                resp.withUnsafeBytes { raw in if let base = raw.baseAddress { _ = Darwin.write(cfd, base, raw.count) } }
+            }
+        }
+
+        // Place worker scripts in a dedicated narrow `bin` folder disjoint from scratch `workDir` and protected dirs
+        // so Seatbelt allows reading/executing them via `runtimeDirResolver`.
+        let binDir = root.appendingPathComponent("worker-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        // Real worker script (non-Git empty scratch dir) that POSTs to $ANTHROPIC_BASE_URL using curl!
+        let brokerWorker = binDir.appendingPathComponent("broker-worker.sh")
+        try """
+        #!/bin/sh
+        if [ -z "$ANTHROPIC_BASE_URL" ]; then
+          echo "MISSING_BASE_URL"
+          exit 1
+        fi
+        /usr/bin/curl -sS -X POST -d "hello" "$ANTHROPIC_BASE_URL/v1/messages"
+        """.write(to: brokerWorker, atomically: true, encoding: .utf8)
+        _ = chmod(brokerWorker.path, 0o755)
+
+        // Worker that prints 20,001 ASCII bytes and then sleeps 30s (must be terminated IMMEDIATELY by streaming F9 cap!).
+        let streamOverflowWorker = binDir.appendingPathComponent("overflow-worker.sh")
+        try """
+        #!/bin/sh
+        /usr/bin/awk 'BEGIN{for(i=0;i<20001;i++) printf "a"}'
+        /bin/sleep 30
+        """.write(to: streamOverflowWorker, atomically: true, encoding: .utf8)
+        _ = chmod(streamOverflowWorker.path, 0o755)
+
+        // Silent worker that sleeps 30s (must be terminated by F10 turnTimeout!).
+        let silentWorker = binDir.appendingPathComponent("silent-worker.sh")
+        try """
+        #!/bin/sh
+        /bin/sleep 30
+        """.write(to: silentWorker, atomically: true, encoding: .utf8)
+        _ = chmod(silentWorker.path, 0o755)
+
+        let hostApprovals = ProviderHostApprovalStore(fileURL: root.appendingPathComponent("host-approvals.json"))
+        try hostApprovals.approve(providerId: "claude", host: "127.0.0.1")
+        let workspaceCenter = NotificationCenter()
+        let meteredSpend = MeteredRouteSpendConfirmationOwner(workspaceCenter: workspaceCenter)
+        let fenceHelper = FakeFenceHelperForLauncher(protectedDirs: [roomsStore.path], fenceCode: fenceCode.path, home: fakeHome.path)
+        let realSpawner = SupervisedFencedAgentSpawner(supervisorPath: Built.supervisor, home: fakeHome.path)
+        let binPath = binDir.path
+        let launcher = FencedAgentLauncher(
+            helper: fenceHelper,
+            spawner: realSpawner,
+            hostApprovals: hostApprovals,
+            meteredSpend: meteredSpend,
+            workspaceCenter: workspaceCenter,
+            home: fakeHome.path,
+            expectedFenceCode: fenceCode.path,
+            requiredProtectedStorePaths: [roomsStore.path],
+            runtimeDirResolver: { _, _ in [binPath] }
+        )
+
+        actor OneShotGatekeeper: RoomProxyUploadGatekeeping {
+            var remaining = 1
+            func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization {
+                if remaining > 0 {
+                    remaining -= 1
+                    return .approved(decisionId: "d1", claimId: "c1")
+                }
+                return .denied(reason: "already-used")
+            }
+            func finishUpload(decisionId: String, claimId: String, succeeded: Bool) async {}
+        }
+
+        let helper = FakeRoomsHelper()
+        let msg = EngineHelperRoomMessage(
+            seq: 1, id: "m1", at: "2026-12-11T00:00:00Z", type: "message",
+            from: EngineHelperRoomAuthor(name: "patrick", kind: .owner, lane: nil),
+            to: ["oc"], body: "@oc test", replyTo: nil, unavailable: nil, lead: nil
+        )
+
+        // 2a. F3 + F2 end-to-end: supervised worker reads ANTHROPIC_BASE_URL and reaches local mock via approved upload!
+        let brokerPolicy = RoomCLILanePolicy(specs: [
+            RoomCLILaneSpec(
+                lane: "broker-test",
+                binaryPath: brokerWorker.path,
+                noHistoryArguments: ["--stateless"],
+                providerHost: "127.0.0.1",
+                baseURLEnvName: "ANTHROPIC_BASE_URL",
+                placeholderKeyEnvName: "ANTHROPIC_API_KEY"
+            )
+        ])
+        let brokerCoord = RoomTurnCoordinator(
+            helper: helper,
+            fencedLauncher: launcher,
+            cliPolicy: brokerPolicy,
+            scratchParent: root.appendingPathComponent("scratch-broker", isDirectory: true),
+            strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: mockPort)],
+            uploadGatekeeper: OneShotGatekeeper(),
+            turnTimeout: .seconds(10)
+        )
+        let brokerPlan = Self.makeDeliveryPlan(
+            seat: "oc", lane: "broker-test", deliveryRequestId: "b1111111-1111-4111-8111-111111111111",
+            attempt: 1, transport: .fencedCLI, tool: .claude, network: .proxy, requiresHostApproval: true
+        )
+        await helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: brokerPlan) }
+        _ = try await brokerCoord.say(roomId: "room-1", body: "@oc test", expectedRevision: 1)
+        await brokerCoord.waitForRoomIdle("room-1")
+        #expect(await helper.recordCalls.contains { $0.deliveryRequestId == brokerPlan.deliveryRequestId && $0.status == "delivered" && $0.body == "BROKER-REPLY" })
+
+        // 2b. F9: Streaming 20,001-char cutoff terminates the waiting worker immediately (< 5s, NOT 30s) and records `reply-too-long`!
+        let overflowPolicy = RoomCLILanePolicy(specs: [
+            RoomCLILaneSpec(lane: "overflow-test", binaryPath: streamOverflowWorker.path, noHistoryArguments: ["--stateless"])
+        ])
+        let overflowCoord = RoomTurnCoordinator(
+            helper: helper,
+            fencedLauncher: launcher,
+            cliPolicy: overflowPolicy,
+            scratchParent: root.appendingPathComponent("scratch-overflow", isDirectory: true),
+            turnTimeout: .seconds(15)
+        )
+        let overflowPlan = Self.makeDeliveryPlan(
+            seat: "oc", lane: "overflow-test", deliveryRequestId: "b2222222-2222-4222-8222-222222222222",
+            attempt: 1, transport: .fencedCLI, tool: .claude, network: .none
+        )
+        await helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 3, message: msg, nextDeliveryPlan: overflowPlan) }
+        let overflowStart = Date()
+        _ = try await overflowCoord.say(roomId: "room-1", body: "@oc overflow", expectedRevision: 2)
+        await overflowCoord.waitForRoomIdle("room-1")
+        #expect(Date().timeIntervalSince(overflowStart) < 10.0)
+        #expect(await helper.recordCalls.contains { $0.deliveryRequestId == overflowPlan.deliveryRequestId && $0.status == "unknown" && $0.error == "reply-too-long" })
+
+        // 2c. F10: Silent worker hits 400ms `turnTimeout`, cancels process group cleanly, and records `unknown("turn-timeout")`!
+        let timeoutPolicy = RoomCLILanePolicy(specs: [
+            RoomCLILaneSpec(lane: "timeout-test", binaryPath: silentWorker.path, noHistoryArguments: ["--stateless"])
+        ])
+        let timeoutCoord = RoomTurnCoordinator(
+            helper: helper,
+            fencedLauncher: launcher,
+            cliPolicy: timeoutPolicy,
+            scratchParent: root.appendingPathComponent("scratch-timeout", isDirectory: true),
+            turnTimeout: .milliseconds(400)
+        )
+        let timeoutPlan = Self.makeDeliveryPlan(
+            seat: "oc", lane: "timeout-test", deliveryRequestId: "b3333333-3333-4333-8333-333333333333",
+            attempt: 1, transport: .fencedCLI, tool: .claude, network: .none
+        )
+        await helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 4, message: msg, nextDeliveryPlan: timeoutPlan) }
+        let timeoutStart = Date()
+        _ = try await timeoutCoord.say(roomId: "room-1", body: "@oc silent", expectedRevision: 3)
+        await timeoutCoord.waitForRoomIdle("room-1")
+        #expect(Date().timeIntervalSince(timeoutStart) < 10.0)
+        #expect(await helper.recordCalls.contains { $0.deliveryRequestId == timeoutPlan.deliveryRequestId && $0.status == "unknown" && $0.error == "turn-timeout" })
+    }
+
+    @Test("Teardown invalidates in-flight say/retry (F5), Stop confirms durable save (F7), Unicode UTF-16 & refusal fallback (F8), scrubbed logs (F13), and non-halting failure advances to Seat 2 (F14)")
+    func teardownStopConfirmationUnicodeLogScrubAndNonHaltingContinuation() async throws {
+        let root = try Self.makeTempRoot("f5-f7-f8-f13-f14")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let msg = EngineHelperRoomMessage(
+            seq: 1, id: "m1", at: "2026-12-11T00:00:00Z", type: "message",
+            from: EngineHelperRoomAuthor(name: "patrick", kind: .owner, lane: nil),
+            to: ["seat1", "seat2"], body: "@seat1 @seat2 check", replyTo: nil, unavailable: nil, lead: nil
+        )
+
+        // 1. F5: Teardown during in-flight `say` AND in-flight `retryDelivery` must NEVER dispatch a worker,
+        //    and accepted retry must be closed cleanly with `unknown(interrupted-by-teardown)`.
+        let f5Helper = FakeRoomsHelper()
+        let f5Plan = Self.makeDeliveryPlan(seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "c1111111-1111-4111-8111-111111111111", attempt: 1, transport: .localOllama, tool: .none)
+        let f5RetryPlan = Self.makeDeliveryPlan(seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "c1111111-1111-4111-8111-111111111111", attempt: 2, transport: .localOllama, tool: .none)
+        let f5Runner = ControlledLocalRunner(immediateOutcome: .replied("Should never run"))
+        let f5Coord = RoomTurnCoordinator(helper: f5Helper, localModelRunner: f5Runner, scratchParent: root)
+
+        await f5Helper.setSayAsyncHandler { _, _, _ in
+            try? await Task.sleep(for: .milliseconds(80))
+            return Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f5Plan)
+        }
+        let sayTask = Task { try await f5Coord.say(roomId: "room-secret-project", body: "@seat1 hi", expectedRevision: 1) }
+        try await Task.sleep(for: .milliseconds(25))
+        await f5Coord.tearDownAllWorkers(reason: "window-closed")
+        _ = try await sayTask.value
+        await f5Coord.waitForRoomIdle("room-secret-project")
+        #expect(await f5Runner.startedRunIds.isEmpty)
+
+        await f5Helper.setRetryAsyncHandler { _, _, _ in
+            try? await Task.sleep(for: .milliseconds(80))
+            return EngineHelperRoomDeliveryRetryReply(roomRevision: 3, nextDeliveryPlan: f5RetryPlan)
+        }
+        let retryTask = Task { try await f5Coord.retryDelivery(roomId: "room-secret-project", deliveryRequestId: f5RetryPlan.deliveryRequestId, expectedRevision: 2) }
+        try await Task.sleep(for: .milliseconds(25))
+        await f5Coord.tearDownAllWorkers(reason: "system-sleep")
+        _ = try await retryTask.value
+        await f5Coord.waitForRoomIdle("room-secret-project")
+        #expect(await f5Runner.startedRunIds.isEmpty)
+        #expect(await f5Helper.recordCalls.contains { $0.status == "unknown" && $0.attempt == 2 && $0.error == "interrupted-by-teardown" })
+
+        // 2. F7: If helper fails to save `unknown(haltTurn: true)` on Stop, `stopRoomWithStatus` returns
+        //    `saved == false` AND preserves the pending halt so repeating Stop saves it once helper recovers!
+        let f7Helper = FakeRoomsHelper()
+        let f7Plan = Self.makeDeliveryPlan(roomId: "room-f7", seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "c2222222-2222-4222-8222-222222222222", attempt: 1, transport: .localOllama, tool: .none)
+        await f7Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f7Plan) }
+        let failFirstUnknown = LockedCounter()
+        await f7Helper.setUnknownHandler { _, _, _, _, _, _, _ in
+            if failFirstUnknown.increment() == 1 {
+                throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+            }
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 5, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: ["seat2"])
+        }
+        let f7Runner = ControlledLocalRunner(immediateOutcome: nil)
+        let f7Coord = RoomTurnCoordinator(helper: f7Helper, localModelRunner: f7Runner, scratchParent: root)
+        _ = try await f7Coord.say(roomId: "room-f7", body: "@seat1 hi", expectedRevision: 1)
+        for _ in 0..<50 where await f7Runner.startedRunIds.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let firstStop = await f7Coord.stopRoomWithStatus("room-f7")
+        #expect(firstStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false))
+        // Pending halt MUST remain tracked so repeating Stop saves it cleanly!
+        #expect(await f7Coord.activeDelivery(in: "room-f7") != nil)
+        let secondStop = await f7Coord.stopRoomWithStatus("room-f7")
+        #expect(secondStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true))
+        #expect(await f7Coord.activeDelivery(in: "room-f7") == nil)
+
+        // 3. F13: Claim-failure logs MUST NOT contain roomId or seat names!
+        final class LogCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lines: [String] = []
+            func append(_ e: String, _ d: String) { lock.withLock { lines.append("\(e) \(d)") } }
+            var all: [String] { lock.withLock { lines } }
+        }
+        let logs = LogCollector()
+        let f13Helper = FakeRoomsHelper()
+        let f13Plan = Self.makeDeliveryPlan(roomId: "SecretClientProject", seat: "PrivateAdvisorSeat", lane: "ollama", model: "m", deliveryRequestId: "c3333333-3333-4333-8333-333333333333", attempt: 1, transport: .localOllama, tool: .none)
+        await f13Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f13Plan) }
+        await f13Helper.setSentHandler { _, _, _, _, _, _ in
+            throw EngineHelperV4Error.refused(reason: "revision-conflict", operation: "rooms.delivery.record")
+        }
+        let f13Coord = RoomTurnCoordinator(helper: f13Helper, localModelRunner: ControlledLocalRunner(immediateOutcome: .replied("ok")), scratchParent: root, log: { logs.append($0, $1) })
+        _ = try await f13Coord.say(roomId: "SecretClientProject", body: "hi", expectedRevision: 1)
+        await f13Coord.waitForRoomIdle("SecretClientProject")
+        #expect(!logs.all.isEmpty)
+        for line in logs.all {
+            #expect(!line.contains("SecretClientProject"))
+            #expect(!line.contains("PrivateAdvisorSeat"))
+        }
+
+        // 4. F8 + F14: Seat 1 returns 10,001 emoji (20,002 UTF-16 units > 20,000) -> records `unknown(reply-too-long, haltTurn: false)`
+        //    AND follows helper's `nextDeliveryPlan` to execute Seat 2!
+        let f14Helper = FakeRoomsHelper()
+        let seat1Plan = Self.makeDeliveryPlan(roomId: "room-f14", seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "c4444444-4444-4444-8444-444444444441", attempt: 1, transport: .localOllama, tool: .none)
+        let seat2Plan = Self.makeDeliveryPlan(roomId: "room-f14", seat: "seat2", lane: "ollama", model: "m", deliveryRequestId: "c4444444-4444-4444-8444-444444444442", attempt: 1, transport: .localOllama, tool: .none)
+        await f14Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: seat1Plan) }
+        await f14Helper.setUnknownHandler { _, reqId, _, _, _, _, _ in
+            let next = (reqId == seat1Plan.deliveryRequestId) ? seat2Plan : nil
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 3, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: next, halted: nil)
+        }
+        let callCounter = LockedCounter()
+        let f14Runner = ClosureRoomLocalModelDispatcher(
+            run: { _, _, _, _ in
+                if callCounter.increment() == 1 {
+                    return .replied(String(repeating: "😀", count: 10_001)) // 20,002 UTF-16 units!
+                }
+                return .replied("Seat 2 still answered!")
+            },
+            cancel: { _ in },
+            cancelAll: {}
+        )
+        let f14Coord = RoomTurnCoordinator(helper: f14Helper, localModelRunner: f14Runner, scratchParent: root)
+        _ = try await f14Coord.say(roomId: "room-f14", body: "@seat1 @seat2 check", expectedRevision: 1)
+        await f14Coord.waitForRoomIdle("room-f14")
+        let f14Calls = await f14Helper.recordCalls
+        #expect(f14Calls.contains { $0.seat == "seat1" && $0.status == "unknown" && $0.error == "reply-too-long" && $0.haltTurn == false })
+        #expect(f14Calls.contains { $0.seat == "seat2" && $0.status == "delivered" && $0.body == "Seat 2 still answered!" })
+    }
+
+    private final class LockedCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() -> Int { lock.withLock { count += 1; return count } }
     }
 }

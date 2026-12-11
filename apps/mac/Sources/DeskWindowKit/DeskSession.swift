@@ -667,18 +667,25 @@ public final class DeskSession {
 
     /// The synchronous part runs first: the state turns `locked`, so the
     /// window hides the page and shows the overlay, before the host's lock
-    /// step. A lock while closed means the next reopen asks the owner.
+    /// step and room worker teardown. A lock while closed means the next reopen asks the owner.
     public func lock(reason: DeskLockReason) async {
-        if let roomsLane { await roomsLane.handleWindowClosed() }
-        if let host = beginLock(reason: reason) { await host.lock(laneLockedByCaller: true) }
+        let hostToLock = beginLock(reason: reason)
+        if let roomsLane {
+            async let roomsCleanup: Void = roomsLane.handleWindowClosed()
+            if let hostToLock { await hostToLock.lock(laneLockedByCaller: true) }
+            await roomsCleanup
+        } else if let hostToLock {
+            await hostToLock.lock(laneLockedByCaller: true)
+        }
     }
 
     /// The same lock, for lock signals and the menu: the visible part
     /// happens now, without waiting for the main queue (an alert shown from
-    /// a task holds it), and the host's lock step follows in a task.
+    /// a task holds it), and the host's lock step and room teardown follow in tasks.
     public func lockNow(reason: DeskLockReason) {
+        let hostToLock = beginLock(reason: reason)
+        if let hostToLock { Task { await hostToLock.lock(laneLockedByCaller: true) } }
         if let roomsLane { Task { await roomsLane.handleWindowClosed() } }
-        if let host = beginLock(reason: reason) { Task { await host.lock(laneLockedByCaller: true) } }
     }
 
     /// The synchronous part of a lock; returns the host whose own lock step
@@ -721,8 +728,15 @@ public final class DeskSession {
     public func close(quitting: Bool = false) async {
         closeRequests += 1
         if quitting { quitRequested = true }
-        if let roomsLane { await roomsLane.handleWindowClosed() }
-        guard let host else { return }
+        // Begin host/participant shutdown BEFORE waiting for room worker teardown so
+        // the Desk immediately stops admitting requests and transitions cleanly (F6).
+        let roomsCleanupTask: Task<Void, Never>? = roomsLane.map { lane in
+            Task { await lane.handleWindowClosed() }
+        }
+        guard let host else {
+            await roomsCleanupTask?.value
+            return
+        }
         if let lane = participantLane {
             if let closing = closingStack, closing.host === host {
                 await closing.done.value
@@ -740,6 +754,7 @@ public final class DeskSession {
         } else {
             await host.close()
         }
+        await roomsCleanupTask?.value
         guard self.host === host else { return }
         store?.close()
         self.host = nil

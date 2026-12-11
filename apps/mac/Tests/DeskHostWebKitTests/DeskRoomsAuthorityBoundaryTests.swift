@@ -177,6 +177,41 @@ struct DeskRoomsAuthorityBoundaryTests {
         let realAppHandler = HostMessageHandler(hostProtocol: hostProtocol, expectedScheme: "trueconvo-desk", expectedHost: "app", roomsLane: nil)
         let realRes = await dispatch(okReq, on: realAppHandler)
         #expect(realRes.reply?["reason"] as? String == HostRefusal.unknownOperation.rawValue)
+
+        // 7. F15: `host.capabilities` omits all `rooms.*` ops without a rooms lane (real app)
+        //    and advertises the exact 6 allowed `rooms.*` ops (0 native-only ops) when attached (Test app).
+        let capReq = try HostRequest(validating: .object([
+            "v": .number(Double(DeskHost.protocolVersion)),
+            "requestId": .string(UUID().uuidString.lowercased()),
+            "connectionId": .string(conn.id),
+            "generation": .number(Double(conn.generation)),
+            "operation": .string("host.capabilities"),
+            "payload": .object([:]),
+        ]))
+        let baseCaps = await hostProtocol.handle(capReq)
+        guard case .object(let baseCapsObj)? = baseCaps.fields["capabilities"],
+              case .array(let baseOpsVal)? = baseCapsObj["operations"] else {
+            Issue.record("Missing capabilities.operations on base host")
+            await hostProtocol.close()
+            return
+        }
+        let baseOps = baseOpsVal.compactMap(\.stringValue)
+        #expect(baseOps == HostOperation.advertised.map(\.rawValue))
+        #expect(baseOps.allSatisfy { !$0.hasPrefix("rooms.") })
+
+        let testCaps = HostMessageHandler.augmentCapabilitiesWithRooms(baseCaps)
+        guard case .object(let testCapsObj)? = testCaps.fields["capabilities"],
+              case .array(let testOpsVal)? = testCapsObj["operations"] else {
+            Issue.record("Missing capabilities.operations on rooms-enabled host")
+            await hostProtocol.close()
+            return
+        }
+        let testOps = testOpsVal.compactMap(\.stringValue)
+        let expectedTestOps = HostOperation.advertised.map(\.rawValue) + DeskRoomsWebViewOperation.allCases.map(\.rawValue)
+        #expect(testOps == expectedTestOps)
+        for forbidden in DeskRoomsWebViewOperation.forbiddenNativeOnlyNames {
+            #expect(!testOps.contains(forbidden))
+        }
         await hostProtocol.close()
     }
 }

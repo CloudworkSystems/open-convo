@@ -198,19 +198,27 @@ public struct RoomCLILaneSpec: Equatable, Sendable {
     public var providerHost: String?
     /// Chargeable route verified against Slice 4's in-memory `MeteredRouteSpendConfirmationOwner` when `requiresMeteredSpendConfirmation == true`.
     public var meteredChargeableRoute: String?
+    /// Environment variable pointing the CLI at the per-job loopback broker sidecar (e.g. `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`).
+    public var baseURLEnvName: String?
+    /// Optional `*_KEY` environment variable populated with `tca-placeholder-<jobId>` when targeting the local broker.
+    public var placeholderKeyEnvName: String?
 
     public init(lane: String,
                 binaryPath: String,
                 noHistoryArguments: [String],
                 modelFlag: String? = nil,
                 providerHost: String? = nil,
-                meteredChargeableRoute: String? = nil) {
+                meteredChargeableRoute: String? = nil,
+                baseURLEnvName: String? = nil,
+                placeholderKeyEnvName: String? = nil) {
         self.lane = lane.lowercased()
         self.binaryPath = binaryPath
         self.noHistoryArguments = noHistoryArguments
         self.modelFlag = modelFlag
         self.providerHost = providerHost
         self.meteredChargeableRoute = meteredChargeableRoute
+        self.baseURLEnvName = baseURLEnvName
+        self.placeholderKeyEnvName = placeholderKeyEnvName
     }
 
     /// Builds the final worker argument list, always keeping the verified no-history flags intact.
@@ -242,6 +250,15 @@ public struct RoomCLILanePolicy: Equatable, Sendable {
         self.specsByLane = map
     }
 
+    /// Strictly read-only Claude Code consultation tools permitted in Slice 5 (D4: zero Bash/Edit/Write).
+    public static let allowedClaudeConsultationTools: Set<String> = ["Read", "Glob", "Grep"]
+
+    private static let forbiddenBypassFlags: Set<String> = [
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+    ]
+
     public static func defaultVerified(claudeBinary: String? = nil,
                                        codexBinary: String? = nil,
                                        providerHostOverride: String? = nil) -> RoomCLILanePolicy {
@@ -250,27 +267,44 @@ public struct RoomCLILanePolicy: Equatable, Sendable {
             specs.append(RoomCLILaneSpec(
                 lane: "claude",
                 binaryPath: claudeBinary,
-                noHistoryArguments: ["-p", "--no-session-persistence", "--output-format", "text"],
+                noHistoryArguments: [
+                    "-p",
+                    "--no-session-persistence",
+                    "--output-format", "text",
+                    "--tools", "Read,Glob,Grep",
+                    "--permission-mode", "dontAsk",
+                ],
                 modelFlag: "--model",
                 providerHost: providerHostOverride ?? "api.anthropic.com",
-                meteredChargeableRoute: nil
+                meteredChargeableRoute: nil,
+                baseURLEnvName: "ANTHROPIC_BASE_URL",
+                placeholderKeyEnvName: "ANTHROPIC_API_KEY"
             ))
         }
         if let codexBinary, !codexBinary.isEmpty {
             specs.append(RoomCLILaneSpec(
                 lane: "codex",
                 binaryPath: codexBinary,
-                noHistoryArguments: ["exec", "--ephemeral", "-"],
+                noHistoryArguments: [
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "-s", "read-only",
+                    "--disable", "shell_tool",
+                    "-",
+                ],
                 modelFlag: "-m",
                 providerHost: providerHostOverride ?? "api.openai.com",
-                meteredChargeableRoute: nil
+                meteredChargeableRoute: nil,
+                baseURLEnvName: "OPENAI_BASE_URL",
+                placeholderKeyEnvName: "OPENAI_API_KEY"
             ))
         }
         return RoomCLILanePolicy(specs: specs)
     }
 
-    /// Returns the verified no-history `RoomCLILaneSpec` for `lane`, or `nil` if unsupported
-    /// or missing its required no-history flag.
+    /// Returns the verified no-history, consultation-only `RoomCLILaneSpec` for `lane`,
+    /// or `nil` if unsupported or missing its required no-history or read-only tool flags (F4 & F12).
     public func verifiedSpec(for lane: String) -> RoomCLILaneSpec? {
         let key = lane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let spec = specsByLane[key],
@@ -278,15 +312,54 @@ public struct RoomCLILanePolicy: Equatable, Sendable {
               !spec.noHistoryArguments.isEmpty else {
             return nil
         }
+        if spec.noHistoryArguments.contains(where: { Self.forbiddenBypassFlags.contains($0) }) {
+            return nil
+        }
         if let requiredFlag = Self.requiredNoHistoryFlags[key],
            !spec.noHistoryArguments.contains(requiredFlag) {
             return nil
         }
+        if key == "claude" {
+            // Require explicit `--tools` restricting built-in tools to read-only consultation only (F4).
+            guard let toolsIdx = spec.noHistoryArguments.firstIndex(of: "--tools"),
+                  toolsIdx + 1 < spec.noHistoryArguments.count else {
+                return nil
+            }
+            let rawTools = spec.noHistoryArguments[toolsIdx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTools.isEmpty {
+                let parts = rawTools.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                guard !parts.isEmpty, parts.allSatisfy({ Self.allowedClaudeConsultationTools.contains($0) }) else {
+                    return nil
+                }
+            }
+            guard let permIdx = spec.noHistoryArguments.firstIndex(of: "--permission-mode"),
+                  permIdx + 1 < spec.noHistoryArguments.count,
+                  ["dontAsk", "plan"].contains(spec.noHistoryArguments[permIdx + 1]) else {
+                return nil
+            }
+        } else if key == "codex" {
+            // Require non-Git empty scratch support (`--skip-git-repo-check`, F12),
+            // `read-only` sandbox, and disabled `shell_tool` (F4).
+            guard spec.noHistoryArguments.contains("--skip-git-repo-check"),
+                  Self.hasFlagPair(spec.noHistoryArguments, flags: ["-s", "--sandbox"], value: "read-only"),
+                  Self.hasFlagPair(spec.noHistoryArguments, flags: ["--disable"], value: "shell_tool") else {
+                return nil
+            }
+        }
         return spec
+    }
+
+    private static func hasFlagPair(_ args: [String], flags: [String], value: String) -> Bool {
+        for idx in args.indices {
+            if flags.contains(args[idx]), idx + 1 < args.count, args[idx + 1] == value {
+                return true
+            }
+        }
+        return false
     }
 }
 
-// MARK: - Per-Job Loopback Proxy Sidecar (`strictAllowedTargets`)
+// MARK: - Per-Job Loopback Proxy Sidecar (`strictAllowedTargets` + Single-Use Upload Gatekeeper)
 
 public struct RoomAllowedProxyTarget: Hashable, Equatable, Sendable {
     public var host: String
@@ -298,6 +371,152 @@ public struct RoomAllowedProxyTarget: Hashable, Equatable, Sendable {
     }
 }
 
+/// Upload request metadata presented to the single-use upload gatekeeper (F2).
+public struct RoomProxyUploadRequest: Equatable, Sendable {
+    public var jobId: String
+    public var host: String
+    public var port: Int
+    public var method: String
+    public var path: String
+
+    public init(jobId: String, host: String, port: Int, method: String, path: String) {
+        self.jobId = jobId
+        self.host = host
+        self.port = port
+        self.method = method
+        self.path = path
+    }
+}
+
+public enum RoomProxyUploadAuthorization: Equatable, Sendable {
+    case approved(decisionId: String, claimId: String)
+    case denied(reason: String)
+}
+
+/// Single-use upload gatekeeper enforced by `LoopbackRoomProxySidecar` before forwarding any upload (F2).
+public protocol RoomProxyUploadGatekeeping: Sendable {
+    func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization
+    func finishUpload(decisionId: String, claimId: String, succeeded: Bool) async
+}
+
+/// Minimal Contract v3/v4 decision-ledger surface required by `EngineHelperRoomUploadGatekeeper`.
+public protocol RoomUploadDecisionBridging: Sendable {
+    func askDecision(decisionId: String,
+                     actionId: String,
+                     description: String,
+                     details: EngineHelperDecisionAskDetails) async throws -> EngineHelperDecisionAskReply
+    func decisionStatus(decisionId: String) async throws -> EngineHelperDecisionStatusReply
+    func claimDecision(decisionId: String, actionId: String, digest: String) async throws -> String
+    func finishDecision(decisionId: String, claimId: String, outcome: String) async throws
+}
+
+extension EngineHelperConnectionFenceBridge: RoomUploadDecisionBridging {}
+
+/// Concrete Slice 4 single-use upload gatekeeper backed by `engine-helper`'s Decision Inbox ledger
+/// (`decisions.ask(fenceKind: .upload)` -> owner approves -> single-use `decisions.claim` -> `decisions.finish`).
+/// Fails closed (`403 Forbidden`) until an owner-approved single-use `upload` decision exists and is
+/// claimed for this exact `(host, port, method)`. Any second upload requires a fresh approval (F2).
+public actor EngineHelperRoomUploadGatekeeper: RoomProxyUploadGatekeeping {
+    private let bridge: any RoomUploadDecisionBridging
+    /// Candidate decision IDs keyed by `jobId|host:port|method` (from prior `decisions.ask` or test/UI registration).
+    private var decisionIdsByKey: [String: [String]] = [:]
+
+    public init(bridge: any RoomUploadDecisionBridging) {
+        self.bridge = bridge
+    }
+
+    /// Registers an upload decision ID (e.g. just approved in the native Decision Inbox) for claiming.
+    public func registerUploadDecision(decisionId: String,
+                                       jobId: String,
+                                       host: String,
+                                       port: Int,
+                                       method: String) {
+        let key = Self.key(jobId: jobId, host: host, port: port, method: method)
+        var list = decisionIdsByKey[key] ?? []
+        if !list.contains(decisionId) {
+            list.append(decisionId)
+            decisionIdsByKey[key] = list
+        }
+    }
+
+    public func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization {
+        guard let uploadMethod = EngineHelperUploadMethod(rawValue: request.method.uppercased()) else {
+            return .denied(reason: "upload-method-refused")
+        }
+        let exactKey = Self.key(jobId: request.jobId, host: request.host, port: request.port, method: uploadMethod.rawValue)
+        let wildcardJobKey = Self.key(jobId: "*", host: request.host, port: request.port, method: uploadMethod.rawValue)
+        let candidates = (decisionIdsByKey[exactKey] ?? []) + (decisionIdsByKey[wildcardJobKey] ?? [])
+
+        for decisionId in candidates {
+            guard let status = try? await bridge.decisionStatus(decisionId: decisionId) else { continue }
+            let card = status.decision
+            guard card.fenceKind == .upload,
+                  card.state == "approved",
+                  card.claimId == nil,
+                  let digest = card.digest, !digest.isEmpty else {
+                continue
+            }
+            if let claimId = try? await bridge.claimDecision(
+                decisionId: card.decisionId,
+                actionId: card.actionId,
+                digest: digest
+            ) {
+                // Single-use claim consumed: remove from candidate list so a second upload cannot reuse it.
+                decisionIdsByKey[exactKey]?.removeAll { $0 == decisionId }
+                decisionIdsByKey[wildcardJobKey]?.removeAll { $0 == decisionId }
+                return .approved(decisionId: card.decisionId, claimId: claimId)
+            }
+        }
+
+        // No approved unclaimed single-use decision exists yet: post one pending card (if none pending)
+        // in the native Decision Inbox and fail closed (`403 Forbidden`).
+        let existingPending = await hasPendingDecision(ids: candidates)
+        if !existingPending {
+            let newDecisionId = "upload-\(UUID().uuidString.lowercased())"
+            let newActionId = "act-\(UUID().uuidString.lowercased())"
+            if let asked = try? await bridge.askDecision(
+                decisionId: newDecisionId,
+                actionId: newActionId,
+                description: "Allow one \(uploadMethod.rawValue) upload to \(request.host):\(request.port)",
+                details: .upload(
+                    host: request.host,
+                    port: request.port,
+                    method: uploadMethod,
+                    path: request.path,
+                    jobId: request.jobId.isEmpty ? nil : request.jobId
+                )
+            ) {
+                var list = decisionIdsByKey[exactKey] ?? []
+                list.append(asked.decisionId)
+                decisionIdsByKey[exactKey] = list
+            }
+        }
+        return .denied(reason: "upload-approval-required")
+    }
+
+    public func finishUpload(decisionId: String, claimId: String, succeeded: Bool) async {
+        _ = try? await bridge.finishDecision(
+            decisionId: decisionId,
+            claimId: claimId,
+            outcome: succeeded ? "done" : "failed"
+        )
+    }
+
+    private func hasPendingDecision(ids: [String]) async -> Bool {
+        for decisionId in ids {
+            if let status = try? await bridge.decisionStatus(decisionId: decisionId),
+               status.decision.state == "pending" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func key(jobId: String, host: String, port: Int, method: String) -> String {
+        "\(jobId)|\(host.lowercased()):\(port)|\(method.uppercased())"
+    }
+}
+
 public enum LoopbackRoomProxyError: Error, Equatable, Sendable {
     case emptyStrictAllowedTargets
     case invalidTarget(String)
@@ -306,22 +525,50 @@ public enum LoopbackRoomProxyError: Error, Equatable, Sendable {
     case listenFailed(Int32)
 }
 
-/// Pure-Darwin-socket per-job loopback HTTP proxy sidecar (`127.0.0.1:0`) enforcing
-/// `strictAllowedTargets`. Every HTTP or `CONNECT` target outside `strictAllowedTargets`
-/// is rejected immediately with `403 Forbidden` and zero outbound sockets/DNS lookups.
+/// Pure-Darwin-socket per-job loopback HTTP proxy & local broker sidecar (`127.0.0.1:0`) enforcing:
+/// 1. Numeric loopback destinations ONLY (`127.0.0.0/8` or `::1`, zero DNS resolution — F1).
+/// 2. `strictAllowedTargets` exact `(host, port)` match.
+/// 3. Refusal of opaque `CONNECT` tunnels and mandatory single-use upload gatekeeping before forwarding
+///    any mutating or body-carrying HTTP request (F2).
+/// 4. Local broker forwarding (`defaultBrokerTarget`) for origin-form `*_BASE_URL` client requests (F3).
+/// 5. Synchronized two-sided socket shutdown (both client and upstream descriptors) on `stop()` (F16).
 public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     public let port: Int
     public let strictAllowedTargets: Set<RoomAllowedProxyTarget>
+    public let defaultBrokerTarget: RoomAllowedProxyTarget?
 
+    private let jobId: String
+    private let uploadGatekeeper: (any RoomProxyUploadGatekeeping)?
     private let listenFd: Int32
     private let stateLock = NSLock()
     private var stopped = false
     private var activeClientFds: Set<Int32> = []
+    private var activeUpstreamFds: Set<Int32> = []
     private let acceptQueue: DispatchQueue
     private let workerQueue: DispatchQueue
     private var acceptSource: DispatchSourceRead?
     private var _rejectedCount = 0
     private var _forwardedCount = 0
+
+    /// Returns `true` ONLY for literal numeric IPv4 loopback (`127.0.0.0/8`) or IPv6 loopback (`::1`).
+    /// Hostnames (`localhost`, external domains) and non-loopback IPs are rejected without DNS lookup (F1).
+    public static func isNumericLoopbackHost(_ raw: String) -> Bool {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty, !host.contains("%"), !host.contains("/") else { return false }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            return (UInt32(bigEndian: addr4.s_addr) & 0xff00_0000) == 0x7f00_0000
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            return withUnsafeBytes(of: addr6) { bytes in
+                guard bytes.count == 16 else { return false }
+                for i in 0..<15 where bytes[i] != 0 { return false }
+                return bytes[15] == 1
+            }
+        }
+        return false
+    }
 
     public var rejectedCount: Int {
         stateLock.withLock { _rejectedCount }
@@ -331,18 +578,31 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         stateLock.withLock { _forwardedCount }
     }
 
-    public init(strictAllowedTargets: [RoomAllowedProxyTarget]) throws {
+    public init(strictAllowedTargets: [RoomAllowedProxyTarget],
+                defaultBrokerTarget: RoomAllowedProxyTarget? = nil,
+                jobId: String = "",
+                uploadGatekeeper: (any RoomProxyUploadGatekeeping)? = nil) throws {
         guard !strictAllowedTargets.isEmpty else {
             throw LoopbackRoomProxyError.emptyStrictAllowedTargets
         }
         var allowed = Set<RoomAllowedProxyTarget>()
         for target in strictAllowedTargets {
-            guard !target.host.isEmpty, (1...65535).contains(target.port) else {
+            guard Self.isNumericLoopbackHost(target.host), (1...65535).contains(target.port) else {
                 throw LoopbackRoomProxyError.invalidTarget("\(target.host):\(target.port)")
             }
             allowed.insert(target)
         }
+        if let defaultBrokerTarget {
+            guard Self.isNumericLoopbackHost(defaultBrokerTarget.host),
+                  (1...65535).contains(defaultBrokerTarget.port),
+                  allowed.contains(defaultBrokerTarget) else {
+                throw LoopbackRoomProxyError.invalidTarget("\(defaultBrokerTarget.host):\(defaultBrokerTarget.port)")
+            }
+        }
         self.strictAllowedTargets = allowed
+        self.defaultBrokerTarget = defaultBrokerTarget
+        self.jobId = jobId
+        self.uploadGatekeeper = uploadGatekeeper
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LoopbackRoomProxyError.socketFailed(errno) }
@@ -393,20 +653,25 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     }
 
     public func stop() {
-        let (fdsToShutdown, source): ([Int32], DispatchSourceRead?) = stateLock.withLock {
-            if stopped { return ([], nil) }
+        let source: DispatchSourceRead? = stateLock.withLock {
+            if stopped { return nil }
             stopped = true
             let s = acceptSource
             acceptSource = nil
-            return (Array(activeClientFds), s)
+            // Call `shutdown()` on BOTH client and upstream FDs while holding `stateLock`,
+            // synchronized with each handler's `defer` which removes the FD under `stateLock`
+            // BEFORE `Darwin.close(fd)`. This guarantees zero FD-reuse race (F16).
+            for cfd in activeClientFds {
+                _ = Darwin.shutdown(cfd, SHUT_RDWR)
+            }
+            for ufd in activeUpstreamFds {
+                _ = Darwin.shutdown(ufd, SHUT_RDWR)
+            }
+            return s
         }
         // Cancel the DispatchSourceRead so its cancel handler closes `listenFd` on macOS
         // without relying on `shutdown()` unblocking a blocking `accept()` (which returns ENOTCONN).
-        // For active client sockets, only `shutdown()` here; `handleClient`'s `defer` is the sole closer.
         source?.cancel()
-        for cfd in fdsToShutdown {
-            _ = Darwin.shutdown(cfd, SHUT_RDWR)
-        }
     }
 
     private func startAcceptLoop() {
@@ -457,10 +722,16 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             workerQueue.async { [weak self] in
-                self?.handleClient(clientFd)
+                guard let self else {
+                    _ = Darwin.close(clientFd)
+                    return
+                }
+                self.handleClient(clientFd)
             }
         }
     }
+
+    private static let uploadMethods: Set<String> = ["POST", "PUT", "PATCH", "DELETE"]
 
     private func handleClient(_ clientFd: Int32) {
         defer {
@@ -472,34 +743,94 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             Self.writeAll(clientFd, Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return
         }
-        let target = RoomAllowedProxyTarget(host: parsed.host, port: parsed.port)
-        guard strictAllowedTargets.contains(target) else {
+        let upperMethod = parsed.method.uppercased()
+        // Slice 4 & F2: Opaque CONNECT tunnels bypass per-upload inspection and are refused outright.
+        if upperMethod == "CONNECT" {
             stateLock.withLock { _rejectedCount += 1 }
             Self.writeAll(clientFd, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return
         }
-        guard let upstreamFd = Self.connectUpstream(host: target.host, port: target.port) else {
+
+        // F3: Support local broker origin-form requests sent to `http://127.0.0.1:<sidecar.port>/...`
+        // (e.g. `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`) by mapping them to the verified `defaultBrokerTarget`.
+        let target: RoomAllowedProxyTarget
+        if parsed.isOriginForm,
+           let broker = defaultBrokerTarget,
+           Self.isNumericLoopbackHost(parsed.host),
+           parsed.port == self.port {
+            target = broker
+        } else {
+            target = RoomAllowedProxyTarget(host: parsed.host, port: parsed.port)
+        }
+
+        guard Self.isNumericLoopbackHost(target.host), strictAllowedTargets.contains(target) else {
+            stateLock.withLock { _rejectedCount += 1 }
+            Self.writeAll(clientFd, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            return
+        }
+
+        // F2: Every mutating or body-carrying HTTP request MUST pass the single-use upload gatekeeper.
+        // Fail closed (`403 Forbidden`) when no gatekeeper is configured or approval is denied/consumed.
+        var claimedUpload: (decisionId: String, claimId: String)?
+        let requiresUploadGate = Self.uploadMethods.contains(upperMethod) || !readReq.tailData.isEmpty
+        if requiresUploadGate {
+            guard let gatekeeper = uploadGatekeeper else {
+                stateLock.withLock { _rejectedCount += 1 }
+                Self.writeAll(clientFd, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                return
+            }
+            let uploadReq = RoomProxyUploadRequest(
+                jobId: jobId,
+                host: target.host,
+                port: target.port,
+                method: upperMethod,
+                path: parsed.originPath
+            )
+            let auth = Self.awaitUploadAuthorization(gatekeeper: gatekeeper, request: uploadReq)
+            switch auth {
+            case .approved(let decisionId, let claimId):
+                claimedUpload = (decisionId, claimId)
+            case .denied:
+                stateLock.withLock { _rejectedCount += 1 }
+                Self.writeAll(clientFd, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                return
+            }
+        }
+
+        var upstreamSucceeded = false
+        defer {
+            if let claimedUpload, let gatekeeper = uploadGatekeeper {
+                let succeeded = upstreamSucceeded
+                Self.awaitUploadFinish(
+                    gatekeeper: gatekeeper,
+                    decisionId: claimedUpload.decisionId,
+                    claimId: claimedUpload.claimId,
+                    succeeded: succeeded
+                )
+            }
+        }
+
+        guard let upstreamFd = Self.connectUpstreamLoopback(host: target.host, port: target.port) else {
             Self.writeAll(clientFd, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return
         }
-        defer { _ = Darwin.close(upstreamFd) }
-        stateLock.withLock { _forwardedCount += 1 }
-
-        if parsed.method.uppercased() == "CONNECT" {
-            // Clear the 5s header-read timeout so long-lived TLS/LLM CONNECT tunnels do not die while thinking.
-            var zeroTimeout = timeval(tv_sec: 0, tv_usec: 0)
-            _ = setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &zeroTimeout, socklen_t(MemoryLayout<timeval>.size))
-            Self.writeAll(clientFd, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
-            // Forward any client bytes that arrived pipelined right after `\r\n\r\n`.
-            if !readReq.tailData.isEmpty {
-                Self.writeAll(upstreamFd, readReq.tailData)
-            }
-            Self.relayBidirectional(clientFd, upstreamFd)
+        let stoppedBeforeRegister: Bool = stateLock.withLock {
+            if stopped { return true }
+            _ = activeUpstreamFds.insert(upstreamFd)
+            return false
+        }
+        if stoppedBeforeRegister {
+            _ = Darwin.close(upstreamFd)
             return
         }
+        defer {
+            stateLock.withLock { _ = activeUpstreamFds.remove(upstreamFd) }
+            _ = Darwin.close(upstreamFd)
+        }
+        stateLock.withLock { _forwardedCount += 1 }
 
         // Rewrite absolute-form request target (`http://host:port/path`) to origin-form (`/path`),
-        // pin `Host:` to the strictly verified target, and force `Connection: close`.
+        // pin `Host:` to the strictly verified numeric loopback target, and force `Connection: close`.
         let rewritten = Self.rewriteProxyRequest(
             headerData: readReq.headerData,
             bodyData: readReq.tailData,
@@ -508,9 +839,11 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         )
         Self.writeAll(upstreamFd, rewritten)
         var buf = [UInt8](repeating: 0, count: 16_384)
+        var receivedAnyBytes = false
         while true {
             let n = Darwin.read(upstreamFd, &buf, buf.count)
             if n > 0 {
+                receivedAnyBytes = true
                 Self.writeAll(clientFd, Data(buf[0..<n]))
             } else if n < 0 && errno == EINTR {
                 continue
@@ -518,6 +851,34 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                 break
             }
         }
+        upstreamSucceeded = receivedAnyBytes
+    }
+
+    private static func awaitUploadAuthorization(gatekeeper: any RoomProxyUploadGatekeeping,
+                                                 request: RoomProxyUploadRequest) -> RoomProxyUploadAuthorization {
+        final class Box: @unchecked Sendable {
+            var value: RoomProxyUploadAuthorization = .denied(reason: "upload-gate-timeout")
+        }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.value = await gatekeeper.authorizeUpload(request)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        return box.value
+    }
+
+    private static func awaitUploadFinish(gatekeeper: any RoomProxyUploadGatekeeping,
+                                          decisionId: String,
+                                          claimId: String,
+                                          succeeded: Bool) {
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            await gatekeeper.finishUpload(decisionId: decisionId, claimId: claimId, succeeded: succeeded)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 5)
     }
 
     private struct ReadHTTPRequest {
@@ -530,6 +891,7 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         let host: String
         let port: Int
         let originPath: String
+        let isOriginForm: Bool
     }
 
     private static func readHTTPRequest(from fd: Int32) -> ReadHTTPRequest? {
@@ -659,7 +1021,7 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                     return nil
                 }
             }
-            return ParsedTarget(method: method, host: hp.host, port: hp.port, originPath: "/")
+            return ParsedTarget(method: method, host: hp.host, port: hp.port, originPath: "/", isOriginForm: false)
         }
 
         if rawTarget.lowercased().hasPrefix("http://") || rawTarget.lowercased().hasPrefix("https://"),
@@ -678,14 +1040,16 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             }
             var originPath = url.path.isEmpty ? "/" : url.path
             if let query = url.query { originPath += "?\(query)" }
-            return ParsedTarget(method: method, host: cleanHost, port: port, originPath: originPath)
+            return ParsedTarget(method: method, host: cleanHost, port: port, originPath: originPath, isOriginForm: false)
         }
 
-        // Origin-form request: require a valid Host header.
-        guard let hh = hostHeaderValue, let hp = parseHostAndPort(hh, defaultPort: 80) else {
+        // Origin-form request: require a valid Host header and leading `/`.
+        guard rawTarget.hasPrefix("/"),
+              let hh = hostHeaderValue,
+              let hp = parseHostAndPort(hh, defaultPort: 80) else {
             return nil
         }
-        return ParsedTarget(method: method, host: hp.host, port: hp.port, originPath: rawTarget)
+        return ParsedTarget(method: method, host: hp.host, port: hp.port, originPath: rawTarget, isOriginForm: true)
     }
 
     private static func rewriteProxyRequest(headerData: Data,
@@ -713,48 +1077,64 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         return out
     }
 
-    private static func connectUpstream(host: String, port: Int) -> Int32? {
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_STREAM
-        var res: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, String(port), &hints, &res) == 0, let first = res else { return nil }
-        defer { freeaddrinfo(res) }
-        let fd = Darwin.socket(first.pointee.ai_family, first.pointee.ai_socktype, first.pointee.ai_protocol)
-        guard fd >= 0 else { return nil }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        var noSigPipe: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        guard Darwin.connect(fd, first.pointee.ai_addr, first.pointee.ai_addrlen) == 0 else {
-            _ = Darwin.close(fd)
-            return nil
-        }
-        return fd
-    }
-
-    private static func relayBidirectional(_ a: Int32, _ b: Int32) {
-        let group = DispatchGroup()
-        let copy: (Int32, Int32) -> Void = { src, dst in
-            var buf = [UInt8](repeating: 0, count: 16_384)
-            while true {
-                let n = Darwin.read(src, &buf, buf.count)
-                if n > 0 {
-                    Self.writeAll(dst, Data(buf[0..<n]))
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    _ = Darwin.shutdown(dst, SHUT_WR)
-                    break
+    /// Connects directly to a verified literal numeric loopback socket address (IPv4 `127.0.0.0/8` or IPv6 `::1`)
+    /// with ZERO DNS resolution (`getaddrinfo` is never called), eliminating any off-Mac egress risk (F1).
+    private static func connectUpstreamLoopback(host: String, port: Int) -> Int32? {
+        guard isNumericLoopbackHost(host), (1...65535).contains(port) else { return nil }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            guard (UInt32(bigEndian: addr4.s_addr) & 0xff00_0000) == 0x7f00_0000 else { return nil }
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var sa = sockaddr_in()
+            sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sa.sin_family = sa_family_t(AF_INET)
+            sa.sin_port = UInt16(port).bigEndian
+            sa.sin_addr = addr4
+            let connected = withUnsafePointer(to: &sa) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw in
+                    Darwin.connect(fd, raw, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
+            guard connected == 0 else {
+                _ = Darwin.close(fd)
+                return nil
+            }
+            return fd
         }
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            copy(a, b)
-            group.leave()
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let isLoopback6 = withUnsafeBytes(of: addr6) { bytes -> Bool in
+                guard bytes.count == 16 else { return false }
+                for i in 0..<15 where bytes[i] != 0 { return false }
+                return bytes[15] == 1
+            }
+            guard isLoopback6 else { return nil }
+            let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var sa6 = sockaddr_in6()
+            sa6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sa6.sin6_family = sa_family_t(AF_INET6)
+            sa6.sin6_port = UInt16(port).bigEndian
+            sa6.sin6_addr = addr6
+            let connected = withUnsafePointer(to: &sa6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw in
+                    Darwin.connect(fd, raw, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            guard connected == 0 else {
+                _ = Darwin.close(fd)
+                return nil
+            }
+            return fd
         }
-        copy(b, a)
-        group.wait()
+        return nil
     }
 
     private static func writeAll(_ fd: Int32, _ data: Data) {
@@ -816,6 +1196,18 @@ public actor RoomTurnCoordinator {
         public let isPendingRetryApproval: Bool
     }
 
+    public struct RoomStopResult: Equatable, Sendable {
+        public let hadActiveTurn: Bool
+        public let localStopped: Bool
+        public let saved: Bool
+
+        public init(hadActiveTurn: Bool, localStopped: Bool, saved: Bool) {
+            self.hadActiveTurn = hadActiveTurn
+            self.localStopped = localStopped
+            self.saved = saved
+        }
+    }
+
     private struct ActiveDelivery {
         let roomId: String
         let deliveryRequestId: String
@@ -829,9 +1221,13 @@ public actor RoomTurnCoordinator {
         let isRetry: Bool
         var isPendingRetryApproval: Bool
         var sentRecorded: Bool
+        /// True when a local Stop tore down the worker but saving `unknown(haltTurn: true)` to the
+        /// helper failed; kept in `activeDeliveries` so repeating Stop retries saving the halt (F7).
+        var pendingHaltSave: Bool = false
     }
 
     private static let roomWorkerStdoutLimitBytes = 256 * 1024
+    public static let defaultTurnTimeout: Duration = .seconds(120)
 
     private let helper: any RoomCoordinatorHelperBridging
     private let fencedLauncherProvider: @Sendable () async -> FencedAgentLauncher?
@@ -839,6 +1235,8 @@ public actor RoomTurnCoordinator {
     private var cliPolicy: RoomCLILanePolicy
     private let scratchParent: URL
     private var strictProxyTargets: [RoomAllowedProxyTarget]
+    private var uploadGatekeeper: (any RoomProxyUploadGatekeeping)?
+    private let turnTimeout: Duration
     private let retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)?
     private let workspaceCenter: NotificationCenter?
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
@@ -846,6 +1244,9 @@ public actor RoomTurnCoordinator {
     private var activeDeliveries: [String: ActiveDelivery] = [:]
     private var roomTasks: [String: Task<Void, Never>] = [:]
     private var roomStopEpoch: [String: UInt64] = [:]
+    /// Monotonic lifecycle counter bumped at the start of `tearDownAllWorkers` so any in-flight
+    /// `say` or `retryDelivery` awaiting the helper never dispatches a worker after teardown (F5).
+    private var teardownEpoch: UInt64 = 0
     private var haltedAttempts: Set<String> = []
     private var supersededAttempts: Set<String> = []
     private var invalidatedRetryApprovals: Set<String> = []
@@ -859,6 +1260,8 @@ public actor RoomTurnCoordinator {
                 cliPolicy: RoomCLILanePolicy = RoomCLILanePolicy(),
                 scratchParent: URL,
                 strictProxyTargets: [RoomAllowedProxyTarget] = [],
+                uploadGatekeeper: (any RoomProxyUploadGatekeeping)? = nil,
+                turnTimeout: Duration = RoomTurnCoordinator.defaultTurnTimeout,
                 retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)? = nil,
                 workspaceCenter: NotificationCenter? = nil,
                 log: @escaping @Sendable (_ event: String, _ detail: String) -> Void = { _, _ in }) {
@@ -868,6 +1271,8 @@ public actor RoomTurnCoordinator {
         self.cliPolicy = cliPolicy
         self.scratchParent = scratchParent
         self.strictProxyTargets = strictProxyTargets
+        self.uploadGatekeeper = uploadGatekeeper
+        self.turnTimeout = turnTimeout
         self.retryApprovalGate = retryApprovalGate
         self.workspaceCenter = workspaceCenter
         self.log = log
@@ -881,6 +1286,11 @@ public actor RoomTurnCoordinator {
     /// Updates the strict allowed loopback proxy targets for subsequent proxied fenced room turns.
     public func configureStrictProxyTargets(_ targets: [RoomAllowedProxyTarget]) {
         self.strictProxyTargets = targets
+    }
+
+    /// Updates the single-use upload gatekeeper for subsequent proxied fenced room turns.
+    public func configureUploadGatekeeper(_ gatekeeper: (any RoomProxyUploadGatekeeping)?) {
+        self.uploadGatekeeper = gatekeeper
     }
 
     // MARK: Lifecycle Observers & Reconciliation
@@ -949,16 +1359,21 @@ public actor RoomTurnCoordinator {
     // MARK: Owner Commands (Atomic Stored-Revision & Cross-Process Safe)
 
     /// Submits an owner message against `expectedRevision` FIRST.
-    /// Only if `engine-helper` returns `outcome: "ok"` does this coordinator stop a superseded
-    /// local worker in `roomId` and begin executing `reply.nextDeliveryPlan`.
+    /// Only if `engine-helper` returns `outcome: "ok"` (and no teardown occurred meanwhile, F5)
+    /// does this coordinator stop a superseded local worker in `roomId` and begin executing `reply.nextDeliveryPlan`.
     public func say(roomId: String, body: String, expectedRevision: Int) async throws -> EngineHelperRoomSayReply {
+        let startTeardownEpoch = teardownEpoch
         let reply = try await helper.sayInRoom(roomId: roomId, body: body, expectedRevision: expectedRevision)
         // `outcome: "ok"` confirmed! Stop any local superseded worker in this room before starting the next plan.
         if let existing = activeDeliveries[roomId] {
             await cancelSupersededLocalDelivery(existing)
         }
+        guard teardownEpoch == startTeardownEpoch else {
+            // Window closed / locked / sleep / quit happened while `say` was in flight (F5): do not dispatch.
+            return reply
+        }
         if let nextPlan = reply.nextDeliveryPlan {
-            schedulePlanLoop(nextPlan, isRetry: false)
+            schedulePlanLoop(nextPlan, isRetry: false, startTeardownEpoch: startTeardownEpoch)
         }
         return reply
     }
@@ -980,28 +1395,59 @@ public actor RoomTurnCoordinator {
     public func retryDelivery(roomId: String,
                               deliveryRequestId: String,
                               expectedRevision: Int) async throws -> EngineHelperRoomDeliveryRetryReply {
+        let startTeardownEpoch = teardownEpoch
         let reply = try await helper.retryRoomDelivery(
             roomId: roomId,
             deliveryRequestId: deliveryRequestId,
             expectedRevision: expectedRevision
         )
-        schedulePlanLoop(reply.nextDeliveryPlan, isRetry: true)
+        guard teardownEpoch == startTeardownEpoch else {
+            // Teardown occurred while `retryDelivery` was awaiting the helper (F5): close the newly
+            // accepted `retry-pending` attempt cleanly without dispatching a worker.
+            let plan = reply.nextDeliveryPlan
+            _ = try? await helper.recordRoomDeliveryUnknown(
+                roomId: plan.roomId,
+                deliveryRequestId: plan.deliveryRequestId,
+                messageSeq: plan.messageSeq,
+                seat: plan.seat,
+                attempt: plan.attempt,
+                error: "interrupted-by-teardown",
+                haltTurn: false
+            )
+            return reply
+        }
+        schedulePlanLoop(reply.nextDeliveryPlan, isRetry: true, startTeardownEpoch: startTeardownEpoch)
         return reply
     }
 
     /// Stops an active turn OR a queued/pre-dispatch retry waiting on approval in `roomId`,
     /// tearing down the local worker/proxy and durably recording `unknown` with `haltTurn: true`
     /// so any remaining addressed seats stay paused across relaunch.
+    /// Returns `true` ONLY when an active turn was stopped AND its durable halt was confirmed saved (F7).
     @discardableResult
     public func stopRoom(_ roomId: String) async -> Bool {
+        let result = await stopRoomWithStatus(roomId)
+        return result.hadActiveTurn && result.saved
+    }
+
+    /// Detailed Stop outcome distinguishing local worker teardown from durable helper confirmation (F7).
+    /// If saving the halt to `engine-helper` fails (store busy / disconnected), the pending halt stays
+    /// tracked in `activeDeliveries[roomId]` (`pendingHaltSave = true`) so repeating Stop retries saving it.
+    public func stopRoomWithStatus(_ roomId: String) async -> RoomStopResult {
         roomStopEpoch[roomId] = (roomStopEpoch[roomId] ?? 0) &+ 1
         guard let active = activeDeliveries[roomId] else {
-            return false
+            return RoomStopResult(hadActiveTurn: false, localStopped: false, saved: true)
         }
         let key = Self.attemptKey(deliveryRequestId: active.deliveryRequestId, attempt: active.attempt)
         haltedAttempts.insert(key)
         if active.isPendingRetryApproval {
             invalidatedRetryApprovals.insert(active.deliveryRequestId)
+        }
+        let needsDurableHalt = active.sentRecorded || active.isPendingRetryApproval || active.isRetry || active.pendingHaltSave
+        if needsDurableHalt {
+            // Mark `pendingHaltSave = true` BEFORE stopping the local worker so `runPlanLoop` waking on `.stopped`
+            // cannot clear `activeDeliveries[roomId]` while `recordRoomDeliveryUnknown` is still in-flight (F7).
+            activeDeliveries[roomId]?.pendingHaltSave = true
         }
 
         // Cancel the local worker or proxy sidecar before recording terminal unknown.
@@ -1010,31 +1456,56 @@ public actor RoomTurnCoordinator {
         }
         activeSidecars.removeValue(forKey: active.jobId)?.stop()
 
-        // If `sent` is already recorded on the helper OR this is a pre-dispatch `retry-pending`,
-        // record `unknown(haltTurn: true)` immediately. If `recordRoomDeliverySent` is still in-flight,
-        // `runPlanLoop` will observe `haltedAttempts` / `roomStopEpoch` and record `unknown(haltTurn: true)`
-        // as soon as `sent` returns `recorded == true`, avoiding any dangling `"sent"` delivery.
-        if active.sentRecorded || active.isPendingRetryApproval || active.isRetry {
-            _ = try? await helper.recordRoomDeliveryUnknown(
-                roomId: active.roomId,
-                deliveryRequestId: active.deliveryRequestId,
-                messageSeq: active.messageSeq,
-                seat: active.seat,
-                attempt: active.attempt,
-                error: "stopped-by-owner",
-                haltTurn: true
-            )
-            if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
-               activeDeliveries[roomId]?.attempt == active.attempt {
-                activeDeliveries.removeValue(forKey: roomId)
+        // If `sent` is already recorded on the helper, or this is a pre-dispatch `retry-pending`,
+        // or a prior Stop failed to save its durable halt (`pendingHaltSave`), record `unknown(haltTurn: true)`
+        // and verify helper confirmation BEFORE removing the local pending halt (F7).
+        if needsDurableHalt {
+            do {
+                let reply = try await helper.recordRoomDeliveryUnknown(
+                    roomId: active.roomId,
+                    deliveryRequestId: active.deliveryRequestId,
+                    messageSeq: active.messageSeq,
+                    seat: active.seat,
+                    attempt: active.attempt,
+                    error: "stopped-by-owner",
+                    haltTurn: true
+                )
+                if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
+                   activeDeliveries[roomId]?.attempt == active.attempt {
+                    activeDeliveries.removeValue(forKey: roomId)
+                }
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: reply.recorded)
+            } catch {
+                // Preserve pending halt so repeating Stop can retry saving once the helper is reachable.
+                var preserved = activeDeliveries[roomId] ?? active
+                preserved.pendingHaltSave = true
+                if preserved.deliveryRequestId == active.deliveryRequestId,
+                   preserved.attempt == active.attempt {
+                    activeDeliveries[roomId] = preserved
+                }
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
             }
         }
-        return true
+
+        // `recordRoomDeliverySent` was still in-flight (not yet `sentRecorded`). Wait for the room task
+        // to finish its pre-dispatch check (which either aborts before sending OR records `unknown(haltTurn: true)`
+        // and preserves `pendingHaltSave = true` if saving that halt failed).
+        if let task = roomTasks[roomId] {
+            await task.value
+        }
+        if let remaining = activeDeliveries[roomId],
+           remaining.deliveryRequestId == active.deliveryRequestId,
+           remaining.attempt == active.attempt,
+           remaining.pendingHaltSave {
+            return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
+        }
+        return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true)
     }
 
     /// Tears down all active workers and pending retry approvals across every room
     /// (called on window close, `NSWorkspace.willSleepNotification`, and app quit).
     public func tearDownAllWorkers(reason: String = "app-shutdown") async {
+        teardownEpoch &+= 1
         let snapshot = Array(activeDeliveries.values)
         for active in snapshot {
             roomStopEpoch[active.roomId] = (roomStopEpoch[active.roomId] ?? 0) &+ 1
@@ -1046,7 +1517,7 @@ public actor RoomTurnCoordinator {
                 await stopLocalExecution(for: active)
             }
             activeSidecars.removeValue(forKey: active.jobId)?.stop()
-            if active.sentRecorded || active.isPendingRetryApproval || active.isRetry {
+            if active.sentRecorded || active.isPendingRetryApproval || active.isRetry || active.pendingHaltSave {
                 _ = try? await helper.recordRoomDeliveryUnknown(
                     roomId: active.roomId,
                     deliveryRequestId: active.deliveryRequestId,
@@ -1054,7 +1525,7 @@ public actor RoomTurnCoordinator {
                     seat: active.seat,
                     attempt: active.attempt,
                     error: reason,
-                    haltTurn: false
+                    haltTurn: active.pendingHaltSave
                 )
             }
             activeDeliveries.removeValue(forKey: active.roomId)
@@ -1064,7 +1535,9 @@ public actor RoomTurnCoordinator {
 
     // MARK: Turn Execution Loop
 
-    private func schedulePlanLoop(_ plan: EngineHelperRoomDeliveryPlan, isRetry: Bool) {
+    private func schedulePlanLoop(_ plan: EngineHelperRoomDeliveryPlan,
+                                  isRetry: Bool,
+                                  startTeardownEpoch: UInt64) {
         let roomId = plan.roomId
         let startStopEpoch = roomStopEpoch[roomId] ?? 0
         let localRunId = UUID().uuidString.lowercased()
@@ -1090,7 +1563,8 @@ public actor RoomTurnCoordinator {
                 initialPlan: plan,
                 initialLocalRunId: localRunId,
                 isRetry: isRetry,
-                startStopEpoch: startStopEpoch
+                startStopEpoch: startStopEpoch,
+                startTeardownEpoch: startTeardownEpoch
             )
         }
         roomTasks[roomId] = task
@@ -1099,7 +1573,8 @@ public actor RoomTurnCoordinator {
     private func runPlanLoop(initialPlan: EngineHelperRoomDeliveryPlan,
                              initialLocalRunId: String,
                              isRetry: Bool,
-                             startStopEpoch: UInt64) async {
+                             startStopEpoch: UInt64,
+                             startTeardownEpoch: UInt64) async {
         var currentPlan: EngineHelperRoomDeliveryPlan? = initialPlan
         var currentLocalRunId = initialLocalRunId
         var currentIsRetry = isRetry
@@ -1108,7 +1583,8 @@ public actor RoomTurnCoordinator {
             let key = Self.attemptKey(deliveryRequestId: plan.deliveryRequestId, attempt: plan.attempt)
             if haltedAttempts.contains(key)
                 || supersededAttempts.contains(key)
-                || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
+                || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                || teardownEpoch != startTeardownEpoch {
                 clearActiveIfMatching(plan)
                 break
             }
@@ -1135,7 +1611,8 @@ public actor RoomTurnCoordinator {
                 if invalidatedRetryApprovals.remove(plan.deliveryRequestId) != nil
                     || haltedAttempts.contains(key)
                     || supersededAttempts.contains(key)
-                    || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
+                    || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                    || teardownEpoch != startTeardownEpoch {
                     clearActiveIfMatching(plan)
                     break
                 }
@@ -1168,12 +1645,14 @@ public actor RoomTurnCoordinator {
                     attempt: plan.attempt
                 )
             } catch {
-                log("rooms.delivery.sent-refused", "room=\(plan.roomId) seat=\(plan.seat)")
+                // F13: Fixed category only; never write roomId or seat names into the plain-text run log.
+                log("rooms.delivery.sent-refused", "reason=helper-error")
                 clearActiveIfMatching(plan)
                 break
             }
             guard claimReply.recorded else {
-                log("rooms.delivery.not-recorded", "room=\(plan.roomId) seat=\(plan.seat)")
+                // F13: Fixed category only; never write roomId or seat names into the plain-text run log.
+                log("rooms.delivery.not-recorded", "reason=already-claimed")
                 clearActiveIfMatching(plan)
                 break
             }
@@ -1182,19 +1661,40 @@ public actor RoomTurnCoordinator {
                 activeDeliveries[plan.roomId]?.sentRecorded = true
             }
 
-            // Close the in-flight `sent` stop race: if Stop arrived while `recordRoomDeliverySent` was
-            // suspended, durably close the newly recorded `"sent"` with `unknown(haltTurn: true)` now!
-            if haltedAttempts.contains(key) || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
-                _ = try? await helper.recordRoomDeliveryUnknown(
-                    roomId: plan.roomId,
-                    deliveryRequestId: plan.deliveryRequestId,
-                    messageSeq: plan.messageSeq,
-                    seat: plan.seat,
-                    attempt: plan.attempt,
-                    error: "stopped-by-owner",
-                    haltTurn: true
-                )
-                clearActiveIfMatching(plan)
+            // Close the in-flight `sent` stop/teardown race: if Stop or teardown arrived while
+            // `recordRoomDeliverySent` was suspended, durably close the newly recorded `"sent"` now!
+            let stoppedDuringSent = haltedAttempts.contains(key) || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+            let tornDownDuringSent = teardownEpoch != startTeardownEpoch
+            if stoppedDuringSent || tornDownDuringSent {
+                let isOwnerStop = stoppedDuringSent && !tornDownDuringSent
+                do {
+                    let unknownReply = try await helper.recordRoomDeliveryUnknown(
+                        roomId: plan.roomId,
+                        deliveryRequestId: plan.deliveryRequestId,
+                        messageSeq: plan.messageSeq,
+                        seat: plan.seat,
+                        attempt: plan.attempt,
+                        error: isOwnerStop ? "stopped-by-owner" : "interrupted-by-teardown",
+                        haltTurn: isOwnerStop
+                    )
+                    if isOwnerStop && !unknownReply.recorded {
+                        if activeDeliveries[plan.roomId]?.deliveryRequestId == plan.deliveryRequestId,
+                           activeDeliveries[plan.roomId]?.attempt == plan.attempt {
+                            activeDeliveries[plan.roomId]?.pendingHaltSave = true
+                        }
+                    } else {
+                        clearActiveIfMatching(plan)
+                    }
+                } catch {
+                    if isOwnerStop {
+                        if activeDeliveries[plan.roomId]?.deliveryRequestId == plan.deliveryRequestId,
+                           activeDeliveries[plan.roomId]?.attempt == plan.attempt {
+                            activeDeliveries[plan.roomId]?.pendingHaltSave = true
+                        }
+                    } else {
+                        clearActiveIfMatching(plan)
+                    }
+                }
                 break
             }
             if supersededAttempts.contains(key) {
@@ -1205,13 +1705,41 @@ public actor RoomTurnCoordinator {
             // 3. Execute seat turn on the authorized transport (`fenced-cli` or `local-ollama`).
             let outcome = await executePlan(plan, localRunId: currentLocalRunId)
 
-            // 4. If Stop or an atomic interrupting `say`/`removeMember` already closed this attempt,
+            // 4. If Stop, teardown, or an atomic interrupting `say`/`removeMember` already closed this attempt,
             //    do NOT overwrite its terminal status and do NOT advance to `nextDeliveryPlan`.
             if haltedAttempts.contains(key)
                 || supersededAttempts.contains(key)
-                || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
+                || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                || teardownEpoch != startTeardownEpoch {
                 clearActiveIfMatching(plan)
                 break
+            }
+
+            func recordNonHaltingUnknown(errorCode: String) async -> EngineHelperRoomDeliveryPlan? {
+                do {
+                    let reply = try await helper.recordRoomDeliveryUnknown(
+                        roomId: plan.roomId,
+                        deliveryRequestId: plan.deliveryRequestId,
+                        messageSeq: plan.messageSeq,
+                        seat: plan.seat,
+                        attempt: plan.attempt,
+                        error: errorCode,
+                        haltTurn: false
+                    )
+                    clearActiveIfMatching(plan)
+                    // F14: Honor the helper's `nextDeliveryPlan` after a non-halting failure (e.g. Seat 2
+                    // in a two-seat room) using the exact same Stop/teardown/replacement guards!
+                    if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                        || teardownEpoch != startTeardownEpoch
+                        || haltedAttempts.contains(key)
+                        || supersededAttempts.contains(key) {
+                        return nil
+                    }
+                    return reply.recorded ? reply.nextDeliveryPlan : nil
+                } catch {
+                    clearActiveIfMatching(plan)
+                    return nil
+                }
             }
 
             // 5. Report attempt-bound terminal outcome (`delivered` or `unknown`).
@@ -1219,29 +1747,14 @@ public actor RoomTurnCoordinator {
             case .replied(let body):
                 let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    _ = try? await helper.recordRoomDeliveryUnknown(
-                        roomId: plan.roomId,
-                        deliveryRequestId: plan.deliveryRequestId,
-                        messageSeq: plan.messageSeq,
-                        seat: plan.seat,
-                        attempt: plan.attempt,
-                        error: "empty-reply",
-                        haltTurn: false
-                    )
-                    clearActiveIfMatching(plan)
-                    currentPlan = nil
-                } else if trimmed.count > EngineHelperContractV4.maxBodyChars {
-                    _ = try? await helper.recordRoomDeliveryUnknown(
-                        roomId: plan.roomId,
-                        deliveryRequestId: plan.deliveryRequestId,
-                        messageSeq: plan.messageSeq,
-                        seat: plan.seat,
-                        attempt: plan.attempt,
-                        error: "reply-too-long",
-                        haltTurn: false
-                    )
-                    clearActiveIfMatching(plan)
-                    currentPlan = nil
+                    currentPlan = await recordNonHaltingUnknown(errorCode: "empty-reply")
+                    currentLocalRunId = UUID().uuidString.lowercased()
+                    currentIsRetry = false
+                } else if trimmed.utf16.count > EngineHelperContractV4.maxBodyChars {
+                    // F8: Match Node helper's UTF-16 code-unit length check (`string.length`).
+                    currentPlan = await recordNonHaltingUnknown(errorCode: "reply-too-long")
+                    currentLocalRunId = UUID().uuidString.lowercased()
+                    currentIsRetry = false
                 } else {
                     do {
                         let delivered = try await helper.recordRoomDeliveryDelivered(
@@ -1253,13 +1766,36 @@ public actor RoomTurnCoordinator {
                             attempt: plan.attempt
                         )
                         clearActiveIfMatching(plan)
-                        // Close the in-flight `delivered` stop race: never advance to Seat 2 if Stop arrived!
-                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch || haltedAttempts.contains(key) {
+                        // Close the in-flight `delivered` stop/teardown race: never advance to Seat 2 if Stop arrived!
+                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                            || teardownEpoch != startTeardownEpoch
+                            || haltedAttempts.contains(key)
+                            || supersededAttempts.contains(key) {
                             currentPlan = nil
                         } else {
                             currentPlan = delivered.nextDeliveryPlan
                             currentLocalRunId = UUID().uuidString.lowercased()
                             currentIsRetry = false
+                        }
+                    } catch let v4Err as EngineHelperV4Error {
+                        // F8: If the helper still refuses `delivered` as `reply-too-long` (or invalid payload),
+                        // record `unknown` instead of leaving the delivery stranded in `"sent"`.
+                        if case .refused(let reason, _) = v4Err, reason == "reply-too-long" {
+                            currentPlan = await recordNonHaltingUnknown(errorCode: "reply-too-long")
+                            currentLocalRunId = UUID().uuidString.lowercased()
+                            currentIsRetry = false
+                        } else {
+                            clearActiveIfMatching(plan)
+                            currentPlan = nil
+                        }
+                    } catch let helperErr as EngineHelperError {
+                        if case .refused(let reason) = helperErr, reason == "reply-too-long" {
+                            currentPlan = await recordNonHaltingUnknown(errorCode: "reply-too-long")
+                            currentLocalRunId = UUID().uuidString.lowercased()
+                            currentIsRetry = false
+                        } else {
+                            clearActiveIfMatching(plan)
+                            currentPlan = nil
                         }
                     } catch {
                         clearActiveIfMatching(plan)
@@ -1268,36 +1804,27 @@ public actor RoomTurnCoordinator {
                 }
 
             case .replyTooLong:
-                _ = try? await helper.recordRoomDeliveryUnknown(
-                    roomId: plan.roomId,
-                    deliveryRequestId: plan.deliveryRequestId,
-                    messageSeq: plan.messageSeq,
-                    seat: plan.seat,
-                    attempt: plan.attempt,
-                    error: "reply-too-long",
-                    haltTurn: false
-                )
-                clearActiveIfMatching(plan)
-                currentPlan = nil
+                currentPlan = await recordNonHaltingUnknown(errorCode: "reply-too-long")
+                currentLocalRunId = UUID().uuidString.lowercased()
+                currentIsRetry = false
 
             case .stopped:
                 clearActiveIfMatching(plan)
                 currentPlan = nil
 
             case .failed(let reason):
-                _ = try? await helper.recordRoomDeliveryUnknown(
-                    roomId: plan.roomId,
-                    deliveryRequestId: plan.deliveryRequestId,
-                    messageSeq: plan.messageSeq,
-                    seat: plan.seat,
-                    attempt: plan.attempt,
-                    error: reason,
-                    haltTurn: false
-                )
-                clearActiveIfMatching(plan)
-                currentPlan = nil
+                currentPlan = await recordNonHaltingUnknown(errorCode: reason)
+                currentLocalRunId = UUID().uuidString.lowercased()
+                currentIsRetry = false
             }
         }
+    }
+
+    private final class LockedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+        func set() { lock.withLock { flag = true } }
+        func get() -> Bool { lock.withLock { flag } }
     }
 
     private enum ExecutionOutcome {
@@ -1320,14 +1847,29 @@ public actor RoomTurnCoordinator {
         guard let runner = localModelRunner else {
             return .failed("local-model-unavailable")
         }
-        switch await runner.runTurn(
+        let timedOut = LockedFlag()
+        let timeout = self.turnTimeout
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(for: timeout)
+                timedOut.set()
+                await runner.cancel(runId: localRunId)
+            } catch {}
+        }
+        defer { timeoutTask.cancel() }
+        let result = await runner.runTurn(
             runId: localRunId,
             sessionId: plan.roomId,
             requestedModel: plan.model,
             prompt: plan.prompt
-        ) {
+        )
+        timeoutTask.cancel()
+        if timedOut.get() {
+            return .failed("turn-timeout")
+        }
+        switch result {
         case .replied(let body):
-            return body.count > EngineHelperContractV4.maxBodyChars ? .replyTooLong : .replied(body)
+            return body.utf16.count > EngineHelperContractV4.maxBodyChars ? .replyTooLong : .replied(body)
         case .replyTooLong:
             return .replyTooLong
         case .stopped:
@@ -1343,7 +1885,7 @@ public actor RoomTurnCoordinator {
         guard let launcher = await fencedLauncherProvider() else {
             return .failed("fenced-launcher-unavailable")
         }
-        // 1. Require a verified no-history CLI launch spec for this lane BEFORE touching disk or spawning.
+        // 1. Require a verified no-history, consultation-only CLI launch spec BEFORE touching disk or spawning (F4 & F12).
         guard let spec = cliPolicy.verifiedSpec(for: plan.lane) else {
             return .failed("unsupported-no-history-lane")
         }
@@ -1379,16 +1921,30 @@ public actor RoomTurnCoordinator {
             readOnlyDirs = plan.fencePlan.readOnly
         }
 
-        // 3. When network == .proxy, spin up a per-job loopback proxy sidecar targeting strictly
-        //    `strictProxyTargets` (zero public internet calls in Test mode) and tear it down on exit.
+        // 3. When network == .proxy, spin up a per-job numeric-loopback proxy & broker sidecar targeting
+        //    strictly `strictProxyTargets` with mandatory single-use upload gatekeeping (F1, F2, F3).
         var proxyPorts: [Int] = []
+        var baseURLOverrides: [String: String] = [:]
+        var placeholderBindings: [String: String] = [:]
         var sidecar: LoopbackRoomProxySidecar?
         if plan.fencePlan.network == .proxy {
             do {
-                let started = try LoopbackRoomProxySidecar(strictAllowedTargets: strictProxyTargets)
+                let started = try LoopbackRoomProxySidecar(
+                    strictAllowedTargets: strictProxyTargets,
+                    defaultBrokerTarget: strictProxyTargets.first,
+                    jobId: plan.jobId,
+                    uploadGatekeeper: uploadGatekeeper
+                )
                 sidecar = started
                 activeSidecars[plan.jobId] = started
                 proxyPorts = [started.port]
+                // F3: Point provider CLIs directly at the per-job loopback broker endpoint in the sanitized env.
+                if let baseURLEnv = spec.baseURLEnvName, !baseURLEnv.isEmpty {
+                    baseURLOverrides[baseURLEnv] = "http://127.0.0.1:\(started.port)"
+                }
+                if let keyEnv = spec.placeholderKeyEnvName, !keyEnv.isEmpty {
+                    placeholderBindings[keyEnv] = "\(FencedAgentEnvironmentRule.placeholderPrefix)\(plan.jobId)"
+                }
             } catch {
                 return .failed("proxy-sidecar-failed")
             }
@@ -1398,8 +1954,8 @@ public actor RoomTurnCoordinator {
             sidecar?.stop()
         }
 
-        // 4. Build strict read-only `FencedAgentJobRequest` with unique per-attempt `plan.jobId`
-        //    and stateless prompt piped via stdin (never persisted to CLI session history).
+        // 4. Build strict read-only `FencedAgentJobRequest` with unique per-attempt `plan.jobId`,
+        //    streaming UTF-16 reply cap + byte cap (F8 & F9), local broker env (F3), and stateless stdin prompt.
         let workerKind: FencedAgentWorkerKind = .realProvider(id: plan.fencePlan.tool.rawValue)
         let providerHost = plan.fencePlan.requiresProviderHostApproval ? spec.providerHost : nil
         let meteredRoute = plan.fencePlan.requiresMeteredSpendConfirmation
@@ -1424,11 +1980,31 @@ public actor RoomTurnCoordinator {
             unfencedOverride: nil,
             writable: false,
             stdinData: Data(plan.prompt.utf8),
-            maxCapturedStdoutBytes: Self.roomWorkerStdoutLimitBytes
+            maxCapturedStdoutBytes: Self.roomWorkerStdoutLimitBytes,
+            maxCapturedStdoutUTF16Units: EngineHelperContractV4.maxBodyChars,
+            baseURLOverrides: baseURLOverrides,
+            placeholderBindings: placeholderBindings
         )
+
+        // F10: Enforce a bounded execution deadline so a silent/wedged worker cannot hold the room forever.
+        let timedOut = LockedFlag()
+        let timeout = self.turnTimeout
+        let jobId = plan.jobId
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(for: timeout)
+                timedOut.set()
+                _ = await launcher.cancelJob(jobId: jobId)
+            } catch {}
+        }
+        defer { timeoutTask.cancel() }
 
         do {
             let outcome = try await launcher.run(request)
+            timeoutTask.cancel()
+            if timedOut.get() {
+                return .failed("turn-timeout")
+            }
             if outcome.interruptedBySleep {
                 return .failed("interrupted-by-sleep")
             }
@@ -1441,11 +2017,15 @@ public actor RoomTurnCoordinator {
             guard let text = String(data: outcome.stdout, encoding: .utf8) else {
                 return .failed("worker-invalid-utf8")
             }
-            if text.count > EngineHelperContractV4.maxBodyChars {
+            if text.utf16.count > EngineHelperContractV4.maxBodyChars {
                 return .replyTooLong
             }
             return .replied(text)
         } catch let launchErr as FencedAgentLaunchError {
+            timeoutTask.cancel()
+            if timedOut.get() {
+                return .failed("turn-timeout")
+            }
             switch launchErr {
             case .providerHostNotApproved:
                 return .failed("provider-host-not-approved")
@@ -1457,6 +2037,10 @@ public actor RoomTurnCoordinator {
                 return .failed("fenced-launch-failed")
             }
         } catch {
+            timeoutTask.cancel()
+            if timedOut.get() {
+                return .failed("turn-timeout")
+            }
             return .failed("fenced-launch-failed")
         }
     }
@@ -1490,8 +2074,10 @@ public actor RoomTurnCoordinator {
     }
 
     private func clearActiveIfMatching(_ plan: EngineHelperRoomDeliveryPlan) {
-        if activeDeliveries[plan.roomId]?.deliveryRequestId == plan.deliveryRequestId,
-           activeDeliveries[plan.roomId]?.attempt == plan.attempt {
+        if let current = activeDeliveries[plan.roomId],
+           current.deliveryRequestId == plan.deliveryRequestId,
+           current.attempt == plan.attempt,
+           !current.pendingHaltSave {
             activeDeliveries.removeValue(forKey: plan.roomId)
         }
     }
