@@ -869,6 +869,9 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
     public var writable: Bool
     /// Bytes written to the worker's stdin before closing it cleanly (EOF).
     public var stdinData: Data
+    /// Optional bounded stdout capture cap (in bytes). Nil preserves unlimited/default spawner behavior
+    /// for non-room build/test workers; room turns set e.g. `256 * 1024` to enforce reply bounds.
+    public var maxCapturedStdoutBytes: Int?
 
     public init(jobId: String,
                 workerKind: FencedAgentWorkerKind,
@@ -886,7 +889,8 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
                 allowedExecBinary: String? = nil,
                 unfencedOverride: FencedAgentUnfencedOverrideApproval? = nil,
                 writable: Bool = true,
-                stdinData: Data = Data()) {
+                stdinData: Data = Data(),
+                maxCapturedStdoutBytes: Int? = nil) {
         self.jobId = jobId
         self.workerKind = workerKind
         self.workerBinary = workerBinary
@@ -904,6 +908,7 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
         self.unfencedOverride = unfencedOverride
         self.writable = writable
         self.stdinData = stdinData
+        self.maxCapturedStdoutBytes = maxCapturedStdoutBytes
     }
 }
 
@@ -942,6 +947,8 @@ public struct FencedAgentSpawnSpec: Equatable, Sendable {
     public var compiledSBPL: String?
     /// Written to worker stdin and then closed (EOF) so stdin-reading CLIs never hang.
     public var stdinData: Data
+    /// Optional bounded stdout capture cap (in bytes); nil leaves stdout uncaptured/unterminated for non-room workers.
+    public var maxCapturedStdoutBytes: Int?
 
     public init(jobId: String,
                 fenced: Bool,
@@ -950,7 +957,8 @@ public struct FencedAgentSpawnSpec: Equatable, Sendable {
                 workDir: String,
                 environment: [String],
                 compiledSBPL: String?,
-                stdinData: Data = Data()) {
+                stdinData: Data = Data(),
+                maxCapturedStdoutBytes: Int? = nil) {
         self.jobId = jobId
         self.fenced = fenced
         self.binary = binary
@@ -959,6 +967,7 @@ public struct FencedAgentSpawnSpec: Equatable, Sendable {
         self.environment = environment
         self.compiledSBPL = compiledSBPL
         self.stdinData = stdinData
+        self.maxCapturedStdoutBytes = maxCapturedStdoutBytes
     }
 }
 
@@ -1027,20 +1036,18 @@ public final class SupervisedFencedAgentSpawner: FencedAgentSpawning, @unchecked
 
     public func spawn(_ spec: FencedAgentSpawnSpec) async throws -> any FencedAgentRunningHandle {
         let spawned = try spawner.spawn(spec, supervisorPath: supervisorPath, home: home)
-        return SupervisedFencedAgentHandle(spawned: spawned)
+        return SupervisedFencedAgentHandle(spawned: spawned, maxCapturedStdoutBytes: spec.maxCapturedStdoutBytes)
     }
 }
 
 private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unchecked Sendable {
-    private static let maxCapturedStdoutBytes = 256 * 1024
-
     private let spawned: SpawnedParticipant
     private let lock = NSLock()
     private var discoveredWorkerPgid: pid_t?
     private var onWorkerPgid: (@Sendable (pid_t) -> Void)?
     private var exitTask: Task<FencedAgentRunExit, Never>!
 
-    init(spawned: SpawnedParticipant) {
+    init(spawned: SpawnedParticipant, maxCapturedStdoutBytes: Int?) {
         self.spawned = spawned
         self.exitTask = Task { [weak self] in
             var exitStatus: Int32?
@@ -1054,8 +1061,8 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
                         self?.notifyWorkerProcessGroup(pgid)
                     }
                 case .stdout(let chunk):
-                    if !stdoutLimitReached {
-                        let remaining = Self.maxCapturedStdoutBytes - capturedStdout.count
+                    if let limit = maxCapturedStdoutBytes, !stdoutLimitReached {
+                        let remaining = limit - capturedStdout.count
                         if chunk.count <= remaining {
                             capturedStdout.append(chunk)
                         } else {
@@ -1067,8 +1074,10 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
                         }
                     }
                 case .stdoutLimitReached:
-                    stdoutLimitReached = true
-                    spawned.sendStop()
+                    if maxCapturedStdoutBytes != nil {
+                        stdoutLimitReached = true
+                        spawned.sendStop()
+                    }
                 case .control(.exit(let status)):
                     exitStatus = status
                 case .control(.cleared):
@@ -1664,7 +1673,8 @@ public actor FencedAgentLauncher {
                 workDir: request.workDir,
                 environment: env,
                 compiledSBPL: sbpl,
-                stdinData: request.stdinData
+                stdinData: request.stdinData,
+                maxCapturedStdoutBytes: request.maxCapturedStdoutBytes
             )
         } else {
             // Simulated unfenced override (exclusively `.simulatedTestWorker`).
@@ -1690,12 +1700,14 @@ public actor FencedAgentLauncher {
                 workDir: request.workDir,
                 environment: env,
                 compiledSBPL: nil,
-                stdinData: request.stdinData
+                stdinData: request.stdinData,
+                maxCapturedStdoutBytes: request.maxCapturedStdoutBytes
             )
         }
 
-        // 9. Spawn supervised worker (with sleepEpoch race check).
-        if sleepEpoch != startSleepEpoch {
+        // 9. Spawn supervised worker (with pre-spawn sleepEpoch AND explicit cancelJob race checks).
+        if sleepEpoch != startSleepEpoch || cancelledJobs.contains(request.jobId) {
+            let sleepHit = (sleepEpoch != startSleepEpoch)
             try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
             if let claimed = claimedOverride {
                 try? await helper.finishDecision(decisionId: claimed.decisionId, claimId: claimed.claimId, outcome: "failed")
@@ -1704,7 +1716,7 @@ public actor FencedAgentLauncher {
                 jobId: request.jobId,
                 fenced: spec.fenced,
                 snapshotStatus: "interrupted",
-                interruptedBySleep: true,
+                interruptedBySleep: sleepHit,
                 groupCleared: true
             )
         }

@@ -182,9 +182,15 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
     }
 
     /// Handles one of the 6 WebView meeting-room operations with the exact same connection,
-    /// generation, lock, and stale-reply checks as standard host operations.
-    private func dispatchRoomsRequest(_ roomRequest: DeskRoomsWebViewRequest,
-                                      replyHandler: @escaping (Any?, String?) -> Void) {
+    /// generation, lock, shutdown, and stale-reply checks as standard host operations.
+    /// Internal for unit-testing every state transition (`unknownConnection`, `staleGeneration`, `locked`, `shutDown`).
+    func dispatchRoomsRequest(_ roomRequest: DeskRoomsWebViewRequest,
+                              replyHandler: @escaping (Any?, String?) -> Void) {
+        guard !isShutDown else {
+            observer?(.transportFailure(.handlerShutDown))
+            replyHandler(nil, Self.transportError)
+            return
+        }
         guard let roomsLane else {
             let refused = HostResponse.refused(.unknownOperation, echo: roomRequest.echo)
             observer?(.replied(refused))
@@ -209,7 +215,16 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
         }
         let admittedEpoch = participantLane?.lifecycleEpoch
         Task { @MainActor [weak self] in
-            guard let self else {
+            guard let self, !self.isShutDown else {
+                replyHandler(nil, Self.transportError)
+                return
+            }
+            // Re-verify connection validity, lifecycle epoch, and lock/close state BEFORE invoking
+            // `roomsLane.handle` so side-effecting `rooms.say` / `rooms.delivery.retry` never run
+            // on a shut-down, locked, or stale document!
+            guard hostProtocol.checkConnection(roomRequest.connectionId, generation: roomRequest.generation) == .valid,
+                  self.participantLane?.lifecycleEpoch == admittedEpoch else {
+                self.observer?(.transportFailure(.staleReply))
                 replyHandler(nil, Self.transportError)
                 return
             }

@@ -599,9 +599,11 @@ struct RoomTurnCoordinatorTests {
         let coord = RoomTurnCoordinator(helper: helper, localModelRunner: runner, scratchParent: root)
         _ = try await coord.say(roomId: "room-1", body: "@oc first", expectedRevision: 4)
         try await Task.sleep(for: .milliseconds(80))
-        #expect(await runner.startedRunIds == [req1])
+        #expect(await runner.startedRunIds.count == 1)
 
         // 1. Stale second-window say (expectedRevision: 4) -> revision-conflict, active worker untouched!
+        let startedRun1 = try #require(await runner.startedRunIds.first)
+        #expect(UUID(uuidString: startedRun1) != nil)
         await #expect(throws: EngineHelperV4Error.refused(reason: "revision-conflict", operation: "rooms.say")) {
             _ = try await coord.say(roomId: "room-1", body: "@oc stale", expectedRevision: 4)
         }
@@ -628,7 +630,7 @@ struct RoomTurnCoordinatorTests {
         }
         _ = try await coord.removeMember(roomId: "room-1", expectedRevision: 5, name: "oc")
         await coord.waitForRoomIdle("room-1")
-        #expect(await runner.cancelledRunIds == [req1])
+        #expect(await runner.cancelledRunIds == [startedRun1])
     }
 
     // MARK: - Requirement #4 & #6: Stop During Active Run & Pre-Dispatch Retry Approval
@@ -661,7 +663,7 @@ struct RoomTurnCoordinatorTests {
         let stopped = await coordA.stopRoom("room-1")
         await coordA.waitForRoomIdle("room-1")
         #expect(stopped)
-        #expect(await runnerA.startedRunIds == [req1]) // seat 2 NEVER started!
+        #expect(await runnerA.startedRunIds.count == 1) // seat 2 NEVER started!
         let callsA = await helperA.recordCalls
         let unknownCallA = try #require(callsA.last { $0.status == "unknown" })
         #expect(unknownCallA.deliveryRequestId == req1)
@@ -959,6 +961,15 @@ struct RoomTurnCoordinatorTests {
         #expect(allowed.contains("200 OK"))
         #expect(allowed.contains("MOCK-OK"))
         #expect(proxy.forwardedCount == 1)
+
+        // 3. HTTP smuggling attempts (Transfer-Encoding, duplicate Content-Length, mismatched Host) -> 400 Bad Request!
+        let teSmuggle = sendRaw("POST http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        #expect(teSmuggle.hasPrefix("HTTP/1.1 400 Bad Request"))
+        let dupCL = sendRaw("POST http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n")
+        #expect(dupCL.hasPrefix("HTTP/1.1 400 Bad Request"))
+        let mismatchHost = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: evil.example:80\r\nConnection: close\r\n\r\n")
+        #expect(mismatchHost.hasPrefix("HTTP/1.1 400 Bad Request"))
+        #expect(proxy.forwardedCount == 1)
     }
 
     // MARK: - Requirement #6: Helper-Restart Ownership vs App Crash & Sleep Teardown
@@ -1001,10 +1012,11 @@ struct RoomTurnCoordinatorTests {
         #expect(await helper.resumeActiveIdsCalls.last == Optional<[String]>.some([reqId]))
 
         // 3. System sleep tears down active worker cleanly and records unknown!
+        let liveLocalRunId = try #require(await runner.startedRunIds.first)
         workspaceCenter.post(name: PaidUsageEndSignals.willSleep, object: nil)
         try await Task.sleep(for: .milliseconds(150))
         await coord.waitForRoomIdle("room-1")
-        #expect(await runner.cancelledRunIds.contains(reqId))
+        #expect(await runner.cancelledRunIds.contains(liveLocalRunId))
         #expect(await helper.recordCalls.contains { $0.deliveryRequestId == reqId && $0.status == "unknown" && $0.error == "system-sleep" })
         await coord.stopSleepObserver()
     }
@@ -1111,12 +1123,14 @@ struct RoomTurnCoordinatorTests {
         #expect(started == .running(version: "4.0.0-fake"))
         #expect(await conn.activeContractVersion == 4)
 
-        let runs = try await conn.listRuns()
-        #expect(runs.runs.isEmpty)
-        let rooms = try await conn.runRooms { try await $0.listRooms() }
-        #expect(rooms.rooms.isEmpty)
         let fenceBridge = EngineHelperConnectionFenceBridge(connection: conn)
-        let activeSnaps = try await fenceBridge.listActiveSnapshotJobIds()
+        // Fire 3 concurrent RPCs simultaneously to verify FIFO serialization (zero `.notRunning` failures!).
+        async let concurrentRuns = conn.listRuns()
+        async let concurrentRooms = conn.runRooms { try await $0.listRooms() }
+        async let concurrentSnaps = fenceBridge.listActiveSnapshotJobIds()
+        let (runs, rooms, activeSnaps) = try await (concurrentRuns, concurrentRooms, concurrentSnaps)
+        #expect(runs.runs.isEmpty)
+        #expect(rooms.rooms.isEmpty)
         #expect(activeSnaps.isEmpty)
 
         await conn.stop()
@@ -1133,5 +1147,54 @@ struct RoomTurnCoordinatorTests {
         )
         let outdatedStatus = await outdatedConn.start()
         #expect(outdatedStatus == .stopped)
+    }
+
+    @Test("Non-UUID deliveryRequestId generates valid lowercase UUIDv4 localRunId per attempt, and immediate stopRoom after say cancels cleanly")
+    func nonUUIDDeliveryRequestIdAndImmediateStopRace() async throws {
+        let root = try Self.makeTempRoot("uuid-and-immediate-stop")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = FakeRoomsHelper()
+        let realStyleDeliveryId = "room-r1-10-local" // Non-UUID format produced by CONVO-CORE planner!
+        let plan = Self.makeDeliveryPlan(
+            seat: "local",
+            lane: "ollama",
+            model: "llama3.2:latest",
+            deliveryRequestId: realStyleDeliveryId,
+            attempt: 1,
+            transport: .localOllama,
+            tool: .none
+        )
+        let msg = EngineHelperRoomMessage(
+            seq: 10, id: "m1", at: "2026-12-11T00:00:00Z", type: "message",
+            from: EngineHelperRoomAuthor(name: "patrick", kind: .owner, lane: nil),
+            to: ["local"], body: "@local hi", replyTo: nil, unavailable: nil, lead: nil
+        )
+        await helper.setSayHandler { _, _, _ in
+            Self.makeSayReply(roomRevision: 5, message: msg, nextDeliveryPlan: plan)
+        }
+
+        // 1. Verify non-UUID deliveryRequestId produces a valid lowercase UUIDv4 localRunId for OllamaAlias!
+        let runner = ControlledLocalRunner(immediateOutcome: .replied("Local answer"))
+        let coord = RoomTurnCoordinator(helper: helper, localModelRunner: runner, scratchParent: root)
+        _ = try await coord.say(roomId: "room-1", body: "@local hi", expectedRevision: 4)
+        await coord.waitForRoomIdle("room-1")
+        let runId = try #require(await runner.startedRunIds.first)
+        #expect(runId != realStyleDeliveryId)
+        #expect(runId == runId.lowercased())
+        #expect(UUID(uuidString: runId) != nil)
+
+        // 2. Immediate `stopRoom` right after `say` returns (before `runPlanLoop` wakes) MUST see the queued turn!
+        let helper2 = FakeRoomsHelper()
+        await helper2.setSayHandler { _, _, _ in
+            Self.makeSayReply(roomRevision: 5, message: msg, nextDeliveryPlan: plan)
+        }
+        let runner2 = ControlledLocalRunner(immediateOutcome: .replied("Should not run"))
+        let coord2 = RoomTurnCoordinator(helper: helper2, localModelRunner: runner2, scratchParent: root)
+        _ = try await coord2.say(roomId: "room-1", body: "@local hi", expectedRevision: 4)
+        let stoppedImmediately = await coord2.stopRoom("room-1")
+        await coord2.waitForRoomIdle("room-1")
+        #expect(stoppedImmediately)
+        #expect(await runner2.startedRunIds.isEmpty)
     }
 }

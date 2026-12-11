@@ -1,5 +1,5 @@
 import DeskHost
-import DeskHostWebKit
+@testable import DeskHostWebKit
 import Foundation
 import Testing
 
@@ -126,13 +126,57 @@ struct DeskRoomsAuthorityBoundaryTests {
         #expect(hostProtocol.checkConnection("wrong-conn", generation: conn.generation) == .unknownConnection)
         #expect(hostProtocol.checkConnection(conn.id, generation: conn.generation + 1) == .staleGeneration)
 
-        // Confirm HostMessageHandler constructs cleanly with and without roomsLane.
-        let realAppHandler = HostMessageHandler(hostProtocol: hostProtocol, expectedScheme: "trueconvo-desk", expectedHost: "app", roomsLane: nil)
+        // Drive `dispatchRoomsRequest` directly through valid, unknownConnection, staleGeneration,
+        // locked (`deliversAnswers == false`), and shutDown states!
         let testAppHandler = HostMessageHandler(hostProtocol: hostProtocol, expectedScheme: "trueconvo-desk", expectedHost: "app", roomsLane: lane)
-        #expect(!realAppHandler.hasShutDown)
-        #expect(!testAppHandler.hasShutDown)
-        let handled = await lane.handledOperations
-        #expect(handled.isEmpty)
+        var delivers = true
+        testAppHandler.deliversAnswers = { delivers }
+
+        func dispatch(_ req: DeskRoomsWebViewRequest, on handler: HostMessageHandler) async -> (reply: [String: Any]?, error: String?) {
+            await withCheckedContinuation { cont in
+                handler.dispatchRoomsRequest(req) { obj, err in
+                    cont.resume(returning: (obj as? [String: Any], err))
+                }
+            }
+        }
+
+        // 1. Unknown connection -> refused `unknown-connection`, 0 calls to lane.
+        let badConnReq = DeskRoomsWebViewRequest(requestId: UUID(), connectionId: "wrong-conn", generation: conn.generation, operation: .list, payload: [:])
+        let badConnRes = await dispatch(badConnReq, on: testAppHandler)
+        #expect(badConnRes.reply?["reason"] as? String == HostRefusal.unknownConnection.rawValue)
+        #expect(await lane.handledOperations.isEmpty)
+
+        // 2. Stale generation -> refused `stale-generation`, 0 calls to lane.
+        let staleReq = DeskRoomsWebViewRequest(requestId: UUID(), connectionId: conn.id, generation: conn.generation + 1, operation: .list, payload: [:])
+        let staleRes = await dispatch(staleReq, on: testAppHandler)
+        #expect(staleRes.reply?["reason"] as? String == HostRefusal.staleGeneration.rawValue)
+        #expect(await lane.handledOperations.isEmpty)
+
+        // 3. Locked host (`deliversAnswers == false`) -> refused `locked`, 0 calls to lane.
+        delivers = false
+        let lockedReq = DeskRoomsWebViewRequest(requestId: UUID(), connectionId: conn.id, generation: conn.generation, operation: .say, payload: ["roomId": .string("r1")])
+        let lockedRes = await dispatch(lockedReq, on: testAppHandler)
+        #expect(lockedRes.reply?["reason"] as? String == HostRefusal.locked.rawValue)
+        #expect(await lane.handledOperations.isEmpty)
+
+        // 4. Valid live connection -> reaches `roomsLane` once!
+        delivers = true
+        let okReq = DeskRoomsWebViewRequest(requestId: UUID(), connectionId: conn.id, generation: conn.generation, operation: .manageOpen, payload: [:])
+        let okRes = await dispatch(okReq, on: testAppHandler)
+        #expect(okRes.reply?["outcome"] as? String == "ok")
+        #expect(await lane.handledOperations == ["rooms.manageOpen"])
+
+        // 5. Shut-down handler -> transport error, never reaches `roomsLane`.
+        testAppHandler.shutDown()
+        let shutReq = DeskRoomsWebViewRequest(requestId: UUID(), connectionId: conn.id, generation: conn.generation, operation: .list, payload: [:])
+        let shutRes = await dispatch(shutReq, on: testAppHandler)
+        #expect(shutRes.error == HostMessageHandler.transportError)
+        #expect(await lane.handledOperations == ["rooms.manageOpen"])
+
+        // 6. Real shipping app handler (`roomsLane == nil`) -> `unknown-operation`.
+        let realAppHandler = HostMessageHandler(hostProtocol: hostProtocol, expectedScheme: "trueconvo-desk", expectedHost: "app", roomsLane: nil)
+        let realRes = await dispatch(okReq, on: realAppHandler)
+        #expect(realRes.reply?["reason"] as? String == HostRefusal.unknownOperation.rawValue)
         await hostProtocol.close()
     }
 }

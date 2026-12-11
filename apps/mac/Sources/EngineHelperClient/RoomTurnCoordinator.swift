@@ -388,24 +388,23 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     }
 
     public func stop() {
-        let fdsToClose: [Int32] = stateLock.withLock {
+        let fdsToShutdown: [Int32] = stateLock.withLock {
             if stopped { return [] }
             stopped = true
-            let list = Array(activeClientFds)
-            activeClientFds.removeAll()
-            return list
+            return Array(activeClientFds)
         }
+        // Sole-owner FD rule: only shut down the listening socket and active client sockets here so
+        // blocked accept()/read() calls wake up immediately; each socket's owning loop/handler closes its own FD.
         _ = Darwin.shutdown(listenFd, SHUT_RDWR)
-        _ = Darwin.close(listenFd)
-        for cfd in fdsToClose {
+        for cfd in fdsToShutdown {
             _ = Darwin.shutdown(cfd, SHUT_RDWR)
-            _ = Darwin.close(cfd)
         }
     }
 
     private func startAcceptLoop() {
         acceptQueue.async { [weak self] in
             guard let self else { return }
+            defer { _ = Darwin.close(self.listenFd) }
             while true {
                 if self.stateLock.withLock({ self.stopped }) { break }
                 var clientAddr = sockaddr_in()
@@ -419,10 +418,18 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                     if errno == EINTR { continue }
                     break
                 }
+                let shouldRejectPostStop: Bool = self.stateLock.withLock {
+                    if self.stopped { return true }
+                    _ = self.activeClientFds.insert(clientFd)
+                    return false
+                }
+                if shouldRejectPostStop {
+                    _ = Darwin.close(clientFd)
+                    break
+                }
                 _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
                 var noSigPipe: Int32 = 1
                 _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-                self.stateLock.withLock { _ = self.activeClientFds.insert(clientFd) }
                 self.acceptQueue.async { [weak self] in
                     self?.handleClient(clientFd)
                 }
@@ -435,8 +442,8 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             stateLock.withLock { _ = activeClientFds.remove(clientFd) }
             _ = Darwin.close(clientFd)
         }
-        guard let requestData = Self.readHTTPRequest(from: clientFd),
-              let parsed = Self.parseHTTPRequestTarget(requestData) else {
+        guard let readReq = Self.readHTTPRequest(from: clientFd),
+              let parsed = Self.parseHTTPRequestTarget(headerData: readReq.headerData, bodyOrTail: readReq.tailData) else {
             Self.writeAll(clientFd, Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return
         }
@@ -454,14 +461,26 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         stateLock.withLock { _forwardedCount += 1 }
 
         if parsed.method.uppercased() == "CONNECT" {
+            // Clear the 5s header-read timeout so long-lived TLS/LLM CONNECT tunnels do not die while thinking.
+            var zeroTimeout = timeval(tv_sec: 0, tv_usec: 0)
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &zeroTimeout, socklen_t(MemoryLayout<timeval>.size))
             Self.writeAll(clientFd, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+            // Forward any client bytes that arrived pipelined right after `\r\n\r\n`.
+            if !readReq.tailData.isEmpty {
+                Self.writeAll(upstreamFd, readReq.tailData)
+            }
             Self.relayBidirectional(clientFd, upstreamFd)
             return
         }
 
-        // Rewrite absolute-form request target (`http://host:port/path`) to origin-form (`/path`)
-        // and force `Connection: close` so upstream terminates cleanly after one response.
-        let rewritten = Self.rewriteProxyRequest(requestData, originPath: parsed.originPath)
+        // Rewrite absolute-form request target (`http://host:port/path`) to origin-form (`/path`),
+        // pin `Host:` to the strictly verified target, and force `Connection: close`.
+        let rewritten = Self.rewriteProxyRequest(
+            headerData: readReq.headerData,
+            bodyData: readReq.tailData,
+            originPath: parsed.originPath,
+            canonicalHostHeader: Self.formatHostHeader(host: target.host, port: target.port)
+        )
         Self.writeAll(upstreamFd, rewritten)
         var buf = [UInt8](repeating: 0, count: 16_384)
         while true {
@@ -476,6 +495,11 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         }
     }
 
+    private struct ReadHTTPRequest {
+        let headerData: Data
+        let tailData: Data
+    }
+
     private struct ParsedTarget {
         let method: String
         let host: String
@@ -483,13 +507,14 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         let originPath: String
     }
 
-    private static func readHTTPRequest(from fd: Int32) -> Data? {
+    private static func readHTTPRequest(from fd: Int32) -> ReadHTTPRequest? {
         var tv = timeval(tv_sec: 5, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 8_192)
         let headerSep = Data("\r\n\r\n".utf8)
         var headerEnd: Int? = nil
+        var isConnect = false
         var contentLength = 0
 
         while data.count < 512 * 1024 {
@@ -498,18 +523,45 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                 data.append(contentsOf: buf[0..<n])
                 if headerEnd == nil, let range = data.range(of: headerSep) {
                     headerEnd = range.upperBound
-                    if let headerText = String(data: data[..<range.lowerBound], encoding: .utf8) {
-                        for line in headerText.split(separator: "\r\n").dropFirst() {
-                            let lower = line.lowercased()
-                            if lower.hasPrefix("content-length:") {
-                                let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                                contentLength = Int(raw) ?? 0
+                    guard let headerText = String(data: data[..<range.lowerBound], encoding: .utf8) else {
+                        return nil
+                    }
+                    let lines = headerText.components(separatedBy: "\r\n")
+                    guard let firstLine = lines.first else { return nil }
+                    isConnect = firstLine.uppercased().hasPrefix("CONNECT ")
+                    var seenContentLength = false
+                    for line in lines.dropFirst() {
+                        let lower = line.lowercased()
+                        // Reject Transfer-Encoding to eliminate CL/TE request smuggling.
+                        if lower.hasPrefix("transfer-encoding:") {
+                            return nil
+                        }
+                        if lower.hasPrefix("content-length:") {
+                            if seenContentLength { return nil } // duplicate Content-Length refused
+                            seenContentLength = true
+                            let raw = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                            guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }), let parsedLen = Int(raw), parsedLen >= 0 else {
+                                return nil
                             }
+                            contentLength = parsedLen
                         }
                     }
+                    if isConnect && contentLength > 0 {
+                        return nil
+                    }
                 }
-                if let end = headerEnd, data.count >= end + contentLength {
-                    return data
+                if let end = headerEnd {
+                    if isConnect {
+                        return ReadHTTPRequest(headerData: Data(data[..<(end - 4)]), tailData: Data(data[end...]))
+                    }
+                    let bodyCount = data.count - end
+                    if bodyCount > contentLength {
+                        // Reject excess pipelined bytes past Content-Length.
+                        return nil
+                    }
+                    if bodyCount == contentLength {
+                        return ReadHTTPRequest(headerData: Data(data[..<(end - 4)]), tailData: Data(data[end...]))
+                    }
                 }
             } else if n < 0 && errno == EINTR {
                 continue
@@ -517,72 +569,128 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                 break
             }
         }
-        return headerEnd != nil ? data : nil
-    }
-
-    private static func parseHTTPRequestTarget(_ data: Data) -> ParsedTarget? {
-        guard let sep = data.range(of: Data("\r\n\r\n".utf8)),
-              let headerText = String(data: data[..<sep.lowerBound], encoding: .utf8) else {
-            return nil
-        }
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else { return nil }
-        let method = String(parts[0])
-        let rawTarget = String(parts[1])
-
-        if method.uppercased() == "CONNECT" {
-            let hp = rawTarget.split(separator: ":", maxSplits: 1)
-            guard hp.count == 2, let port = Int(hp[1]) else { return nil }
-            return ParsedTarget(method: method, host: String(hp[0]).lowercased(), port: port, originPath: "/")
-        }
-
-        if rawTarget.lowercased().hasPrefix("http://") || rawTarget.lowercased().hasPrefix("https://"),
-           let url = URL(string: rawTarget),
-           let host = url.host?.lowercased() {
-            let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
-            var originPath = url.path.isEmpty ? "/" : url.path
-            if let query = url.query { originPath += "?\(query)" }
-            return ParsedTarget(method: method, host: host, port: port, originPath: originPath)
-        }
-
-        // Origin-form request: extract Host header.
-        for line in lines.dropFirst() {
-            if line.lowercased().hasPrefix("host:") {
-                let rawHost = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                let hp = rawHost.split(separator: ":", maxSplits: 1)
-                let host = String(hp[0]).lowercased()
-                let port = (hp.count == 2 ? Int(hp[1]) : nil) ?? 80
-                return ParsedTarget(method: method, host: host, port: port, originPath: rawTarget)
-            }
+        if let end = headerEnd, !isConnect, (data.count - end) == contentLength {
+            return ReadHTTPRequest(headerData: Data(data[..<(end - 4)]), tailData: Data(data[end...]))
         }
         return nil
     }
 
-    private static func rewriteProxyRequest(_ data: Data, originPath: String) -> Data {
-        guard let sep = data.range(of: Data("\r\n\r\n".utf8)),
-              let headerText = String(data: data[..<sep.lowerBound], encoding: .utf8) else {
-            return data
+    private static func parseHostAndPort(_ authority: String, defaultPort: Int?) -> (host: String, port: Int)? {
+        let trimmed = authority.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("@") else { return nil }
+        if trimmed.hasPrefix("[") {
+            guard let closeIdx = trimmed.firstIndex(of: "]") else { return nil }
+            let ipv6Host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]).lowercased()
+            guard !ipv6Host.isEmpty else { return nil }
+            let rest = trimmed[trimmed.index(after: closeIdx)...]
+            if rest.isEmpty {
+                guard let defaultPort else { return nil }
+                return (ipv6Host, defaultPort)
+            }
+            guard rest.hasPrefix(":"), let port = Int(rest.dropFirst()), (1...65535).contains(port) else {
+                return nil
+            }
+            return (ipv6Host, port)
+        }
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count == 1 {
+            guard let defaultPort else { return nil }
+            return (String(parts[0]).lowercased(), defaultPort)
+        }
+        if parts.count == 2, let port = Int(parts[1]), (1...65535).contains(port), !parts[0].isEmpty {
+            return (String(parts[0]).lowercased(), port)
+        }
+        return nil
+    }
+
+    private static func formatHostHeader(host: String, port: Int) -> String {
+        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+
+    private static func parseHTTPRequestTarget(headerData: Data, bodyOrTail: Data) -> ParsedTarget? {
+        _ = bodyOrTail
+        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count == 3 else { return nil }
+        let method = String(parts[0])
+        let rawTarget = String(parts[1])
+
+        // Extract single Host header if present (reject duplicate Host headers).
+        var hostHeaderValue: String?
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("host:") {
+                if hostHeaderValue != nil { return nil }
+                hostHeaderValue = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        if method.uppercased() == "CONNECT" {
+            guard let hp = parseHostAndPort(rawTarget, defaultPort: nil) else { return nil }
+            if let hh = hostHeaderValue {
+                guard let parsedHost = parseHostAndPort(hh, defaultPort: hp.port),
+                      parsedHost.host == hp.host && parsedHost.port == hp.port else {
+                    return nil
+                }
+            }
+            return ParsedTarget(method: method, host: hp.host, port: hp.port, originPath: "/")
+        }
+
+        if rawTarget.lowercased().hasPrefix("http://") || rawTarget.lowercased().hasPrefix("https://"),
+           let url = URL(string: rawTarget),
+           let rawHost = url.host?.lowercased() {
+            let cleanHost = rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+                ? String(rawHost.dropFirst().dropLast())
+                : rawHost
+            let defaultPort = (url.scheme?.lowercased() == "https") ? 443 : 80
+            let port = url.port ?? defaultPort
+            if let hh = hostHeaderValue {
+                guard let parsedHost = parseHostAndPort(hh, defaultPort: defaultPort),
+                      parsedHost.host == cleanHost && parsedHost.port == port else {
+                    return nil
+                }
+            }
+            var originPath = url.path.isEmpty ? "/" : url.path
+            if let query = url.query { originPath += "?\(query)" }
+            return ParsedTarget(method: method, host: cleanHost, port: port, originPath: originPath)
+        }
+
+        // Origin-form request: require a valid Host header.
+        guard let hh = hostHeaderValue, let hp = parseHostAndPort(hh, defaultPort: 80) else {
+            return nil
+        }
+        return ParsedTarget(method: method, host: hp.host, port: hp.port, originPath: rawTarget)
+    }
+
+    private static func rewriteProxyRequest(headerData: Data,
+                                            bodyData: Data,
+                                            originPath: String,
+                                            canonicalHostHeader: String) -> Data {
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return headerData + Data("\r\n\r\n".utf8) + bodyData
         }
         var lines = headerText.components(separatedBy: "\r\n")
-        guard let first = lines.first else { return data }
+        guard let first = lines.first else { return headerData + Data("\r\n\r\n".utf8) + bodyData }
         let parts = first.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 3 else { return data }
+        guard parts.count >= 3 else { return headerData + Data("\r\n\r\n".utf8) + bodyData }
         lines[0] = "\(parts[0]) \(originPath) \(parts[2])"
         lines = lines.filter { line in
             let lower = line.lowercased()
-            return !lower.hasPrefix("proxy-connection:") && !lower.hasPrefix("connection:")
+            return !lower.hasPrefix("proxy-connection:")
+                && !lower.hasPrefix("connection:")
+                && !lower.hasPrefix("host:")
         }
+        lines.insert("Host: \(canonicalHostHeader)", at: 1)
         lines.append("Connection: close")
         var out = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        out.append(data[sep.upperBound...])
+        out.append(bodyData)
         return out
     }
 
     private static func connectUpstream(host: String, port: Int) -> Int32? {
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(host, String(port), &hints, &res) == 0, let first = res else { return nil }
@@ -686,26 +794,32 @@ public actor RoomTurnCoordinator {
     private struct ActiveDelivery {
         let roomId: String
         let deliveryRequestId: String
+        /// Fresh lowercase UUIDv4 per attempt for `OllamaAlias.name(forRunId:)` & retry-isolated cancellation.
+        let localRunId: String
         let messageSeq: Int
         let seat: String
         let attempt: Int
         let jobId: String
         let transport: EngineHelperRoomSeatTransport
         var isPendingRetryApproval: Bool
+        var sentRecorded: Bool
     }
 
+    private static let roomWorkerStdoutLimitBytes = 256 * 1024
+
     private let helper: any RoomCoordinatorHelperBridging
-    private let fencedLauncher: FencedAgentLauncher?
+    private let fencedLauncherProvider: @Sendable () async -> FencedAgentLauncher?
     private let localModelRunner: (any RoomLocalModelDispatching)?
-    private let cliPolicy: RoomCLILanePolicy
+    private var cliPolicy: RoomCLILanePolicy
     private let scratchParent: URL
-    private let strictProxyTargets: [RoomAllowedProxyTarget]
+    private var strictProxyTargets: [RoomAllowedProxyTarget]
     private let retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)?
     private let workspaceCenter: NotificationCenter?
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
 
     private var activeDeliveries: [String: ActiveDelivery] = [:]
     private var roomTasks: [String: Task<Void, Never>] = [:]
+    private var roomStopEpoch: [String: UInt64] = [:]
     private var haltedAttempts: Set<String> = []
     private var supersededAttempts: Set<String> = []
     private var invalidatedRetryApprovals: Set<String> = []
@@ -714,6 +828,7 @@ public actor RoomTurnCoordinator {
 
     public init(helper: any RoomCoordinatorHelperBridging,
                 fencedLauncher: FencedAgentLauncher? = nil,
+                fencedLauncherProvider: (@Sendable () async -> FencedAgentLauncher?)? = nil,
                 localModelRunner: (any RoomLocalModelDispatching)? = nil,
                 cliPolicy: RoomCLILanePolicy = RoomCLILanePolicy(),
                 scratchParent: URL,
@@ -722,7 +837,7 @@ public actor RoomTurnCoordinator {
                 workspaceCenter: NotificationCenter? = nil,
                 log: @escaping @Sendable (_ event: String, _ detail: String) -> Void = { _, _ in }) {
         self.helper = helper
-        self.fencedLauncher = fencedLauncher
+        self.fencedLauncherProvider = fencedLauncherProvider ?? { fencedLauncher }
         self.localModelRunner = localModelRunner
         self.cliPolicy = cliPolicy
         self.scratchParent = scratchParent
@@ -730,6 +845,16 @@ public actor RoomTurnCoordinator {
         self.retryApprovalGate = retryApprovalGate
         self.workspaceCenter = workspaceCenter
         self.log = log
+    }
+
+    /// Updates the verified no-history CLI lane policy for subsequent fenced room turns.
+    public func configureCLI(policy: RoomCLILanePolicy) {
+        self.cliPolicy = policy
+    }
+
+    /// Updates the strict allowed loopback proxy targets for subsequent proxied fenced room turns.
+    public func configureStrictProxyTargets(_ targets: [RoomAllowedProxyTarget]) {
+        self.strictProxyTargets = targets
     }
 
     // MARK: Lifecycle Observers & Reconciliation
@@ -756,7 +881,7 @@ public actor RoomTurnCoordinator {
     /// (independent of `engine-helper`'s PID).
     public func activeDeliveryRequestIds() -> [String] {
         activeDeliveries.values
-            .filter { !$0.isPendingRetryApproval }
+            .filter { $0.sentRecorded && !$0.isPendingRetryApproval }
             .map(\.deliveryRequestId)
             .sorted()
     }
@@ -838,11 +963,12 @@ public actor RoomTurnCoordinator {
         return reply
     }
 
-    /// Stops an active turn OR a pre-dispatch retry waiting on approval in `roomId`,
+    /// Stops an active turn OR a queued/pre-dispatch retry waiting on approval in `roomId`,
     /// tearing down the local worker/proxy and durably recording `unknown` with `haltTurn: true`
     /// so any remaining addressed seats stay paused across relaunch.
     @discardableResult
     public func stopRoom(_ roomId: String) async -> Bool {
+        roomStopEpoch[roomId] = (roomStopEpoch[roomId] ?? 0) &+ 1
         guard let active = activeDeliveries[roomId] else {
             return false
         }
@@ -858,19 +984,24 @@ public actor RoomTurnCoordinator {
         }
         activeSidecars.removeValue(forKey: active.jobId)?.stop()
 
-        _ = try? await helper.recordRoomDeliveryUnknown(
-            roomId: active.roomId,
-            deliveryRequestId: active.deliveryRequestId,
-            messageSeq: active.messageSeq,
-            seat: active.seat,
-            attempt: active.attempt,
-            error: "stopped-by-owner",
-            haltTurn: true
-        )
-
-        if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
-           activeDeliveries[roomId]?.attempt == active.attempt {
-            activeDeliveries.removeValue(forKey: roomId)
+        // If `sent` is already recorded on the helper OR this is a pre-dispatch `retry-pending`,
+        // record `unknown(haltTurn: true)` immediately. If `recordRoomDeliverySent` is still in-flight,
+        // `runPlanLoop` will observe `haltedAttempts` / `roomStopEpoch` and record `unknown(haltTurn: true)`
+        // as soon as `sent` returns `recorded == true`, avoiding any dangling `"sent"` delivery.
+        if active.sentRecorded || active.isPendingRetryApproval {
+            _ = try? await helper.recordRoomDeliveryUnknown(
+                roomId: active.roomId,
+                deliveryRequestId: active.deliveryRequestId,
+                messageSeq: active.messageSeq,
+                seat: active.seat,
+                attempt: active.attempt,
+                error: "stopped-by-owner",
+                haltTurn: true
+            )
+            if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
+               activeDeliveries[roomId]?.attempt == active.attempt {
+                activeDeliveries.removeValue(forKey: roomId)
+            }
         }
         return true
     }
@@ -880,6 +1011,7 @@ public actor RoomTurnCoordinator {
     public func tearDownAllWorkers(reason: String = "app-shutdown") async {
         let snapshot = Array(activeDeliveries.values)
         for active in snapshot {
+            roomStopEpoch[active.roomId] = (roomStopEpoch[active.roomId] ?? 0) &+ 1
             let key = Self.attemptKey(deliveryRequestId: active.deliveryRequestId, attempt: active.attempt)
             haltedAttempts.insert(key)
             if active.isPendingRetryApproval {
@@ -888,15 +1020,17 @@ public actor RoomTurnCoordinator {
                 await stopLocalExecution(for: active)
             }
             activeSidecars.removeValue(forKey: active.jobId)?.stop()
-            _ = try? await helper.recordRoomDeliveryUnknown(
-                roomId: active.roomId,
-                deliveryRequestId: active.deliveryRequestId,
-                messageSeq: active.messageSeq,
-                seat: active.seat,
-                attempt: active.attempt,
-                error: reason,
-                haltTurn: false
-            )
+            if active.sentRecorded || active.isPendingRetryApproval {
+                _ = try? await helper.recordRoomDeliveryUnknown(
+                    roomId: active.roomId,
+                    deliveryRequestId: active.deliveryRequestId,
+                    messageSeq: active.messageSeq,
+                    seat: active.seat,
+                    attempt: active.attempt,
+                    error: reason,
+                    haltTurn: false
+                )
+            }
             activeDeliveries.removeValue(forKey: active.roomId)
         }
         await localModelRunner?.cancelAll()
@@ -906,33 +1040,63 @@ public actor RoomTurnCoordinator {
 
     private func schedulePlanLoop(_ plan: EngineHelperRoomDeliveryPlan, isRetry: Bool) {
         let roomId = plan.roomId
+        let startStopEpoch = roomStopEpoch[roomId] ?? 0
+        let localRunId = UUID().uuidString.lowercased()
+        // Synchronously register the queued delivery BEFORE returning from `say`/`retryDelivery`
+        // so an immediate `stopRoom(roomId)` always sees it and never misses the turn.
+        activeDeliveries[roomId] = ActiveDelivery(
+            roomId: plan.roomId,
+            deliveryRequestId: plan.deliveryRequestId,
+            localRunId: localRunId,
+            messageSeq: plan.messageSeq,
+            seat: plan.seat,
+            attempt: plan.attempt,
+            jobId: plan.jobId,
+            transport: plan.fencePlan.transport,
+            isPendingRetryApproval: isRetry && retryApprovalGate != nil,
+            sentRecorded: false
+        )
         let previousTask = roomTasks[roomId]
         let task = Task { [weak self] in
             await previousTask?.value
-            await self?.runPlanLoop(initialPlan: plan, isRetry: isRetry)
+            await self?.runPlanLoop(
+                initialPlan: plan,
+                initialLocalRunId: localRunId,
+                isRetry: isRetry,
+                startStopEpoch: startStopEpoch
+            )
         }
         roomTasks[roomId] = task
     }
 
-    private func runPlanLoop(initialPlan: EngineHelperRoomDeliveryPlan, isRetry: Bool) async {
+    private func runPlanLoop(initialPlan: EngineHelperRoomDeliveryPlan,
+                             initialLocalRunId: String,
+                             isRetry: Bool,
+                             startStopEpoch: UInt64) async {
         var currentPlan: EngineHelperRoomDeliveryPlan? = initialPlan
+        var currentLocalRunId = initialLocalRunId
         var currentIsRetry = isRetry
 
         while let plan = currentPlan {
             let key = Self.attemptKey(deliveryRequestId: plan.deliveryRequestId, attempt: plan.attempt)
-            if haltedAttempts.contains(key) || supersededAttempts.contains(key) {
+            if haltedAttempts.contains(key)
+                || supersededAttempts.contains(key)
+                || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
+                clearActiveIfMatching(plan)
                 break
             }
 
             let active = ActiveDelivery(
                 roomId: plan.roomId,
                 deliveryRequestId: plan.deliveryRequestId,
+                localRunId: currentLocalRunId,
                 messageSeq: plan.messageSeq,
                 seat: plan.seat,
                 attempt: plan.attempt,
                 jobId: plan.jobId,
                 transport: plan.fencePlan.transport,
-                isPendingRetryApproval: currentIsRetry && retryApprovalGate != nil
+                isPendingRetryApproval: currentIsRetry && retryApprovalGate != nil,
+                sentRecorded: false
             )
             activeDeliveries[plan.roomId] = active
 
@@ -942,7 +1106,8 @@ public actor RoomTurnCoordinator {
                 let approved = await gate(plan)
                 if invalidatedRetryApprovals.remove(plan.deliveryRequestId) != nil
                     || haltedAttempts.contains(key)
-                    || supersededAttempts.contains(key) {
+                    || supersededAttempts.contains(key)
+                    || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
                     clearActiveIfMatching(plan)
                     break
                 }
@@ -984,18 +1149,39 @@ public actor RoomTurnCoordinator {
                 clearActiveIfMatching(plan)
                 break
             }
+            if activeDeliveries[plan.roomId]?.deliveryRequestId == plan.deliveryRequestId,
+               activeDeliveries[plan.roomId]?.attempt == plan.attempt {
+                activeDeliveries[plan.roomId]?.sentRecorded = true
+            }
 
-            if haltedAttempts.contains(key) || supersededAttempts.contains(key) {
+            // Close the in-flight `sent` stop race: if Stop arrived while `recordRoomDeliverySent` was
+            // suspended, durably close the newly recorded `"sent"` with `unknown(haltTurn: true)` now!
+            if haltedAttempts.contains(key) || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
+                _ = try? await helper.recordRoomDeliveryUnknown(
+                    roomId: plan.roomId,
+                    deliveryRequestId: plan.deliveryRequestId,
+                    messageSeq: plan.messageSeq,
+                    seat: plan.seat,
+                    attempt: plan.attempt,
+                    error: "stopped-by-owner",
+                    haltTurn: true
+                )
+                clearActiveIfMatching(plan)
+                break
+            }
+            if supersededAttempts.contains(key) {
                 clearActiveIfMatching(plan)
                 break
             }
 
             // 3. Execute seat turn on the authorized transport (`fenced-cli` or `local-ollama`).
-            let outcome = await executePlan(plan)
+            let outcome = await executePlan(plan, localRunId: currentLocalRunId)
 
             // 4. If Stop or an atomic interrupting `say`/`removeMember` already closed this attempt,
             //    do NOT overwrite its terminal status and do NOT advance to `nextDeliveryPlan`.
-            if haltedAttempts.contains(key) || supersededAttempts.contains(key) {
+            if haltedAttempts.contains(key)
+                || supersededAttempts.contains(key)
+                || (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
                 clearActiveIfMatching(plan)
                 break
             }
@@ -1039,8 +1225,14 @@ public actor RoomTurnCoordinator {
                             attempt: plan.attempt
                         )
                         clearActiveIfMatching(plan)
-                        currentPlan = delivered.nextDeliveryPlan
-                        currentIsRetry = false
+                        // Close the in-flight `delivered` stop race: never advance to Seat 2 if Stop arrived!
+                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch || haltedAttempts.contains(key) {
+                            currentPlan = nil
+                        } else {
+                            currentPlan = delivered.nextDeliveryPlan
+                            currentLocalRunId = UUID().uuidString.lowercased()
+                            currentIsRetry = false
+                        }
                     } catch {
                         clearActiveIfMatching(plan)
                         currentPlan = nil
@@ -1087,21 +1279,21 @@ public actor RoomTurnCoordinator {
         case failed(String)
     }
 
-    private func executePlan(_ plan: EngineHelperRoomDeliveryPlan) async -> ExecutionOutcome {
+    private func executePlan(_ plan: EngineHelperRoomDeliveryPlan, localRunId: String) async -> ExecutionOutcome {
         switch plan.fencePlan.transport {
         case .localOllama:
-            return await executeLocalOllama(plan)
+            return await executeLocalOllama(plan, localRunId: localRunId)
         case .fencedCLI:
             return await executeFencedCLI(plan)
         }
     }
 
-    private func executeLocalOllama(_ plan: EngineHelperRoomDeliveryPlan) async -> ExecutionOutcome {
+    private func executeLocalOllama(_ plan: EngineHelperRoomDeliveryPlan, localRunId: String) async -> ExecutionOutcome {
         guard let runner = localModelRunner else {
             return .failed("local-model-unavailable")
         }
         switch await runner.runTurn(
-            runId: plan.deliveryRequestId,
+            runId: localRunId,
             sessionId: plan.roomId,
             requestedModel: plan.model,
             prompt: plan.prompt
@@ -1120,7 +1312,7 @@ public actor RoomTurnCoordinator {
     }
 
     private func executeFencedCLI(_ plan: EngineHelperRoomDeliveryPlan) async -> ExecutionOutcome {
-        guard let launcher = fencedLauncher else {
+        guard let launcher = await fencedLauncherProvider() else {
             return .failed("fenced-launcher-unavailable")
         }
         // 1. Require a verified no-history CLI launch spec for this lane BEFORE touching disk or spawning.
@@ -1203,7 +1395,8 @@ public actor RoomTurnCoordinator {
             allowedExecBinary: plan.fencePlan.denySubprocessExec ? spec.binaryPath : nil,
             unfencedOverride: nil,
             writable: false,
-            stdinData: Data(plan.prompt.utf8)
+            stdinData: Data(plan.prompt.utf8),
+            maxCapturedStdoutBytes: Self.roomWorkerStdoutLimitBytes
         )
 
         do {
@@ -1260,9 +1453,11 @@ public actor RoomTurnCoordinator {
     private func stopLocalExecution(for active: ActiveDelivery) async {
         switch active.transport {
         case .fencedCLI:
-            _ = await fencedLauncher?.cancelJob(jobId: active.jobId)
+            if let launcher = await fencedLauncherProvider() {
+                _ = await launcher.cancelJob(jobId: active.jobId)
+            }
         case .localOllama:
-            await localModelRunner?.cancel(runId: active.deliveryRequestId)
+            await localModelRunner?.cancel(runId: active.localRunId)
         }
     }
 

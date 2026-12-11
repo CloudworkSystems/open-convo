@@ -34,6 +34,7 @@ public actor LocalOllamaRoomDriver {
     private let reservedOutputBytes: Int
     private var activeRuns: [String: LocalChatRun] = [:]
     private var cancelledRunIds: Set<String> = []
+    private var cancelAllEpoch: UInt64 = 0
 
     /// Production initializer: permanently pinned to `OllamaEndpoint.fixed` (`http://127.0.0.1:11434`).
     public init(limits: LocalChatLimits = .contract,
@@ -59,8 +60,9 @@ public actor LocalOllamaRoomDriver {
         activeRuns[runId]?.stop()
     }
 
-    /// Cancels every currently running local Ollama turn.
+    /// Cancels every currently running or pre-stream (`catalog()`/`bind()`) local Ollama turn.
     public func cancelAll() {
+        cancelAllEpoch &+= 1
         for (runId, run) in activeRuns {
             cancelledRunIds.insert(runId)
             run.stop()
@@ -90,12 +92,17 @@ public actor LocalOllamaRoomDriver {
                         sessionId: String,
                         requestedModel: String?,
                         prompt: String) async -> LocalOllamaRoomOutcome {
+        let startEpoch = cancelAllEpoch
         defer {
             activeRuns.removeValue(forKey: runId)
             cancelledRunIds.remove(runId)
         }
 
-        if cancelledRunIds.contains(runId) {
+        func isCancelled() -> Bool {
+            cancelledRunIds.contains(runId) || cancelAllEpoch != startEpoch
+        }
+
+        if isCancelled() {
             return .stopped
         }
 
@@ -114,6 +121,9 @@ public actor LocalOllamaRoomDriver {
 
         // 2. Read `/api/tags` afresh via OllamaCatalog and verify the model is genuinely local.
         let catalog = await client.catalog()
+        if isCancelled() {
+            return .stopped
+        }
         let entries: [LocalModelEntry]
         switch catalog {
         case .ready(let list):
@@ -132,7 +142,7 @@ public actor LocalOllamaRoomDriver {
             return .refused(reason: "local-model-changed")
         }
 
-        if cancelledRunIds.contains(runId) {
+        if isCancelled() {
             return .stopped
         }
 
@@ -147,13 +157,13 @@ public actor LocalOllamaRoomDriver {
             return .refused(reason: reason.rawValue)
         }
 
-        defer {
-            let localClient = self.client
-            Task { _ = await localClient.deleteAlias(alias) }
+        func finishDeletingAlias(_ outcome: LocalOllamaRoomOutcome) async -> LocalOllamaRoomOutcome {
+            _ = await client.deleteAlias(alias)
+            return outcome
         }
 
-        if cancelledRunIds.contains(runId) {
-            return .stopped
+        if isCancelled() {
+            return await finishDeletingAlias(.stopped)
         }
 
         // 4. Enforce prompt budget inside LocalChatCore's 262,144-byte combined budget,
@@ -175,7 +185,7 @@ public actor LocalOllamaRoomDriver {
 
         let run = LocalChatRun.start(request, endpoint: client.endpoint, clock: SystemParticipantClock(), limits: limits)
         activeRuns[runId] = run
-        if cancelledRunIds.contains(runId) {
+        if isCancelled() {
             run.stop()
         }
 
@@ -204,23 +214,23 @@ public actor LocalOllamaRoomDriver {
         }
 
         if exceededRoomCharCap {
-            return .replyTooLong
+            return await finishDeletingAlias(.replyTooLong)
         }
         guard let terminal else {
-            return cancelledRunIds.contains(runId) ? .stopped : .failed(reason: "local-chat-incomplete")
+            return await finishDeletingAlias(isCancelled() ? .stopped : .failed(reason: "local-chat-incomplete"))
         }
         switch terminal.type {
         case .completed:
-            return .replied(collected)
+            return await finishDeletingAlias(.replied(collected))
         case .stopped:
-            return .stopped
+            return await finishDeletingAlias(.stopped)
         case .failed:
             if terminal.reason == "reply-too-long" {
-                return .replyTooLong
+                return await finishDeletingAlias(.replyTooLong)
             }
-            return .failed(reason: terminal.reason ?? "local-chat-failed")
+            return await finishDeletingAlias(.failed(reason: terminal.reason ?? "local-chat-failed"))
         default:
-            return .failed(reason: "local-chat-unexpected-terminal")
+            return await finishDeletingAlias(.failed(reason: "local-chat-unexpected-terminal"))
         }
     }
 

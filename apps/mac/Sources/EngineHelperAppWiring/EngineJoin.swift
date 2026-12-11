@@ -39,6 +39,14 @@ public final class EngineJoin {
         public static let toolHome = "EngineHelperToolHome"
         /// An isolated invented test meeting rooms folder (`--rooms-dir`), absolute; never `~/.tca/*` or `~/.dpi/*`.
         public static let roomsDir = "EngineHelperRoomsDir"
+        /// Optional verified Claude CLI path for fenced room seats in True Convo Test.
+        public static let claudeBinary = "EngineHelperClaudeBinary"
+        /// Optional verified Codex CLI path for fenced room seats in True Convo Test.
+        public static let codexBinary = "EngineHelperCodexBinary"
+        /// Optional strict local mock proxy target host (e.g. `127.0.0.1`) for True Convo Test cloud seats.
+        public static let testProxyTargetHost = "EngineHelperTestProxyTargetHost"
+        /// Optional strict local mock proxy target port for True Convo Test cloud seats.
+        public static let testProxyTargetPort = "EngineHelperTestProxyTargetPort"
         /// Owner trial only: start the helper so it never answers.
         public static let stopAnswering = "EngineHelperStopAnswering"
     }
@@ -49,6 +57,8 @@ public final class EngineJoin {
     public let fenceBridge: EngineHelperConnectionFenceBridge
     /// Startup crash-recovery & 24-hour 30-day APFS snapshot prune lifecycle (Test only).
     public let fenceMaintenance: EngineHelperFenceMaintenance
+    /// Test-only D5 provider host approvals & in-memory per-launch metered spend consent gates.
+    public let roomGates: EngineHelperTestRoomGates
     /// Per-room multi-seat turn coordinator (Test only).
     public let roomCoordinator: RoomTurnCoordinator
     /// Gated WebView lane admitting ONLY the 6 non-authority room operations (Test only; nil in real app).
@@ -68,6 +78,8 @@ public final class EngineJoin {
          supervisorPath: String? = nil,
          workParent: URL? = nil,
          localModelRunner: (any RoomLocalModelDispatching)? = nil,
+         cliPolicy: RoomCLILanePolicy = RoomCLILanePolicy(),
+         strictProxyTargets: [RoomAllowedProxyTarget] = [],
          log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
         self.connection = connection
         self.currentSettings = currentSettings
@@ -82,14 +94,25 @@ public final class EngineJoin {
         )
         fenceMaintenance = maintenance
         fenceBridge = maintenance.helperBridge ?? EngineHelperConnectionFenceBridge(connection: connection)
-        let scratchRoot = (workParent ?? FileManager.default.temporaryDirectory)
-            .appendingPathComponent("room-jobs", isDirectory: true)
+        let baseWork = workParent ?? FileManager.default.temporaryDirectory
+        let gates = EngineHelperTestRoomGates(
+            hostApprovalsFileURL: baseWork.appendingPathComponent("provider-host-approvals.json"),
+            workspaceCenter: NSWorkspace.shared.notificationCenter
+        )
+        self.roomGates = gates
+        let scratchRoot = baseWork.appendingPathComponent("room-jobs", isDirectory: true)
         let coordinator = RoomTurnCoordinator(
             helper: EngineHelperConnectionRoomsBridge(connection: connection),
-            fencedLauncher: nil,
+            fencedLauncherProvider: {
+                await maintenance.makeRoomFencedLauncher(
+                    gates: gates,
+                    workspaceCenter: NSWorkspace.shared.notificationCenter
+                )
+            },
             localModelRunner: localModelRunner,
-            cliPolicy: RoomCLILanePolicy(),
+            cliPolicy: cliPolicy,
             scratchParent: scratchRoot,
+            strictProxyTargets: strictProxyTargets,
             workspaceCenter: NSWorkspace.shared.notificationCenter,
             log: log
         )
@@ -115,6 +138,16 @@ public final class EngineJoin {
     public func setRoomManagerOpener(_ opener: (@MainActor () -> Void)?) {
         onOpenRoomManager = opener
         openManagerBox.set(opener)
+    }
+
+    /// Configures verified no-history CLI lanes for fenced room seats in True Convo Test (PR 4 / trial).
+    public func configureRoomsCLI(policy: RoomCLILanePolicy) async {
+        await roomCoordinator.configureCLI(policy: policy)
+    }
+
+    /// Configures strict allowed loopback proxy targets for proxied room seats in True Convo Test (PR 4 / trial).
+    public func configureRoomsProxyTargets(_ targets: [RoomAllowedProxyTarget]) async {
+        await roomCoordinator.configureStrictProxyTargets(targets)
     }
 
     private func reconcileRoomsIfConfigured() {
@@ -218,12 +251,26 @@ public final class EngineJoin {
         let connection = EngineHelperConnection(currentSettings: readSettings,
                                                 supervisorPath: supervisorPath,
                                                 workParent: parent)
+        let claudeBin = (defaults.string(forKey: SettingsKey.claudeBinary) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let codexBin = (defaults.string(forKey: SettingsKey.codexBinary) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let proxyHost = (defaults.string(forKey: SettingsKey.testProxyTargetHost) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let proxyPort = defaults.integer(forKey: SettingsKey.testProxyTargetPort)
+        let proxyTargets: [RoomAllowedProxyTarget] = (!proxyHost.isEmpty && (1...65535).contains(proxyPort))
+            ? [RoomAllowedProxyTarget(host: proxyHost, port: proxyPort)]
+            : []
+        let cliPolicy = RoomCLILanePolicy.defaultVerified(
+            claudeBinary: claudeBin.isEmpty ? nil : claudeBin,
+            codexBinary: codexBin.isEmpty ? nil : codexBin,
+            providerHostOverride: proxyHost.isEmpty ? nil : proxyHost
+        )
         log("engine.wiring.on", "")
         return EngineJoin(connection: connection,
                           currentSettings: readSettings,
                           supervisorPath: supervisorPath,
                           workParent: parent,
                           localModelRunner: localModelRunner,
+                          cliPolicy: cliPolicy,
+                          strictProxyTargets: proxyTargets,
                           log: log)
     }
 
@@ -249,7 +296,9 @@ public final class EngineJoin {
         let connection = self.connection
         let maintenance = self.fenceMaintenance
         let coordinator = self.roomCoordinator
+        let gates = self.roomGates
         Task.detached {
+            gates.stopEndSignals()
             await coordinator.stopSleepObserver()
             await coordinator.tearDownAllWorkers(reason: "app-quit")
             await maintenance.stopMaintenance()
@@ -314,11 +363,35 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
         do {
             switch request.operation {
             case .list:
-                let domain = request.payload["domain"]?.stringValue
-                let cursor = request.payload["cursor"]?.stringValue
-                let limit = request.payload["limit"]?.safeIntegerValue
+                let allowedKeys: Set<String> = ["domain", "parent", "cursor", "limit"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                var domain: String? = nil
+                if let raw = request.payload["domain"] {
+                    guard let s = raw.stringValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    domain = s
+                }
+                var parentFilter: String?? = nil
+                if let raw = request.payload["parent"] {
+                    switch raw {
+                    case .null: parentFilter = .some(nil)
+                    case .string(let s): parentFilter = .some(s)
+                    default: return .refused(.malformedEnvelope, echo: request.echo)
+                    }
+                }
+                var cursor: String? = nil
+                if let raw = request.payload["cursor"] {
+                    guard let s = raw.stringValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    cursor = s
+                }
+                var limit: Int? = nil
+                if let raw = request.payload["limit"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    limit = n
+                }
                 let reply = try await connection.runRooms {
-                    try await $0.listRooms(domain: domain, parent: nil, cursor: cursor, limit: limit)
+                    try await $0.listRooms(domain: domain, parent: parentFilter, cursor: cursor, limit: limit)
                 }
                 let roomsJSON: [JSONValue] = reply.rooms.map { room in
                     var obj: [String: JSONValue] = [
@@ -344,17 +417,33 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 return .ok(request.echo, fields)
 
             case .get:
+                let allowedKeys: Set<String> = ["roomId", "afterSeq", "limit"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
                 guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty else {
                     return .refused(.malformedEnvelope, echo: request.echo)
                 }
-                let afterSeq = request.payload["afterSeq"]?.safeIntegerValue
-                let limit = request.payload["limit"]?.safeIntegerValue
+                var afterSeq: Int? = nil
+                if let raw = request.payload["afterSeq"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    afterSeq = n
+                }
+                var limit: Int? = nil
+                if let raw = request.payload["limit"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    limit = n
+                }
                 let reply = try await connection.runRooms {
                     try await $0.getRoom(roomId: roomId, afterSeq: afterSeq, limit: limit)
                 }
                 return .ok(request.echo, Self.encodeRoomGet(reply))
 
             case .say:
+                let allowedKeys: Set<String> = ["roomId", "body", "expectedRevision"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
                 guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty,
                       let body = request.payload["body"]?.stringValue,
                       let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
@@ -364,13 +453,22 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 var fields: [String: JSONValue] = [
                     "roomRevision": .number(Double(reply.roomRevision)),
                     "message": Self.encodeRoomMessage(reply.message),
+                    "unavailable": .array(reply.unavailable.map(JSONValue.string)),
+                    "unrouted": .bool(reply.unrouted),
                 ]
+                if let halted = reply.halted {
+                    fields["halted"] = .array(halted.map(JSONValue.string))
+                }
                 if let nextSeat = reply.nextDeliveryPlan?.seat {
                     fields["nextSeat"] = .string(nextSeat)
                 }
                 return .ok(request.echo, fields)
 
             case .stop:
+                let allowedKeys: Set<String> = ["roomId"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
                 guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty else {
                     return .refused(.malformedEnvelope, echo: request.echo)
                 }
@@ -378,6 +476,10 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 return .ok(request.echo, ["stopped": .bool(stopped)])
 
             case .deliveryRetry:
+                let allowedKeys: Set<String> = ["roomId", "deliveryRequestId", "expectedRevision"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
                 guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty,
                       let deliveryRequestId = request.payload["deliveryRequestId"]?.stringValue, !deliveryRequestId.isEmpty,
                       let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
@@ -395,6 +497,9 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 ])
 
             case .manageOpen:
+                guard request.payload.isEmpty else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
                 let opener = openManagerBox.get()
                 await MainActor.run { opener?() }
                 return .ok(request.echo, ["opened": .bool(opener != nil)])
@@ -457,18 +562,22 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
         return .object(obj)
     }
 
+    private static func encodeRoomMember(_ m: EngineHelperRoomMember) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "name": .string(m.name),
+            "kind": .string(m.kind.rawValue),
+        ]
+        if let lane = m.lane { obj["lane"] = .string(lane) }
+        if let model = m.model { obj["model"] = .string(model) }
+        if let folder = m.folder { obj["folder"] = .string(folder) }
+        if let speaksFor = m.speaksFor { obj["speaksFor"] = .string(speaksFor) }
+        if let generation = m.generation { obj["generation"] = .number(Double(generation)) }
+        if let joinedSeq = m.joinedSeq { obj["joinedSeq"] = .number(Double(joinedSeq)) }
+        return .object(obj)
+    }
+
     private static func encodeRoomGet(_ reply: EngineHelperRoomGetReply) -> [String: JSONValue] {
-        let membersJSON: [JSONValue] = reply.members.map { m in
-            var obj: [String: JSONValue] = [
-                "name": .string(m.name),
-                "kind": .string(m.kind.rawValue),
-            ]
-            if let lane = m.lane { obj["lane"] = .string(lane) }
-            if let model = m.model { obj["model"] = .string(model) }
-            if let folder = m.folder { obj["folder"] = .string(folder) }
-            if let speaksFor = m.speaksFor { obj["speaksFor"] = .string(speaksFor) }
-            return .object(obj)
-        }
+        let membersJSON: [JSONValue] = reply.members.map(Self.encodeRoomMember)
         let pendingJSON: [JSONValue] = reply.pendingDeliveries.map { p in
             .object([
                 "messageSeq": .number(Double(p.messageSeq)),
@@ -486,6 +595,13 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
             if let error = u.error { obj["error"] = .string(error) }
             return .object(obj)
         }
+        let pendingSubthreadsJSON: [JSONValue] = reply.pendingSubthreads.map { s in
+            .object([
+                "roomId": .string(s.roomId),
+                "title": .string(s.title),
+                "by": .string(s.by),
+            ])
+        }
         let eventsJSON: [JSONValue] = reply.events.map { ev in
             var obj: [String: JSONValue] = [
                 "seq": .number(Double(ev.seq)),
@@ -493,19 +609,35 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 "at": .string(ev.at),
                 "type": .string(ev.type),
             ]
-            if let body = ev.body { obj["body"] = .string(body) }
-            if let to = ev.to { obj["to"] = .array(to.map(JSONValue.string)) }
+            if let title = ev.title { obj["title"] = .string(title) }
+            if let agentsMayAddress = ev.agentsMayAddress { obj["agentsMayAddress"] = .bool(agentsMayAddress) }
+            if let turnBudget = ev.turnBudget { obj["turnBudget"] = .number(Double(turnBudget)) }
+            if let member = ev.member { obj["member"] = Self.encodeRoomMember(member) }
+            if let name = ev.name { obj["name"] = .string(name) }
+            if let folder = ev.folder { obj["folder"] = .string(folder) }
+            if let domains = ev.domains { obj["domains"] = .array(domains.map(JSONValue.string)) }
+            if let files = ev.files { obj["files"] = .array(files.map(JSONValue.string)) }
+            if let parent = ev.parent { obj["parent"] = .string(parent) }
             if let from = ev.from {
                 var f: [String: JSONValue] = ["name": .string(from.name), "kind": .string(from.kind.rawValue)]
                 if let lane = from.lane { f["lane"] = .string(lane) }
                 obj["from"] = .object(f)
             }
-            if let reason = ev.reason { obj["reason"] = .string(reason) }
+            if let to = ev.to { obj["to"] = .array(to.map(JSONValue.string)) }
+            if let body = ev.body { obj["body"] = .string(body) }
+            if let replyTo = ev.replyTo { obj["replyTo"] = .number(Double(replyTo)) }
+            if let unavailable = ev.unavailable { obj["unavailable"] = .array(unavailable.map(JSONValue.string)) }
+            if let lead = ev.lead { obj["lead"] = .string(lead) }
+            if let message = ev.message { obj["message"] = .number(Double(message)) }
             if let status = ev.status { obj["status"] = .string(status) }
             if let requestId = ev.requestId { obj["requestId"] = .string(requestId) }
             if let error = ev.error { obj["error"] = .string(error) }
-            if let replyTo = ev.replyTo { obj["replyTo"] = .number(Double(replyTo)) }
-            if let lead = ev.lead { obj["lead"] = .string(lead) }
+            if let reason = ev.reason { obj["reason"] = .string(reason) }
+            if let pending = ev.pending { obj["pending"] = .array(pending.map(JSONValue.string)) }
+            if let child = ev.child { obj["child"] = .string(child) }
+            if let by = ev.by { obj["by"] = .string(by) }
+            if let verdict = ev.verdict { obj["verdict"] = .string(verdict.rawValue) }
+            if let note = ev.note { obj["note"] = .string(note) }
             return .object(obj)
         }
         var fields: [String: JSONValue] = [
@@ -520,12 +652,27 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
             "readFirst": .array(reply.readFirst.map(JSONValue.string)),
             "pendingDeliveries": .array(pendingJSON),
             "unknownDeliveries": .array(unknownJSON),
+            "pendingSubthreads": .array(pendingSubthreadsJSON),
             "events": .array(eventsJSON),
             "truncated": .bool(reply.truncated),
         ]
         if let lead = reply.lead { fields["lead"] = .string(lead) }
         if let folder = reply.folder { fields["folder"] = .string(folder) }
         if let parent = reply.parent { fields["parent"] = .string(parent) }
+        if let origin = reply.origin {
+            fields["origin"] = .object([
+                "parent": .string(origin.parent),
+                "message": .number(Double(origin.message)),
+                "by": .string(origin.by),
+            ])
+        }
+        if let intent = reply.intent {
+            var intentObj: [String: JSONValue] = ["verdict": .string(intent.verdict.rawValue)]
+            if let note = intent.note { intentObj["note"] = .string(note) }
+            fields["intent"] = .object(intentObj)
+        }
+        if let halted = reply.halted { fields["halted"] = .array(halted.map(JSONValue.string)) }
+        if let nextAfterSeq = reply.nextAfterSeq { fields["nextAfterSeq"] = .number(Double(nextAfterSeq)) }
         return fields
     }
 }

@@ -141,6 +141,9 @@ public struct EngineHelperSettings: Equatable, Sendable {
                 otherStores.append(memory.memoryDbPath)
             }
         }
+        if let rooms, !rooms.roomsDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            otherStores.append(rooms.roomsDir)
+        }
         guard let fence,
               fence.refusal(allowRealKeychain: false,
                             home: home,
@@ -269,6 +272,10 @@ public actor EngineHelperConnection {
     private var folder: ParticipantWorkingFolder?
     private var generation = 0
     private var pending: (id: String, continuation: CheckedContinuation<Data, any Error>)?
+    /// Serializes concurrent callers (`onRunning` fence maintenance + rooms resume, WebView reads,
+    /// and coordinator writes) over the single request-at-a-time stdio pipe in FIFO order.
+    private var exchangeBusy = false
+    private var exchangeWaiters: [CheckedContinuation<Void, any Error>] = []
     private var groupCleared = false
     // Lifecycle rules, so start and stop can't interleave whatever the callers do:
     // 1. Starts and stops run one at a time, in order (`lifecycleTail`).
@@ -916,7 +923,38 @@ public actor EngineHelperConnection {
 
     // MARK: Requests
 
+    private func acquireExchangeSlot() async throws {
+        if !exchangeBusy {
+            exchangeBusy = true
+            return
+        }
+        try await withCheckedThrowingContinuation { continuation in
+            exchangeWaiters.append(continuation)
+        }
+    }
+
+    private func releaseExchangeSlot() {
+        if exchangeWaiters.isEmpty {
+            exchangeBusy = false
+        } else {
+            let next = exchangeWaiters.removeFirst()
+            next.resume()
+        }
+    }
+
+    private func failQueuedWaiters(_ error: EngineHelperError) {
+        let queued = exchangeWaiters
+        exchangeWaiters = []
+        if pending == nil { exchangeBusy = false }
+        for waiter in queued {
+            waiter.resume(throwing: error)
+        }
+    }
+
     private func exchangeLine(id: String, line: Data, timeoutOverride: Duration? = nil) async throws -> Data {
+        guard !stopping, process != nil else { throw EngineHelperError.notRunning }
+        try await acquireExchangeSlot()
+        defer { releaseExchangeSlot() }
         guard pending == nil, !stopping, let process else { throw EngineHelperError.notRunning }
         let mine = generation
         let limit = timeoutOverride ?? timeout
@@ -1155,12 +1193,13 @@ public actor EngineHelperConnection {
         if wasLive { Task { await self.endProcess(onlyGeneration: generation) } }
     }
 
-    /// Fails the waiting request, if any, and marks the helper stopped.
+    /// Fails the waiting request and any queued callers, and marks the helper stopped.
     private func fail(_ error: EngineHelperError) {
         if let (_, continuation) = pending {
             pending = nil
             continuation.resume(throwing: error)
         }
+        failQueuedWaiters(error)
         switch status {
         case .running, .starting: status = .stopped
         default: break
@@ -1199,11 +1238,12 @@ public actor EngineHelperConnection {
     private func endProcess(onlyGeneration: Int? = nil) async {
         // A late cleanup for a process already replaced does nothing.
         if let onlyGeneration, onlyGeneration != generation { return }
-        // A request still waiting can't be answered any more.
+        // A request still waiting (and any queued behind it) can't be answered any more.
         if let (_, continuation) = pending {
             pending = nil
             continuation.resume(throwing: EngineHelperError.stopped)
         }
+        failQueuedWaiters(.stopped)
         guard let process else { return }
         process.closeInput()
         process.sendStop()
@@ -1615,5 +1655,52 @@ public actor EngineHelperFenceMaintenance {
         await activeLauncher?.stopSleepObserver()
         await activeLauncher?.handleSystemSleep()
         await scheduler.stop()
+    }
+
+    /// Convenience factory wiring `makeFencedLauncher` with a `EngineHelperTestRoomGates` bundle
+    /// so `EngineHelperAppWiring` can launch fenced room seats without importing `ParticipantProcess`.
+    public func makeRoomFencedLauncher(gates: EngineHelperTestRoomGates,
+                                       workspaceCenter: NotificationCenter) async -> FencedAgentLauncher? {
+        await makeFencedLauncher(
+            hostApprovals: gates.hostApprovals,
+            meteredSpend: gates.meteredSpend,
+            workspaceCenter: workspaceCenter,
+            allowUnfilteredNetwork: false
+        )
+    }
+}
+
+/// Test-only bundle owning the persisted `ProviderHostApprovalStore` (0600 file under `workParent`)
+/// and separate in-memory per-launch `MeteredRouteSpendConfirmationOwner` (revoked on lock/sleep/logout)
+/// so `EngineHelperAppWiring` can configure fenced room seats without linking `ParticipantProcess` directly.
+public final class EngineHelperTestRoomGates: @unchecked Sendable {
+    let hostApprovals: ProviderHostApprovalStore
+    let meteredSpend: MeteredRouteSpendConfirmationOwner
+
+    public init(hostApprovalsFileURL: URL, workspaceCenter: NotificationCenter) {
+        self.hostApprovals = ProviderHostApprovalStore(fileURL: hostApprovalsFileURL)
+        self.meteredSpend = MeteredRouteSpendConfirmationOwner(workspaceCenter: workspaceCenter)
+        self.meteredSpend.startEndSignals()
+    }
+
+    public func stopEndSignals() {
+        meteredSpend.stopEndSignals()
+    }
+
+    public func approveProviderHost(providerId: String, host: String) throws {
+        _ = try hostApprovals.approve(providerId: providerId, host: host)
+    }
+
+    public func isProviderHostApproved(providerId: String, host: String) -> Bool {
+        hostApprovals.isApproved(providerId: providerId, host: host)
+    }
+
+    @discardableResult
+    public func confirmMeteredSpend(providerId: String, chargeableRoute: String) -> Bool {
+        meteredSpend.confirmExplicitly(providerId: providerId, chargeableRoute: chargeableRoute, isAutomaticFallback: false) != nil
+    }
+
+    public func isMeteredSpendConfirmed(providerId: String, chargeableRoute: String) -> Bool {
+        meteredSpend.isConfirmed(providerId: providerId, chargeableRoute: chargeableRoute, isAutomaticFallback: false)
     }
 }
