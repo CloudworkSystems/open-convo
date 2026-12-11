@@ -317,7 +317,9 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     private let stateLock = NSLock()
     private var stopped = false
     private var activeClientFds: Set<Int32> = []
-    private var acceptQueue: DispatchQueue
+    private let acceptQueue: DispatchQueue
+    private let workerQueue: DispatchQueue
+    private var acceptSource: DispatchSourceRead?
     private var _rejectedCount = 0
     private var _forwardedCount = 0
 
@@ -377,9 +379,12 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                 Darwin.getsockname(fd, sa, &addrLen)
             }
         }
+        let currentFlags = fcntl(fd, F_GETFL)
+        _ = fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK)
         self.port = Int(UInt16(bigEndian: actualAddr.sin_port))
         self.listenFd = fd
-        self.acceptQueue = DispatchQueue(label: "room-loopback-proxy-\(self.port)", attributes: .concurrent)
+        self.acceptQueue = DispatchQueue(label: "room-loopback-proxy-accept-\(self.port)")
+        self.workerQueue = DispatchQueue(label: "room-loopback-proxy-work-\(self.port)", attributes: .concurrent)
         startAcceptLoop()
     }
 
@@ -388,51 +393,71 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     }
 
     public func stop() {
-        let fdsToShutdown: [Int32] = stateLock.withLock {
-            if stopped { return [] }
+        let (fdsToShutdown, source): ([Int32], DispatchSourceRead?) = stateLock.withLock {
+            if stopped { return ([], nil) }
             stopped = true
-            return Array(activeClientFds)
+            let s = acceptSource
+            acceptSource = nil
+            return (Array(activeClientFds), s)
         }
-        // Sole-owner FD rule: only shut down the listening socket and active client sockets here so
-        // blocked accept()/read() calls wake up immediately; each socket's owning loop/handler closes its own FD.
-        _ = Darwin.shutdown(listenFd, SHUT_RDWR)
+        // Cancel the DispatchSourceRead so its cancel handler closes `listenFd` on macOS
+        // without relying on `shutdown()` unblocking a blocking `accept()` (which returns ENOTCONN).
+        // For active client sockets, only `shutdown()` here; `handleClient`'s `defer` is the sole closer.
+        source?.cancel()
         for cfd in fdsToShutdown {
             _ = Darwin.shutdown(cfd, SHUT_RDWR)
         }
     }
 
     private func startAcceptLoop() {
-        acceptQueue.async { [weak self] in
-            guard let self else { return }
-            defer { _ = Darwin.close(self.listenFd) }
-            while true {
-                if self.stateLock.withLock({ self.stopped }) { break }
-                var clientAddr = sockaddr_in()
-                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        Darwin.accept(self.listenFd, sa, &clientLen)
-                    }
+        let fd = self.listenFd
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.drainPendingAccepts()
+        }
+        source.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
+        stateLock.withLock {
+            acceptSource = source
+        }
+        source.resume()
+    }
+
+    private func drainPendingAccepts() {
+        while true {
+            if stateLock.withLock({ stopped }) { break }
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(self.listenFd, sa, &clientLen)
                 }
-                if clientFd < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                let shouldRejectPostStop: Bool = self.stateLock.withLock {
-                    if self.stopped { return true }
-                    _ = self.activeClientFds.insert(clientFd)
-                    return false
-                }
-                if shouldRejectPostStop {
-                    _ = Darwin.close(clientFd)
-                    break
-                }
-                _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
-                var noSigPipe: Int32 = 1
-                _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-                self.acceptQueue.async { [weak self] in
-                    self?.handleClient(clientFd)
-                }
+            }
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                // EAGAIN / EWOULDBLOCK: no more pending connections right now.
+                break
+            }
+            let shouldRejectPostStop: Bool = stateLock.withLock {
+                if stopped { return true }
+                _ = activeClientFds.insert(clientFd)
+                return false
+            }
+            if shouldRejectPostStop {
+                _ = Darwin.close(clientFd)
+                break
+            }
+            _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
+            // Ensure client socket is blocking (it inherits O_NONBLOCK from listenFd on some BSDs).
+            let cflags = fcntl(clientFd, F_GETFL)
+            if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFd, F_SETFL, cflags & ~O_NONBLOCK)
+            }
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            workerQueue.async { [weak self] in
+                self?.handleClient(clientFd)
             }
         }
     }
@@ -801,6 +826,7 @@ public actor RoomTurnCoordinator {
         let attempt: Int
         let jobId: String
         let transport: EngineHelperRoomSeatTransport
+        let isRetry: Bool
         var isPendingRetryApproval: Bool
         var sentRecorded: Bool
     }
@@ -988,7 +1014,7 @@ public actor RoomTurnCoordinator {
         // record `unknown(haltTurn: true)` immediately. If `recordRoomDeliverySent` is still in-flight,
         // `runPlanLoop` will observe `haltedAttempts` / `roomStopEpoch` and record `unknown(haltTurn: true)`
         // as soon as `sent` returns `recorded == true`, avoiding any dangling `"sent"` delivery.
-        if active.sentRecorded || active.isPendingRetryApproval {
+        if active.sentRecorded || active.isPendingRetryApproval || active.isRetry {
             _ = try? await helper.recordRoomDeliveryUnknown(
                 roomId: active.roomId,
                 deliveryRequestId: active.deliveryRequestId,
@@ -1020,7 +1046,7 @@ public actor RoomTurnCoordinator {
                 await stopLocalExecution(for: active)
             }
             activeSidecars.removeValue(forKey: active.jobId)?.stop()
-            if active.sentRecorded || active.isPendingRetryApproval {
+            if active.sentRecorded || active.isPendingRetryApproval || active.isRetry {
                 _ = try? await helper.recordRoomDeliveryUnknown(
                     roomId: active.roomId,
                     deliveryRequestId: active.deliveryRequestId,
@@ -1053,6 +1079,7 @@ public actor RoomTurnCoordinator {
             attempt: plan.attempt,
             jobId: plan.jobId,
             transport: plan.fencePlan.transport,
+            isRetry: isRetry,
             isPendingRetryApproval: isRetry && retryApprovalGate != nil,
             sentRecorded: false
         )
@@ -1095,6 +1122,7 @@ public actor RoomTurnCoordinator {
                 attempt: plan.attempt,
                 jobId: plan.jobId,
                 transport: plan.fencePlan.transport,
+                isRetry: currentIsRetry,
                 isPendingRetryApproval: currentIsRetry && retryApprovalGate != nil,
                 sentRecorded: false
             )

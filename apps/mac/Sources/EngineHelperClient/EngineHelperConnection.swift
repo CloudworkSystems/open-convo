@@ -945,7 +945,6 @@ public actor EngineHelperConnection {
     private func failQueuedWaiters(_ error: EngineHelperError) {
         let queued = exchangeWaiters
         exchangeWaiters = []
-        if pending == nil { exchangeBusy = false }
         for waiter in queued {
             waiter.resume(throwing: error)
         }

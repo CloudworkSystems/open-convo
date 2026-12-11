@@ -970,6 +970,12 @@ struct RoomTurnCoordinatorTests {
         let mismatchHost = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: evil.example:80\r\nConnection: close\r\n\r\n")
         #expect(mismatchHost.hasPrefix("HTTP/1.1 400 Bad Request"))
         #expect(proxy.forwardedCount == 1)
+
+        // 4. Stopping the sidecar releases its listening socket & port immediately on macOS!
+        proxy.stop()
+        usleep(50_000)
+        let afterStop = sendRaw("GET http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nConnection: close\r\n\r\n")
+        #expect(afterStop.isEmpty)
     }
 
     // MARK: - Requirement #6: Helper-Restart Ownership vs App Crash & Sleep Teardown
@@ -1196,5 +1202,24 @@ struct RoomTurnCoordinatorTests {
         await coord2.waitForRoomIdle("room-1")
         #expect(stoppedImmediately)
         #expect(await runner2.startedRunIds.isEmpty)
+
+        // 3. Immediate `stopRoom` right after `retryDelivery` (with nil retryApprovalGate) MUST close `retry-pending`!
+        let helper3 = FakeRoomsHelper()
+        let retryPlan = Self.makeDeliveryPlan(
+            seat: "local", lane: "ollama", model: "llama3.2:latest",
+            deliveryRequestId: realStyleDeliveryId, attempt: 2,
+            transport: .localOllama, tool: .none
+        )
+        await helper3.setRetryHandler { _, _, _ in
+            EngineHelperRoomDeliveryRetryReply(roomRevision: 9, nextDeliveryPlan: retryPlan)
+        }
+        let runner3 = ControlledLocalRunner(immediateOutcome: .replied("Should not run"))
+        let coord3 = RoomTurnCoordinator(helper: helper3, localModelRunner: runner3, scratchParent: root)
+        _ = try await coord3.retryDelivery(roomId: "room-1", deliveryRequestId: realStyleDeliveryId, expectedRevision: 8)
+        #expect(await coord3.stopRoom("room-1"))
+        await coord3.waitForRoomIdle("room-1")
+        #expect(await runner3.startedRunIds.isEmpty)
+        let calls3 = await helper3.recordCalls
+        #expect(calls3.contains { $0.status == "unknown" && $0.deliveryRequestId == realStyleDeliveryId && $0.attempt == 2 && $0.haltTurn == true })
     }
 }
