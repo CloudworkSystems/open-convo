@@ -118,6 +118,45 @@ test('Cloudwork Atlas mounts Sigma v4 WebGL2 graph with readable dark/light labe
     await expect(atlas).toHaveAttribute('data-atlas-label-color', /^#f7f2ee$/i);
     await expect(atlas).toHaveAttribute('data-atlas-backdrop-color', /^#2b2320$/i);
 
+    // N1, N2, F1, F2 rendered-pixel verification on the live dark WebGL2 stage:
+    // confirms normal node sizing (background > 85%), readable light labels, solid grey wiki links,
+    // dashed red broken links, and the violet too-long marker all actually draw to pixels.
+    await page.waitForTimeout(250);
+    const stagePngBase64 = (await atlas.locator('.atlas-sigma-container').screenshot()).toString('base64');
+    const pixelStats = await page.evaluate(async (base64) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${base64}`;
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const { data } = ctx.getImageData(0, 0, img.width, img.height);
+      const total = img.width * img.height;
+      let darkBg = 0;
+      let lightLabels = 0;
+      let solidLinks = 0;
+      let redBroken = 0;
+      let violetLong = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        if (r < 45 && g < 40 && b < 40) darkBg += 1;
+        else if (r > 205 && g > 200 && b > 195) lightLabels += 1;
+        else if (r > 115 && r < 185 && g > 120 && g < 195 && b > 130 && b < 205 && Math.abs(r - g) < 20 && Math.abs(g - b) < 25) solidLinks += 1;
+        else if (r > 175 && g < 115 && b < 105) redBroken += 1;
+        else if (r > 120 && r < 190 && g > 85 && g < 145 && b > 165) violetLong += 1;
+      }
+      return { total, darkBgRatio: darkBg / total, lightLabels, solidLinks, redBroken, violetLong };
+    }, stagePngBase64);
+    assert.ok(pixelStats.darkBgRatio > 0.85, `Expected normal-sized nodes (dark background ratio > 0.85), got ${pixelStats.darkBgRatio.toFixed(3)}`);
+    assert.ok(pixelStats.lightLabels > 150, `Expected readable light labels in dark theme, got ${pixelStats.lightLabels} pixels`);
+    assert.ok(pixelStats.solidLinks > 150, `Expected solid wiki link pixels, got ${pixelStats.solidLinks} pixels`);
+    assert.ok(pixelStats.redBroken > 50, `Expected broken link / missing-target crimson pixels, got ${pixelStats.redBroken} pixels`);
+    assert.ok(pixelStats.violetLong > 30, `Expected too-long violet marker pixels, got ${pixelStats.violetLong} pixels`);
+
     await page.emulateMedia({ colorScheme: 'light' });
     await expect(atlas).toHaveAttribute('data-atlas-theme', 'light');
     await expect(atlas).toHaveAttribute('data-atlas-label-color', /^#17110e$/i);
@@ -156,11 +195,21 @@ test('Cloudwork Atlas mounts Sigma v4 WebGL2 graph with readable dark/light labe
     await expect(atlas).toHaveAttribute('data-atlas-selected-node', 'wiki-note:garden/plan.md');
     await expect(atlas.getByText('Repairable → garden/seeds.md', { exact: true })).toBeVisible();
 
-    // Context-menu Open on a Desk folder navigates cleanly without mutating saved records.
+    // Context-menu keyboard navigation (ArrowDown + Escape restores focus) and Open on a Desk folder.
     await atlas.getByRole('button', { name: /^Desk \(/ }).click();
     const folderRow = atlas.locator('[data-atlas-node-id^="domain:"]').first();
+    const folderSelect = folderRow.locator('button.atlas-list-select');
     await folderRow.click({ button: 'right' });
     const menu = page.getByRole('menu', { name: /^Atlas actions for / });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Open', exact: true })).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(menu.getByRole('menuitem', { name: 'Inspect details', exact: true })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(folderSelect).toBeFocused();
+
+    await folderRow.click({ button: 'right' });
     await expect(menu).toBeVisible();
     await menu.getByRole('menuitem', { name: 'Open', exact: true }).click();
     await expect(page.locator('.nexus-atlas')).toHaveCount(0);

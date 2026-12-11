@@ -35,6 +35,7 @@ interface GraphNodeAttrs {
 
 interface GraphEdgeAttrs {
   color: string;
+  plainColor: string;
   size: number;
   dashSize: number;
   gapSize: number;
@@ -169,18 +170,18 @@ function nodeSize(node: AtlasSceneNode): number {
 
 function edgeStyle(edge: AtlasSceneEdge): GraphEdgeAttrs {
   if (edge.status === 'broken' || edge.kind === 'broken-link') {
-    return { color: '#d95d50', size: 2, dashSize: 8, gapSize: 5 };
+    return { color: '#d95d50', plainColor: 'rgba(0, 0, 0, 0)', size: 2.2, dashSize: 8, gapSize: 5 };
   }
   if (edge.status === 'proposed' || edge.kind === 'proposed-edge') {
-    return { color: '#9c72c7', size: 1.8, dashSize: 6, gapSize: 4 };
+    return { color: '#9c72c7', plainColor: 'rgba(0, 0, 0, 0)', size: 1.8, dashSize: 6, gapSize: 4 };
   }
   if (edge.kind === 'status-edge') {
-    return { color: '#d46a2e', size: 2.2, dashSize: 10_000, gapSize: 0 };
+    return { color: '#d46a2e', plainColor: '#d46a2e', size: 2.2, dashSize: 0, gapSize: 0 };
   }
   if (edge.kind === 'side-chat-of') {
-    return { color: '#2f948b', size: 1.6, dashSize: 5, gapSize: 4 };
+    return { color: '#2f948b', plainColor: 'rgba(0, 0, 0, 0)', size: 1.8, dashSize: 5, gapSize: 4 };
   }
-  return { color: '#9aa3ad', size: 1.5, dashSize: 10_000, gapSize: 0 };
+  return { color: '#9aa3ad', plainColor: '#9aa3ad', size: 1.6, dashSize: 0, gapSize: 0 };
 }
 
 function buildGraphFromScene(nodes: readonly AtlasSceneNode[], edges: readonly AtlasSceneEdge[]): Graph<GraphNodeAttrs, GraphEdgeAttrs> {
@@ -267,6 +268,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
   const rootRef = useRef<HTMLElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuReturnFocusRef = useRef<HTMLElement | null>(null);
   const sigmaRef = useRef<Sigma<GraphNodeAttrs, GraphEdgeAttrs> | null>(null);
   const graphRef = useRef<Graph<GraphNodeAttrs, GraphEdgeAttrs> | null>(null);
   const hoveredRef = useRef<string | null>(null);
@@ -343,14 +345,27 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     [selectedNode, visibleEdges],
   );
 
+  const closeContextMenu = useCallback((restoreFocus = true) => {
+    setContextMenu(null);
+    if (!restoreFocus) return;
+    const target = menuReturnFocusRef.current;
+    menuReturnFocusRef.current = null;
+    const focusTarget = target && target.isConnected ? target : stageRef.current;
+    if (focusTarget) {
+      queueMicrotask(() => focusTarget.focus({ preventScroll: true }));
+    }
+  }, []);
+
   const openRecord = useCallback((node: AtlasSceneNode) => {
+    menuReturnFocusRef.current = null;
     setContextMenu(null);
     if (node.kind === 'domain') onDomainRef.current(node.recordId);
     else if (node.kind === 'session') onSessionRef.current(node.recordId);
   }, []);
 
-  const openNodeContextMenu = useCallback((nodeId: string, clientX: number, clientY: number) => {
+  const openNodeContextMenu = useCallback((nodeId: string, clientX: number, clientY: number, returnFocus?: HTMLElement | null) => {
     const pos = clampMenuPosition(clientX, clientY);
+    menuReturnFocusRef.current = returnFocus ?? (document.activeElement instanceof HTMLElement ? document.activeElement : stageRef.current);
     setSelectedId(nodeId);
     setContextMenu({ nodeId, x: pos.x, y: pos.y });
   }, []);
@@ -401,21 +416,21 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
   // Dismiss context menu on outside pointerdown, Escape, or window blur.
   useEffect(() => {
     if (!contextMenu) return;
-    const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('button');
+    const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('button[role="menuitem"]');
     firstItem?.focus();
 
     const onPointerDown = (event: PointerEvent) => {
       if (menuRef.current && event.target instanceof Node && !menuRef.current.contains(event.target)) {
-        setContextMenu(null);
+        closeContextMenu(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        setContextMenu(null);
+        closeContextMenu(true);
       }
     };
-    const onBlur = () => setContextMenu(null);
+    const onBlur = () => closeContextMenu(false);
 
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -425,7 +440,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('blur', onBlur);
     };
-  }, [contextMenu]);
+  }, [contextMenu, closeContextMenu]);
 
   // Mount Sigma once per scene/mode (filtering updates visibility via reducers without rebuilding the graph or resetting camera).
   useEffect(() => {
@@ -479,37 +494,46 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
         themeColorsRef.current = initialTheme;
         setThemeColors(initialTheme);
 
-        instance = new SigmaCtor<GraphNodeAttrs, GraphEdgeAttrs>(graph, stageRef.current, {
-          primitives: {
-            nodes: {
-              shapes: [
-                rendering.sdfCircle(),
-                rendering.sdfSquare(),
-                rendering.sdfDiamond(),
-                rendering.sdfTriangle(),
-              ],
-              variables: {},
-              layers: [rendering.layerFill()],
-              label: {},
-              backdrop: {},
-              labelAttachments: {},
-            },
-            edges: {
-              paths: [rendering.pathLine(), rendering.pathLoop()],
-              extremities: [],
-              variables: {},
-              layers: [
-                rendering.layerDashed({
-                  dashSize: { attribute: 'dashSize', default: 10_000, mode: 'pixels' },
-                  gapSize: { attribute: 'gapSize', default: 0, mode: 'pixels' },
-                }),
-              ],
-              defaultHead: 'none',
-              defaultTail: 'none',
-              label: {},
-            },
-            depthLayers: ['edges', 'topEdges', 'nodes', 'topNodes'],
+        const primitives = {
+          nodes: {
+            shapes: [
+              rendering.sdfCircle(),
+              rendering.sdfSquare(),
+              rendering.sdfDiamond(),
+              rendering.sdfTriangle(),
+            ],
+            variables: {},
+            layers: [rendering.layerFill()],
+            label: {},
+            backdrop: {},
+            labelAttachments: {},
           },
+          edges: {
+            paths: [rendering.pathLine(), rendering.pathLoop()],
+            extremities: [],
+            variables: {
+              plainColor: { type: 'color' as const, default: 'rgba(0, 0, 0, 0)' },
+              dashSize: { type: 'number' as const, default: 0 },
+              gapSize: { type: 'number' as const, default: 0 },
+            },
+            layers: [
+              rendering.layerPlain({
+                color: { attribute: 'plainColor', default: 'rgba(0, 0, 0, 0)' },
+              }),
+              rendering.layerDashed({
+                dashSize: { attribute: 'dashSize', default: 0, mode: 'pixels' as const },
+                gapSize: { attribute: 'gapSize', default: 0, mode: 'pixels' as const },
+              }),
+            ],
+            defaultHead: 'none',
+            defaultTail: 'none',
+            label: {},
+          },
+          depthLayers: ['edges', 'topEdges', 'nodes', 'topNodes'] as const,
+        };
+
+        instance = new SigmaCtor(graph, stageRef.current, {
+          primitives,
           styles: {
             nodes: {
               ...DEFAULT_STYLES.nodes,
@@ -521,13 +545,17 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
             edges: {
               ...DEFAULT_STYLES.edges,
               labelColor: initialTheme.labelColor,
+              plainColor: { attribute: 'plainColor', defaultValue: 'rgba(0, 0, 0, 0)' },
+              dashSize: { attribute: 'dashSize', defaultValue: 0 },
+              gapSize: { attribute: 'gapSize', defaultValue: 0 },
             },
           },
           settings: {
+            itemSizesReference: 'screen',
             renderLabels: true,
             labelDensity: 0.9,
             labelRenderedSizeThreshold: 6,
-            stagePadding: 36,
+            stagePadding: 48,
             minCameraRatio: 0.15,
             maxCameraRatio: 4,
             allowInvalidContainer: true,
@@ -645,13 +673,18 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
           },
         });
 
-        // Apply initial visibility and selection states right after mount.
+        // Apply initial visibility and selection states in batch right after mount.
+        const initialHidden: string[] = [];
+        const initialVisible: string[] = [];
         graph.forEachNode((nodeKey) => {
-          instance?.setNodeState(nodeKey, {
-            isHidden: !visibleNodeIdsRef.current.has(nodeKey),
-            isHighlighted: nodeKey === selectedRef.current,
-          });
+          if (visibleNodeIdsRef.current.has(nodeKey)) initialVisible.push(nodeKey);
+          else initialHidden.push(nodeKey);
         });
+        if (initialVisible.length > 0) instance.setNodesState(initialVisible, { isHidden: false });
+        if (initialHidden.length > 0) instance.setNodesState(initialHidden, { isHidden: true });
+        if (selectedRef.current && graph.hasNode(selectedRef.current)) {
+          instance.setNodeState(selectedRef.current, { isHighlighted: true });
+        }
         prevHighlightedRef.current = selectedRef.current;
 
         instance.on('enterNode', ({ node }) => {
@@ -685,7 +718,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
           const rect = stageRef.current?.getBoundingClientRect();
           const clientX = typeof mouseEvent.clientX === 'number' ? mouseEvent.clientX : (rect?.left ?? 0) + event.x;
           const clientY = typeof mouseEvent.clientY === 'number' ? mouseEvent.clientY : (rect?.top ?? 0) + event.y;
-          openNodeContextMenu(node, clientX, clientY);
+          openNodeContextMenu(node, clientX, clientY, stageRef.current);
         });
         instance.on('clickStage', () => {
           setContextMenu(null);
@@ -729,7 +762,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     };
   }, [showFallback, scene, retryCount, openRecord, openNodeContextMenu]);
 
-  // Update node visibility in-place when search or filter pills change (no rebuild or camera jump).
+  // Update node visibility in-place in batch when search or filter pills change (no rebuild or camera jump).
   useEffect(() => {
     const instance = sigmaRef.current;
     const graph = graphRef.current;
@@ -737,9 +770,14 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     if (hoveredRef.current && !visibleNodeIds.has(hoveredRef.current)) {
       hoveredRef.current = null;
     }
+    const hiddenKeys: string[] = [];
+    const visibleKeys: string[] = [];
     graph.forEachNode((nodeKey) => {
-      instance.setNodeState(nodeKey, { isHidden: !visibleNodeIds.has(nodeKey) });
+      if (visibleNodeIds.has(nodeKey)) visibleKeys.push(nodeKey);
+      else hiddenKeys.push(nodeKey);
     });
+    if (visibleKeys.length > 0) instance.setNodesState(visibleKeys, { isHidden: false });
+    if (hiddenKeys.length > 0) instance.setNodesState(hiddenKeys, { isHidden: true });
     instance.refresh({ skipIndexation: true });
   }, [visibleNodeIds, graphReady]);
 
@@ -777,6 +815,30 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
     } else if (event.key === 'Escape') {
       if (contextMenu) setContextMenu(null);
       else setSelectedId(null);
+    }
+  };
+
+  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]') ?? []);
+    if (items.length === 0) return;
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(index + 1) % items.length]?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === 'Tab') {
+      closeContextMenu(false);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeContextMenu(true);
     }
   };
 
@@ -903,7 +965,8 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
                         data-atlas-node-id={node.id}
                         onContextMenu={(event) => {
                           event.preventDefault();
-                          openNodeContextMenu(node.id, event.clientX, event.clientY);
+                          const selectButton = event.currentTarget.querySelector<HTMLButtonElement>('button.atlas-list-select');
+                          openNodeContextMenu(node.id, event.clientX, event.clientY, selectButton);
                         }}
                       >
                         <button
@@ -1071,6 +1134,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
           role="menu"
           aria-label={`Atlas actions for ${contextMenuNode.label}`}
           style={{ left: contextMenu.x, top: contextMenu.y }}
+          onKeyDown={handleMenuKeyDown}
         >
           {(contextMenuNode.kind === 'domain' || contextMenuNode.kind === 'session') && (
             <button
@@ -1086,7 +1150,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
             role="menuitem"
             onClick={() => {
               setSelectedId(contextMenuNode.id);
-              setContextMenu(null);
+              closeContextMenu(true);
             }}
           >
             Inspect details
@@ -1097,7 +1161,7 @@ export default function SigmaAtlas({ state, onDomain, onSession }: SigmaAtlasPro
               role="menuitem"
               onClick={() => {
                 resetCamera();
-                setContextMenu(null);
+                closeContextMenu(true);
               }}
             >
               Fit graph
