@@ -41,6 +41,7 @@ async function fixture(init) {
   const page = await context.newPage(); const errors = []; page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(origin); await page.getByRole('button', { name: 'CLOUDWORK NEXUS', exact: true }).click(); await page.getByRole('button', { name: 'Cloudwork Canvas', exact: true }).click();
   await expect(page.locator('.canvas-save-status')).not.toContainText('Loading');
+  await expect(page.locator('.canvas-map .react-flow')).toHaveCount(1);
   const item = page.locator('.canvas-item').first(); return { context, page, item, button: item.locator('button.canvas-node'), errors };
 }
 async function saved(page) { await expect(page.locator('.canvas-save-status')).toHaveText(/^Canvas layout (?:ready|saved in this browser)$/); }
@@ -49,8 +50,7 @@ async function drag(page, locator, dx, dy, cancel = false) {
   await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + dx, y + dy, { steps: 6 }); if (cancel) await page.keyboard.press('Escape'); await page.mouse.up();
 }
 async function choose(page, button, name, role = 'menuitemradio') { await button.click({ button: 'right' }); await page.getByRole(role, { name, exact: true }).click(); await saved(page); }
-function object(item) { return item.locator('foreignObject[data-record-id]'); }
-async function geometry(item) { return object(item).evaluate((node) => Object.fromEntries(['x', 'y', 'width', 'height'].map((key) => [key, Number(node.getAttribute(key))]))); }
+async function geometry(item) { return item.evaluate((node) => Object.fromEntries(['x', 'y', 'width', 'height'].map((key) => [key, Number(node.getAttribute(`data-${key}`))]))); }
 
 test('Canvas one click selects without leaving the map; double-click, Open and Enter navigate existing folders and sessions', { timeout: 45_000 }, async () => {
   const { context, page, item, button, errors } = await fixture();
@@ -156,16 +156,24 @@ test('rounded square and triangle connectors meet their rendered curves after re
         const connected = await item.evaluate((node) => {
           const outline = node.querySelector('.canvas-node-outline');
           const id = node.getAttribute('data-node-id');
+          const offsetX = Number(node.getAttribute('data-x'));
+          const offsetY = Number(node.getAttribute('data-y'));
           const links = [...document.querySelectorAll('.canvas-links path')].filter((link) => link.getAttribute('data-source') === id);
-          return links.length > 0 && links.every((link) => outline.isPointInStroke(link.getPointAtLength(0)));
+          return links.length > 0 && links.every((link) => {
+            const start = link.getPointAtLength(0);
+            return outline.isPointInStroke(new DOMPoint(start.x - offsetX, start.y - offsetY));
+          });
         });
         assert.equal(connected, true, `${shape} connectors detached from the rounded outline.`);
       }
       const clip = await button.evaluate((element) => element.style.clipPath); assert.match(clip, /canvas-clip-/);
       const titleInside = await item.locator('.canvas-node-title').evaluate((title) => {
-        const node = title.closest('.canvas-item'); const box = title.getBoundingClientRect(); const matrix = node.getScreenCTM().inverse();
+        const node = title.closest('.canvas-item');
+        const outline = node.querySelector('.canvas-node-outline');
+        const box = title.getBoundingClientRect();
+        const matrix = outline.getScreenCTM().inverse();
         return title.scrollHeight <= title.clientHeight && [[box.left + 1, box.top + 1], [box.right - 1, box.top + 1], [box.left + 1, box.bottom - 1], [box.right - 1, box.bottom - 1]]
-          .every(([x, y]) => node.querySelector('.canvas-node-outline').isPointInFill(new DOMPoint(x, y).matrixTransform(matrix)));
+          .every(([x, y]) => outline.isPointInFill(new DOMPoint(x, y).matrixTransform(matrix)));
       });
       assert.equal(titleInside, true, `${shape} clips the visible title.`);
     }
@@ -199,12 +207,14 @@ test('Canvas drag, resizing, shape locks, attached connectors and reload preserv
 test('Canvas pointer zoom, Space panning, fullscreen, Escape cancellation and triangle labels work', { timeout: 30_000 }, async () => {
   const { context, page, item, button, errors } = await fixture();
   try {
-    await saved(page); const viewport = page.getByLabel('Canvas viewport', { exact: true }); const transform = page.locator('.canvas-map > svg > g');
+    await saved(page); const viewport = page.getByLabel('Canvas viewport', { exact: true }); const transform = page.locator('.canvas-map .react-flow__viewport');
     await page.getByRole('button', { name: 'Zoom in', exact: true }).click(); await expect(page.getByLabel('Canvas zoom', { exact: true })).toHaveText('120%');
-    const viewBefore = await transform.getAttribute('transform'); const bounds = await viewport.boundingBox(); await page.mouse.move(bounds.x + bounds.width - 60, bounds.y + 120);
-    await page.keyboard.down('Control'); await page.mouse.wheel(0, -90); await page.keyboard.up('Control'); await expect(transform).not.toHaveAttribute('transform', viewBefore);
-    await viewport.focus(); await page.keyboard.down('Space'); await expect(viewport).toHaveClass(/canvas-hand/); const panBefore = await transform.getAttribute('transform');
-    await page.mouse.down(); await page.mouse.move(bounds.x + bounds.width - 20, bounds.y + 160); await page.mouse.up(); await page.keyboard.up('Space'); assert.notEqual(await transform.getAttribute('transform'), panBefore);
+    const viewBefore = await transform.evaluate((el) => getComputedStyle(el).transform); const bounds = await viewport.boundingBox(); await page.mouse.move(bounds.x + bounds.width - 60, bounds.y + 120);
+    await page.keyboard.down('Control'); await page.mouse.wheel(0, -90); await page.keyboard.up('Control'); await expect.poll(() => transform.evaluate((el) => getComputedStyle(el).transform)).not.toBe(viewBefore);
+    // Ctrl+wheel must use Desk's smooth exponential scale (~144%), never macOS 10x pinch amplification.
+    await expect(page.getByLabel('Canvas zoom', { exact: true })).toHaveText('144%');
+    await viewport.focus(); await page.keyboard.down('Space'); await expect(viewport).toHaveClass(/canvas-hand/); const panBefore = await transform.evaluate((el) => getComputedStyle(el).transform);
+    await page.mouse.down(); await page.mouse.move(bounds.x + bounds.width - 20, bounds.y + 160); await page.mouse.up(); await page.keyboard.up('Space'); assert.notEqual(await transform.evaluate((el) => getComputedStyle(el).transform), panBefore);
     await page.getByRole('button', { name: 'Fit', exact: true }).click(); const initial = await geometry(item); await drag(page, button, 35, 20, true); assert.deepEqual(await geometry(item), initial); await expect(page.locator('[data-preview-refresh-hold="canvas-layout"]')).toHaveCount(0);
     await page.getByRole('button', { name: 'Fullscreen Canvas', exact: true }).click(); await expect(page.locator('.nexus-canvas')).toHaveClass(/canvas-expanded/);
     await page.screenshot({ path: join(screenshots, 'canvas-fullscreen.png') });
@@ -218,7 +228,7 @@ test('Canvas pointer zoom, Space panning, fullscreen, Escape cancellation and tr
     await expect(page.locator('.canvas-expanded')).toHaveCount(1); assert.equal(await page.evaluate(() => document.fullscreenElement), null);
     await page.keyboard.press('Escape'); await expect(page.locator('.canvas-expanded')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Fullscreen Canvas', exact: true })).toBeFocused();
-    await choose(page, button, 'Triangle'); const visible = await item.locator('.canvas-node-title').evaluate((node) => { const title = node.getBoundingClientRect(); const owner = node.closest('foreignObject').getBoundingClientRect(); return title.height > 0 && title.bottom <= owner.bottom && title.top >= owner.top; }); assert.equal(visible, true, 'Triangle name escaped its visible shape.');
+    await choose(page, button, 'Triangle'); const visible = await item.locator('.canvas-node-title').evaluate((node) => { const title = node.getBoundingClientRect(); const owner = node.closest('.canvas-item').getBoundingClientRect(); return title.height > 0 && title.bottom <= owner.bottom && title.top >= owner.top; }); assert.equal(visible, true, 'Triangle name escaped its visible shape.');
     await page.screenshot({ path: join(screenshots, 'canvas-triangle.png') }); assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -379,6 +389,68 @@ test('external native fullscreen exit preserves the open rename editor, typing, 
       await page.keyboard.press('Escape'); await expect(dialog).toHaveCount(0); await expect(opener).toBeFocused();
       assert.equal(await readNativeRecordRaw(page, workspaceKey), before, 'An external fullscreen exit or Cancel changed shared records.');
     }
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('React Flow Canvas renders with zero CSP violations, zero external requests, and honest nodrag node actions', { timeout: 30_000 }, async () => {
+  const externalRequests = [];
+  const { context, page, item, button, errors } = await fixture(async (ctx) => {
+    ctx.on('request', (request) => {
+      const url = request.url();
+      if (!url.startsWith(origin) && !url.startsWith('data:') && !url.startsWith('blob:')) {
+        externalRequests.push(url);
+      }
+    });
+    await ctx.addInitScript(() => {
+      window.__canvasCspViolations = [];
+      document.addEventListener('securitypolicyviolation', (event) => {
+        window.__canvasCspViolations.push({ directive: event.violatedDirective, blocked: event.blockedURI });
+      });
+    });
+  });
+  try {
+    await saved(page);
+    await expect(page.locator('.canvas-map .react-flow__attribution')).toHaveCount(0);
+    // React Flow node wrappers must not create invisible keyboard Tab stops.
+    assert.equal(await page.locator('.react-flow__node[tabindex="0"]').count(), 0);
+    const beforeWorkspace = await readNativeRecordRaw(page, workspaceKey);
+    const beforeCanvas = await readNativeRecordRaw(page, canvasKey);
+
+    // Click with 2px trackpad jitter selects and focuses without nudging or saving.
+    const sessionItem = page.locator('.canvas-item[data-node-id^="session:"]').first();
+    const sessionButton = sessionItem.locator('button.canvas-node');
+    const sessionBefore = await geometry(sessionItem);
+    const sBounds = await sessionButton.boundingBox();
+    assert.ok(sBounds);
+    await page.mouse.move(sBounds.x + sBounds.width / 2, sBounds.y + sBounds.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sBounds.x + sBounds.width / 2 + 2, sBounds.y + sBounds.height / 2 + 1, { steps: 2 });
+    await page.mouse.up();
+    await expect(sessionButton).toHaveAttribute('aria-current', 'true');
+    await expect(sessionButton).toBeFocused();
+    assert.deepEqual(await geometry(sessionItem), sessionBefore);
+    assert.equal(await readNativeRecordRaw(page, canvasKey), beforeCanvas);
+
+    // Selected stacked session card raises above the card below so quick actions are hit-testable.
+    const actionBar = sessionItem.locator('.canvas-node-actions.nodrag.nopan');
+    await expect(actionBar).toBeVisible();
+    const atlasAction = actionBar.locator('button[data-action-id="show-in-atlas"]');
+    await expect(atlasAction).toBeDisabled();
+    await expect(atlasAction).toHaveAttribute('title', 'Planned · not connected');
+    const openAction = actionBar.locator('button[data-action-id="open-in-composer"]');
+    await expect(openAction).toBeEnabled();
+    const actionHit = await openAction.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    });
+    assert.equal(actionHit, true, 'Quick action button was obscured by a stacked card below.');
+    await openAction.click();
+    await expect(page.locator('.nexus-canvas')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Nexus Navigator', exact: true })).toHaveAttribute('aria-current', 'page');
+    assert.equal(await readNativeRecordRaw(page, workspaceKey), beforeWorkspace);
+    assert.deepEqual(await page.evaluate(() => window.__canvasCspViolations), []);
+    assert.deepEqual(externalRequests, []);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

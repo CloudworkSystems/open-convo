@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { FolderIcon } from '../ui/FolderIcon';
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import type { DeskState } from '../domain/types';
 import { useDeskRuntime, type TemporaryCanvas } from '../app/runtime';
-import { canvasConnectorPath, emptyCanvasLayout, nodeAnchor, roundedNodePath, shapeBounds, zoomCanvasView, type CanvasLayoutRecord, type CanvasNodeLayout, type CanvasNodeShape, type CanvasView } from '../domain/canvas-layout';
-import { buildNeutralCanvasScene, type CanvasNodeKind, type CanvasSceneNode } from '../domain/canvas-scene';
+import { emptyCanvasLayout, shapeBounds, zoomCanvasView, type CanvasLayoutRecord, type CanvasNodeLayout, type CanvasNodeShape, type CanvasView } from '../domain/canvas-layout';
+import { buildNeutralCanvasScene, type CanvasNodeKind, type CanvasScene, type CanvasSceneNode } from '../domain/canvas-scene';
+
+const LazyReactFlowCanvas = lazy(() => import('./ReactFlowCanvas'));
 
 interface ViewProps {
   state: DeskState;
@@ -65,12 +66,104 @@ interface CanvasGesture {
   capture: HTMLElement;
   clientX: number;
   clientY: number;
-  kind: 'pan' | 'move' | 'resize';
+  kind: 'pan' | 'resize';
   id?: string;
   initial?: CanvasNodeLayout;
   view: CanvasView;
   moved: boolean;
   previousTemporary?: TemporaryCanvas;
+}
+
+interface ActiveDragSession {
+  id: string;
+  initial: CanvasNodeLayout;
+  moved: boolean;
+  previousTemporary?: TemporaryCanvas;
+}
+
+class CanvasErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  override render() {
+    if (this.state.failed) {
+      return <p className="canvas-empty muted" role="alert">Canvas view could not be loaded. Reload to try again.</p>;
+    }
+    return this.props.children;
+  }
+}
+
+function CanvasStaticPreview({
+  scene,
+  selectedNodeId,
+  onSelectNode,
+  onOpenNode,
+  onOpenMenu,
+  onNodeKey,
+}: {
+  scene: CanvasScene;
+  selectedNodeId: string | null;
+  onSelectNode: (id: string) => void;
+  onOpenNode: (node: CanvasSceneNode) => void;
+  onOpenMenu: (node: CanvasSceneNode, origin: HTMLElement, clientX?: number, clientY?: number) => void;
+  onNodeKey: (event: KeyboardEvent<HTMLElement>, node: CanvasSceneNode) => void;
+}) {
+  return (
+    <div className="canvas-static-preview" role="group" aria-label="Recorded workspace relationships">
+      {scene.nodes.map((node) => {
+        const current = selectedNodeId === node.id;
+        return (
+          <div
+            key={node.id}
+            className={`canvas-item${current ? ' current' : ''}`}
+            data-node-id={node.id}
+            data-record-id={node.recordId}
+            data-node-kind={node.kind}
+            data-shape={node.geometry.shape}
+            data-position-locked={node.geometry.positionLocked}
+            data-shape-locked={node.geometry.shapeLocked}
+          >
+            {node.kind === 'domain' || node.kind === 'session' ? (
+              <button
+                type="button"
+                className={`canvas-node ${node.kind}-node${current ? ' current' : ''}`}
+                aria-label={`Open ${node.kind === 'domain' ? 'folder' : 'session'} ${node.title}`}
+                aria-current={current ? 'true' : undefined}
+                onClick={(event) => {
+                  if (event.detail === 0) onOpenNode(node);
+                  else onSelectNode(node.id);
+                }}
+                onDoubleClick={() => onOpenNode(node)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onOpenMenu(node, event.currentTarget, event.clientX, event.clientY);
+                }}
+                onKeyDown={(event) => onNodeKey(event, node)}
+              >
+                <span className="canvas-node-kind">{nodeLabels[node.kind]}</span>
+                <span className="canvas-node-title">{node.title}</span>
+              </button>
+            ) : (
+              <article
+                className={`canvas-node ${node.kind}-node${current ? ' current' : ''}`}
+                tabIndex={0}
+                aria-label={`${nodeLabels[node.kind]}: ${node.title}`}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onOpenMenu(node, event.currentTarget, event.clientX, event.clientY);
+                }}
+                onKeyDown={(event) => onNodeKey(event, node)}
+              >
+                <span className="canvas-node-kind">{nodeLabels[node.kind]}</span>
+                <span className="canvas-node-title">{node.title}</span>
+              </article>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 /** Reads workspace identities and keeps geometry in the selected runtime. */
@@ -106,9 +199,15 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
   const fullscreenButton = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const gesture = useRef<CanvasGesture | null>(null);
+  const dragSession = useRef<ActiveDragSession | null>(null);
+  const dragCancelled = useRef(false);
   const suppressClick = useRef(false);
   const scene = useMemo(() => buildNeutralCanvasScene(state, layout), [state, layout]);
-  const points = new Map(scene.nodes.map((node) => [node.id, node]));
+  const folderIcons = useMemo(
+    () => new Map(state.goals.map((folder) => [folder.id, folder.icon])),
+    [state.goals],
+  );
+  const points = useMemo(() => new Map(scene.nodes.map((node) => [node.id, node])), [scene.nodes]);
   const menuNode = menu && points.get(menu.id);
 
   useEffect(() => {
@@ -128,10 +227,10 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
         setLayout(visit.temporary.layout); setPending(visit.temporary.pending); setWarning(visit.temporary.warning); readyRef.current = true; setReady(true);
         return;
       }
-      if (warningRef.current || pendingRef.current || gesture.current) return;
+      if (warningRef.current || pendingRef.current || gesture.current || dragSession.current) return;
       const before = epoch.current;
       const loaded = await repository.loadLatest();
-      if (stopped || !runtime.isActive() || before !== epoch.current || pendingRef.current || gesture.current) return;
+      if (stopped || !runtime.isActive() || before !== epoch.current || pendingRef.current || gesture.current || dragSession.current) return;
       layoutRef.current = loaded.layout;
       revision.current = loaded.layout.revision;
       setLayout(loaded.layout);
@@ -156,6 +255,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
       mounted.current = false;
       unsubscribe();
       visit.listeners.delete(temporaryChanged);
+      if (dragSession.current) cancelDragSession();
       if (gesture.current) cancelGesture();
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', visible);
@@ -196,13 +296,13 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
   }, []);
 
   const showLayout = (next: CanvasLayoutRecord) => { layoutRef.current = next; setLayout(next); };
-  const changeNode = (id: string, change: Partial<CanvasNodeLayout>, save = true) => {
+  const changeNode = (id: string, change: Partial<CanvasNodeLayout>, save = true, retainDraft = false) => {
     const node = buildNeutralCanvasScene(state, layoutRef.current).nodes.find((item) => item.id === id);
     if (!node || !readyRef.current || pendingRef.current) return;
     const next = { ...layoutRef.current, nodes: { ...layoutRef.current.nodes, [id]: { ...nodeLayout(node), ...change } } };
     showLayout(next);
     if (save) persist(next);
-    else if (gesture.current?.moved) { visit.retain({ layout: next, warning: warningRef.current, revision: revision.current, pending: 0 }); setEditing(true); }
+    else if (retainDraft || gesture.current?.moved) { visit.retain({ layout: next, warning: warningRef.current, revision: revision.current, pending: 0 }); setEditing(true); }
   };
   const persist = (next: CanvasLayoutRecord) => {
     epoch.current += 1;
@@ -223,7 +323,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
       }
     });
   };
-  const updateView = (next: CanvasView) => { viewRef.current = next; setView(next); };
+  const updateView = useCallback((next: CanvasView) => { viewRef.current = next; setView(next); }, []);
   const zoom = (scale: number, point?: { x: number; y: number }) => {
     const bounds = viewport.current?.getBoundingClientRect();
     const center = point ?? { x: (bounds?.width ?? 800) / 2, y: (bounds?.height ?? 500) / 2 };
@@ -265,6 +365,11 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
     if (node.kind === 'domain') onDomain(node.recordId);
     else if (node.kind === 'session') onSession(node.recordId);
   };
+  const renameNode = (node: CanvasSceneNode, origin: HTMLElement) => {
+    closeMenu(false);
+    if (node.kind === 'domain') onDomainRenameRequest?.(node.recordId, origin);
+    else if (node.kind === 'session') onSessionRenameRequest?.(node.recordId, origin);
+  };
   const begin = (event: ReactPointerEvent<HTMLElement>, kind: CanvasGesture['kind'], node?: CanvasSceneNode) => {
     if (event.button !== 0 || (kind !== 'pan' && (!readyRef.current || !!pendingRef.current))) return;
     if (spaceRef.current) kind = 'pan';
@@ -288,16 +393,21 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
     if (active.kind === 'pan') updateView({ ...active.view, x: active.view.x + dx, y: active.view.y + dy });
     else if (active.id && active.initial) {
       const start = active.initial;
-      if (active.kind === 'move' && start.positionLocked) return;
-      if (active.kind === 'move') changeNode(active.id, { x: bounded(start.x + dx / active.view.scale), y: bounded(start.y + dy / active.view.scale) }, false);
-      else {
-        const rx = dx / active.view.scale;
-        const ry = dy / active.view.scale;
-        const side = Math.abs(rx) >= Math.abs(ry) ? rx : ry;
-        const equal = start.shape === 'square' || start.shape === 'circle';
-        changeNode(active.id, shapeBounds(start.shape, start.width + (equal ? side : rx), start.height + (equal ? side : ry)), false);
-      }
+      const rx = dx / active.view.scale;
+      const ry = dy / active.view.scale;
+      const side = Math.abs(rx) >= Math.abs(ry) ? rx : ry;
+      const equal = start.shape === 'square' || start.shape === 'circle';
+      changeNode(active.id, shapeBounds(start.shape, start.width + (equal ? side : rx), start.height + (equal ? side : ry)), false);
     }
+  };
+  const cancelDragSession = () => {
+    const active = dragSession.current;
+    if (!active) return;
+    dragSession.current = null;
+    dragCancelled.current = true;
+    changeNode(active.id, active.initial, false);
+    setEditing(false);
+    visit.retain(active.previousTemporary);
   };
   const cancelGesture = () => {
     const active = gesture.current;
@@ -317,7 +427,33 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
     gesture.current = null;
     setEditing(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    if (active.moved && active.kind !== 'pan' && !(active.kind === 'move' && active.initial?.positionLocked)) {
+    if (active.moved && active.kind !== 'pan') {
+      persist(layoutRef.current);
+    }
+  };
+  const handleNodeDragStart = (node: CanvasSceneNode) => {
+    if (!readyRef.current || pendingRef.current || node.geometry.positionLocked) return;
+    dragSession.current = { id: node.id, initial: nodeLayout(node), moved: false, previousTemporary: visit.temporary };
+    setMenu(null);
+  };
+  const handleNodeDragMove = (id: string, x: number, y: number): boolean => {
+    const active = dragSession.current;
+    if (dragCancelled.current || !active || active.id !== id) return false;
+    if (!active.moved) {
+      const distancePx = Math.hypot(x - active.initial.x, y - active.initial.y) * viewRef.current.scale;
+      if (distancePx < 4) return false;
+      active.moved = true;
+    }
+    changeNode(id, { x, y }, false, true);
+    return true;
+  };
+  const handleNodeDragStop = (id: string) => {
+    const cancelled = dragCancelled.current;
+    dragCancelled.current = false;
+    const active = dragSession.current;
+    dragSession.current = null;
+    setEditing(false);
+    if (!cancelled && active && active.id === id && active.moved && !active.initial.positionLocked) {
       persist(layoutRef.current);
     }
   };
@@ -346,6 +482,7 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
     }
     if (event.key === 'Escape') {
       if (menu) closeMenu();
+      else if (dragSession.current) cancelDragSession();
       else if (gesture.current) cancelGesture();
       else if (expanded) void toggleFullscreen();
     }
@@ -376,63 +513,48 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
       </button>
     </div>
     <div ref={viewport} className={`canvas-map${spaceHeld ? ' canvas-hand' : ''}`} tabIndex={0} aria-label="Canvas viewport" aria-describedby="canvas-shortcuts"
-      onPointerDown={(event) => { if (event.target === event.currentTarget || (event.target as Element).tagName === 'svg' || spaceRef.current) begin(event, 'pan'); }}
+      onPointerDownCapture={(event) => { if (spaceRef.current && event.button === 0) begin(event, 'pan'); }}
       onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)} onLostPointerCapture={() => { if (gesture.current) cancelGesture(); }}>
-      <svg width="100%" height="100%" role="group" aria-label="Recorded workspace relationships">
-        <g transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}>
-          <g className="canvas-links">{scene.edges.map((edge) => <path key={edge.id} data-source={edge.source} data-target={edge.target} data-link-kind={edge.kind} d={canvasConnectorPath(points.get(edge.source)!.geometry, points.get(edge.target)!.geometry)} />)}</g>
-          {scene.nodes.map((node) => {
-            const geo = node.geometry;
-            const rounded = geo.shape === 'square' || geo.shape === 'triangle';
-            const clipId = `canvas-clip-${node.id.replace(':', '-')}`;
-            const resizeAnchor = nodeAnchor(geo, { x: geo.x + geo.width, y: geo.y + geo.height });
-            const content = <><span className="canvas-node-kind">{node.kind === 'domain' && <FolderIcon name={state.goals.find((folder) => folder.id === node.recordId)?.icon} size={13} />}{nodeLabels[node.kind]}{node.status && <span className="canvas-node-status">{node.status}</span>}{(geo.positionLocked || geo.shapeLocked) && <span className="canvas-lock-indicator" aria-label={`${geo.positionLocked ? 'Position locked' : ''}${geo.positionLocked && geo.shapeLocked ? ', ' : ''}${geo.shapeLocked ? 'Shape locked' : ''}`} role="img"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg></span>}</span><span className="canvas-node-title">{node.title}</span></>;
-            const current = selectedNodeId === node.id;
-            const shared = {
-              className: `canvas-node ${node.kind}-node canvas-shape-${geo.shape}${current ? ' current' : ''}`,
-              style: { clipPath: rounded ? `url(#${clipId})` : undefined,
-                padding: geo.shape === 'triangle' ? `${geo.height * .4}px ${geo.width * .29}px ${geo.height * .08}px` : undefined },
-              title: `${node.title}\n${node.kind === 'domain' || node.kind === 'session' ? 'Click to select; double-click or Enter to open. ' : ''}Right-click for options; arrow keys move`,
-              onContextMenu: (event: MouseEvent<HTMLElement>) => { event.preventDefault(); event.stopPropagation(); openMenu(node, event.currentTarget, event.clientX, event.clientY); },
-              onKeyDown: (event: KeyboardEvent<HTMLElement>) => nodeKey(event, node),
-              onPointerDown: (event: ReactPointerEvent<HTMLElement>) => begin(event, 'move', node),
-              onPointerMove: move,
-              onPointerUp: (event: ReactPointerEvent<HTMLElement>) => end(event),
-              onPointerCancel: (event: ReactPointerEvent<HTMLElement>) => end(event, true),
-            };
-            return <g key={node.id} className={`canvas-item${current ? ' current' : ''}`} data-node-id={node.id} data-shape={geo.shape} data-position-locked={geo.positionLocked} data-shape-locked={geo.shapeLocked}>
-              {rounded && <defs><clipPath id={clipId} clipPathUnits="objectBoundingBox"><path d={roundedNodePath({ ...geo, x: 0, y: 0, width: 1, height: 1 })} /></clipPath></defs>}
-              {geo.shape === 'circle' ? <circle className={`canvas-node-outline ${node.kind}-outline`} cx={geo.x + geo.width / 2} cy={geo.y + geo.height / 2} r={geo.width / 2} />
-                : rounded ? <path className={`canvas-node-outline ${node.kind}-outline`} d={roundedNodePath(geo)} />
-                : <rect className={`canvas-node-outline ${node.kind}-outline`} x={geo.x} y={geo.y} width={geo.width} height={geo.height} />}
-              <foreignObject x={geo.x} y={geo.y} width={geo.width} height={geo.height} data-node-id={node.id} data-record-id={node.recordId} data-node-kind={node.kind}>
-                {node.kind === 'domain' || node.kind === 'session'
-                  ? <button {...shared} type="button" aria-label={`Open ${node.kind === 'domain' ? 'folder' : 'session'} ${node.title}`} aria-current={current ? 'true' : undefined} aria-describedby="canvas-shortcuts" onClick={(event) => {
-                      // A drag's click may be followed by dblclick in the same
-                      // sequence. Keep its suppression until the next press.
-                      if (suppressClick.current && event.detail > 0) return;
-                      if (event.detail === 0) openNode(node);
-                      else setSelectedNodeId(node.id);
-                    }} onDoubleClick={() => { if (!suppressClick.current) openNode(node); }}>{content}</button>
-                  : <article {...shared} tabIndex={0} aria-label={`${nodeLabels[node.kind]}: ${node.title}`}>{content}</article>}
-              </foreignObject>
-              {!geo.shapeLocked && <foreignObject className="canvas-resize-object" x={resizeAnchor.x - 12} y={resizeAnchor.y - 12} width="22" height="22">
-                <button type="button" className="canvas-resize" aria-label={`Resize ${nodeLabels[node.kind].toLowerCase()} ${node.title}`} title="Drag to resize; arrow keys resize" disabled={!ready || !!pending}
-                  onPointerDown={(event) => begin(event, 'resize', node)} onPointerMove={move} onPointerUp={(event) => end(event)} onPointerCancel={(event) => end(event, true)}
-                  onKeyDown={(event) => {
-                    const amount = event.shiftKey ? 32 : 12;
-                    const dw = event.key === 'ArrowRight' ? amount : event.key === 'ArrowLeft' ? -amount : 0;
-                    const dh = event.key === 'ArrowDown' ? amount : event.key === 'ArrowUp' ? -amount : 0;
-                    if (!dw && !dh) return;
-                    event.preventDefault(); event.stopPropagation();
-                    const equal = geo.shape === 'square' || geo.shape === 'circle';
-                    changeNode(node.id, shapeBounds(geo.shape, geo.width + (equal ? dw || dh : dw), geo.height + (equal ? dw || dh : dh)));
-                  }}><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 12 12 4M8 12l4-4" fill="none" stroke="currentColor" strokeWidth="1.5" /></svg></button>
-              </foreignObject>}
-            </g>;
-          })}
-        </g>
-      </svg>
+      <CanvasErrorBoundary>
+        <Suspense fallback={
+          <CanvasStaticPreview
+            scene={scene}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={setSelectedNodeId}
+            onOpenNode={openNode}
+            onOpenMenu={openMenu}
+            onNodeKey={nodeKey}
+          />
+        }>
+          <LazyReactFlowCanvas
+            scene={scene}
+            folderIcons={folderIcons}
+            view={view}
+            onViewChange={updateView}
+            spaceHeld={spaceHeld}
+            ready={ready}
+            pending={pending}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={setSelectedNodeId}
+            onOpenNode={openNode}
+            onRenameNode={renameNode}
+            canRenameDomain={Boolean(onDomainRenameRequest)}
+            canRenameSession={Boolean(onSessionRenameRequest)}
+            onOpenMenu={openMenu}
+            onNodeKey={nodeKey}
+            onChangeNode={(id, change, save) => changeNode(id, change, save)}
+            onDragStart={handleNodeDragStart}
+            onDragMove={handleNodeDragMove}
+            onDragStop={handleNodeDragStop}
+            onBeginResize={(event, node) => begin(event, 'resize', node)}
+            onMoveResize={move}
+            onEndResize={end}
+            onCloseMenu={() => setMenu(null)}
+            suppressClickRef={suppressClick}
+            dragCancelledRef={dragCancelled}
+          />
+        </Suspense>
+      </CanvasErrorBoundary>
       {!scene.nodes.length && <p className="canvas-empty muted">Create a folder or session in Navigator to begin a map.</p>}
     </div>
     <div className="canvas-footer"><span id="canvas-shortcuts">Click to select · Double-click or Enter to open · ⌘ / Ctrl + scroll to zoom · Hold Space and drag to pan · Right-click an item for options</span>{warning && visit.temporary && <button type="button" className="canvas-reload" onClick={() => window.location.reload()}>Reload saved layout</button>}<span className="canvas-save-status" role="status">{warning ?? (editing ? 'Editing Canvas layout…' : pending ? 'Saving Canvas layout…' : ready ? layout.revision > 0 ? runtime.mode === 'native-proof' ? 'Canvas layout kept for this visit' : 'Canvas layout saved in this browser' : 'Canvas layout ready' : 'Loading Canvas layout…')}</span></div>

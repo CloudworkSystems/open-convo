@@ -74,6 +74,12 @@ export default defineConfig(({ command, mode }) => {
         }
         this.emitFile({ type: 'asset', fileName: 'licenses/ISC-lucide.txt', source: readFileSync(new URL('./src/ui/lucide/LICENSE', import.meta.url), 'utf8') });
         this.emitFile({ type: 'asset', fileName: 'licenses/MIT-unicode-emoji-json.txt', source: readFileSync(new URL('./src/content/emoji-LICENSE', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-xyflow.txt', source: readFileSync(new URL('./node_modules/@xyflow/react/LICENSE', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-zustand.txt', source: readFileSync(new URL('./node_modules/zustand/LICENSE', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-classcat.txt', source: readFileSync(new URL('./node_modules/classcat/LICENSE.md', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/ISC-d3.txt', source: readFileSync(new URL('./node_modules/d3-zoom/LICENSE', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/BSD-3-Clause-d3-ease.txt', source: readFileSync(new URL('./node_modules/d3-ease/LICENSE', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-react-compiler-runtime.txt', source: readFileSync(new URL('./node_modules/react/LICENSE', import.meta.url), 'utf8') });
       },
     },
     {
