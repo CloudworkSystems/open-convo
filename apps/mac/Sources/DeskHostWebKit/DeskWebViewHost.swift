@@ -492,14 +492,17 @@ public final class DeskWebViewHost: NSObject {
 
     /// `participantLane` goes with a participant `hostProtocol` and only
     /// with one (`HostMessageHandler` stops on any other pairing).
+    /// `roomsLane` is passed ONLY in True Convo Test when `EngineJoin` is active (nil in the real app).
     public init(hostProtocol: DeskHostProtocol, resolver: AssetResolver, eventSink: WebKitHostEventSink, frame: CGRect = .zero,
-                participantLane: (any ParticipantLane)? = nil) {
+                participantLane: (any ParticipantLane)? = nil,
+                roomsLane: (any DeskRoomsWebViewLane)? = nil) {
         self.hostProtocol = hostProtocol
         self.eventSink = eventSink
         self.participantLane = participantLane
         schemeHandler = DeskAssetSchemeHandler(resolver: resolver)
         messageHandler = HostMessageHandler(hostProtocol: hostProtocol, expectedScheme: resolver.manifest.scheme,
-                                            expectedHost: resolver.manifest.host, participantLane: participantLane)
+                                            expectedHost: resolver.manifest.host, participantLane: participantLane,
+                                            roomsLane: roomsLane)
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()

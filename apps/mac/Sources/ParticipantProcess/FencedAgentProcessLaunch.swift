@@ -967,10 +967,19 @@ public struct FencedAgentRunExit: Equatable, Sendable {
     /// True ONLY when `ParticipantSupervisor` confirmed the entire worker process group
     /// (not merely the leader PID) is empty and reaped.
     public var groupCleared: Bool
+    /// Bounded UTF-8/raw stdout captured from the fenced worker (empty when unused).
+    public var stdout: Data
+    /// True when the worker exceeded the bounded stdout capture limit.
+    public var stdoutLimitReached: Bool
 
-    public init(cleanExit: Bool, groupCleared: Bool) {
+    public init(cleanExit: Bool,
+                groupCleared: Bool,
+                stdout: Data = Data(),
+                stdoutLimitReached: Bool = false) {
         self.cleanExit = cleanExit
         self.groupCleared = groupCleared
+        self.stdout = stdout
+        self.stdoutLimitReached = stdoutLimitReached
     }
 }
 
@@ -1023,6 +1032,8 @@ public final class SupervisedFencedAgentSpawner: FencedAgentSpawning, @unchecked
 }
 
 private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unchecked Sendable {
+    private static let maxCapturedStdoutBytes = 256 * 1024
+
     private let spawned: SpawnedParticipant
     private let lock = NSLock()
     private var discoveredWorkerPgid: pid_t?
@@ -1034,12 +1045,30 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
         self.exitTask = Task { [weak self] in
             var exitStatus: Int32?
             var sawCleared = false
+            var capturedStdout = Data()
+            var stdoutLimitReached = false
             for await event in spawned.events {
                 switch event {
                 case .control(.spawned):
                     if let pgid = Self.discoverWorkerProcessGroup(supervisorPid: spawned.supervisorProcessID) {
                         self?.notifyWorkerProcessGroup(pgid)
                     }
+                case .stdout(let chunk):
+                    if !stdoutLimitReached {
+                        let remaining = Self.maxCapturedStdoutBytes - capturedStdout.count
+                        if chunk.count <= remaining {
+                            capturedStdout.append(chunk)
+                        } else {
+                            if remaining > 0 {
+                                capturedStdout.append(chunk.prefix(remaining))
+                            }
+                            stdoutLimitReached = true
+                            spawned.sendStop()
+                        }
+                    }
+                case .stdoutLimitReached:
+                    stdoutLimitReached = true
+                    spawned.sendStop()
                 case .control(.exit(let status)):
                     exitStatus = status
                 case .control(.cleared):
@@ -1049,7 +1078,12 @@ private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unch
                 }
             }
             let clean = (exitStatus == 0)
-            return FencedAgentRunExit(cleanExit: clean, groupCleared: sawCleared)
+            return FencedAgentRunExit(
+                cleanExit: clean,
+                groupCleared: sawCleared,
+                stdout: capturedStdout,
+                stdoutLimitReached: stdoutLimitReached
+            )
         }
     }
 
@@ -1118,13 +1152,25 @@ public struct FencedAgentRunOutcome: Equatable, Sendable {
     public var snapshotStatus: String
     public var interruptedBySleep: Bool
     public var groupCleared: Bool
+    /// Bounded stdout captured from the worker process.
+    public var stdout: Data
+    /// True when the worker exceeded the bounded stdout capture cap.
+    public var stdoutLimitReached: Bool
 
-    public init(jobId: String, fenced: Bool, snapshotStatus: String, interruptedBySleep: Bool, groupCleared: Bool) {
+    public init(jobId: String,
+                fenced: Bool,
+                snapshotStatus: String,
+                interruptedBySleep: Bool,
+                groupCleared: Bool,
+                stdout: Data = Data(),
+                stdoutLimitReached: Bool = false) {
         self.jobId = jobId
         self.fenced = fenced
         self.snapshotStatus = snapshotStatus
         self.interruptedBySleep = interruptedBySleep
         self.groupCleared = groupCleared
+        self.stdout = stdout
+        self.stdoutLimitReached = stdoutLimitReached
     }
 }
 
@@ -1329,6 +1375,7 @@ public actor FencedAgentLauncher {
     private var lockedWorkDirs: [String: String] = [:] // jobId -> canonicalWorkDir
     private var activeHandles: [String: any FencedAgentRunningHandle] = [:]
     private var sleepInterruptedJobs: Set<String> = []
+    private var cancelledJobs: Set<String> = []
     private var sleepEpoch: UInt64 = 0
     private var sleepObserver: NSObjectProtocol?
 
@@ -1399,6 +1446,17 @@ public actor FencedAgentLauncher {
             recovered.append(jobId)
         }
         return recovered
+    }
+
+    /// Terminates a single active fenced job's process group cleanly (Stop / interrupt / removal)
+    /// and returns `true` when the process group was cleared.
+    @discardableResult
+    public func cancelJob(jobId: String) async -> Bool {
+        cancelledJobs.insert(jobId)
+        guard let handle = activeHandles[jobId] else {
+            return true
+        }
+        return await handle.terminateGroup()
     }
 
     public func isWorkspaceLocked(forJobId jobId: String) -> Bool {
@@ -1494,6 +1552,7 @@ public actor FencedAgentLauncher {
             }
             activeHandles.removeValue(forKey: request.jobId)
             sleepInterruptedJobs.remove(request.jobId)
+            cancelledJobs.remove(request.jobId)
         }
 
         // 6. Consume single-use unfenced override claim (simulated test worker ONLY).
@@ -1670,16 +1729,19 @@ public actor FencedAgentLauncher {
             }
         }
 
-        // Close actor-reentrancy gap: if macOS sleep arrived while `spawner.spawn` was suspended,
-        // terminate the freshly spawned group immediately and mark it sleep-interrupted.
+        // Close actor-reentrancy gap: if macOS sleep or an explicit cancel arrived while
+        // `spawner.spawn` was suspended, terminate the freshly spawned group immediately.
         if sleepEpoch != startSleepEpoch {
             sleepInterruptedJobs.insert(request.jobId)
+            _ = await handle.terminateGroup()
+        } else if cancelledJobs.contains(request.jobId) {
             _ = await handle.terminateGroup()
         }
 
         // 10. Wait for exit & REQUIRE `groupCleared == true` before calling finish or releasing workspace lock (Req #6).
         let exit = await handle.waitForExit()
         let interruptedBySleep = sleepInterruptedJobs.contains(request.jobId)
+        let wasCancelled = cancelledJobs.contains(request.jobId)
 
         guard exit.groupCleared else {
             releaseLockOnExit = false
@@ -1690,8 +1752,8 @@ public actor FencedAgentLauncher {
         }
         processRegistry?.clear(jobId: request.jobId)
 
-        let finalSnapshotStatus = (exit.cleanExit && !interruptedBySleep) ? "completed" : "interrupted"
-        let decisionOutcome = (exit.cleanExit && !interruptedBySleep) ? "done" : "failed"
+        let finalSnapshotStatus = (exit.cleanExit && !interruptedBySleep && !wasCancelled && !exit.stdoutLimitReached) ? "completed" : "interrupted"
+        let decisionOutcome = (exit.cleanExit && !interruptedBySleep && !wasCancelled && !exit.stdoutLimitReached) ? "done" : "failed"
 
         var snapshotFinishError: Error?
         do {
@@ -1711,7 +1773,9 @@ public actor FencedAgentLauncher {
             fenced: spec.fenced,
             snapshotStatus: finalSnapshotStatus,
             interruptedBySleep: interruptedBySleep,
-            groupCleared: true
+            groupCleared: true,
+            stdout: exit.stdout,
+            stdoutLimitReached: exit.stdoutLimitReached
         )
     }
 

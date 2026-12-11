@@ -26,6 +26,8 @@ public enum DeskEngineState: Equatable, Sendable {
     case memorySettingsRefused(DeskEngineMemorySettingsRefusal)
     /// Safety fence settings name real `~/.tca/*`, a symlink/overlap, cloud-synced snapshots, or real Keychain.
     case fenceSettingsRefused(String)
+    /// Meeting room settings are half-configured for Contract v4 or name a disallowed path or key mode.
+    case roomsSettingsRefused(String)
     /// Node or the helper isn't at the path set.
     case notFound(path: String)
     case starting
@@ -59,6 +61,7 @@ public enum DeskEngineStatusWording {
         case .notSet: return "Engine: not started, set a test logbook"
         case .memorySettingsRefused: return "Engine: not started, check test memory settings"
         case .fenceSettingsRefused: return "Engine: not started, check test safety fence settings"
+        case .roomsSettingsRefused: return "Engine: not started, check test meeting room settings"
         case .notFound(let path): return "Engine: not found (tried \(path))"
         case .starting: return "Engine: starting"
         case .running(let version): return "Engine: running (\(version))"
@@ -78,6 +81,8 @@ public enum DeskEngineStatusWording {
             return "\(DeskEngineMemoryWording.settingsRefused(reason)) Update True Convo Test's settings, then press Retry."
         case .fenceSettingsRefused(let reasonText):
             return "\(reasonText) Update True Convo Test's settings, then press Retry."
+        case .roomsSettingsRefused(let reasonText):
+            return "\(reasonText) Update True Convo Test's settings, then press Retry."
         case .notFound: return "Check the Node and engine helper paths in True Convo Test's settings, then press Retry."
         case .versionMismatch: return "Update the engine or this app so both use the same version. Nothing was asked of the engine."
         case .stopped: return "The engine stopped or stopped answering, and it was closed. Press Retry to start it again."
@@ -87,7 +92,7 @@ public enum DeskEngineStatusWording {
     /// Retry is offered only where a new start could help.
     public static func offersRetry(_ state: DeskEngineState) -> Bool {
         switch state {
-        case .notStarted, .notFound, .stopped, .notSet, .memorySettingsRefused, .fenceSettingsRefused, .versionMismatch: return true
+        case .notStarted, .notFound, .stopped, .notSet, .memorySettingsRefused, .fenceSettingsRefused, .roomsSettingsRefused, .versionMismatch: return true
         case .starting, .running: return false
         }
     }

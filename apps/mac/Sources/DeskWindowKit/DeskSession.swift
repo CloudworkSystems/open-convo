@@ -168,6 +168,8 @@ public final class DeskSession {
     /// after (Codex Q21). Nil without a factory, as in the app.
     public private(set) var participantLane: (any DeskParticipantLane)?
     private let makeParticipantLane: (@MainActor () -> any DeskParticipantLane)?
+    /// Optional gated meeting-rooms WebView lane (True Convo Test only; always `nil` in the real app).
+    private let roomsLane: (any DeskRoomsWebViewLane)?
     /// A close under way for a stack attached to the lane: a second close
     /// waits for it rather than letting that stack go under it.
     private var closingStack: (host: DeskWebViewHost, done: Task<Void, Never>)?
@@ -219,10 +221,11 @@ public final class DeskSession {
 
     /// `makeParticipantLane` is called at most once per session (one per
     /// app run); nil, the default and the app's choice, keeps the Desk a v1
-    /// host.
+    /// host. `roomsLane` is nil in the real shipping app (True Convo Test only).
     public init(paths: DeskPaths, bundle: DeskBundleLocation?, info: HostInfo, storage: Storage = .perRunInMemory,
                 recoveryCompanion: (any RecoveryCompanion)? = nil,
-                log: @escaping Log = { _, _ in }, makeParticipantLane: (@MainActor () -> any DeskParticipantLane)? = nil) {
+                log: @escaping Log = { _, _ in }, makeParticipantLane: (@MainActor () -> any DeskParticipantLane)? = nil,
+                roomsLane: (any DeskRoomsWebViewLane)? = nil) {
         self.paths = paths
         self.recoveryCompanion = recoveryCompanion
         self.storage = storage
@@ -230,6 +233,7 @@ public final class DeskSession {
         self.info = info
         self.log = log
         self.makeParticipantLane = makeParticipantLane
+        self.roomsLane = roomsLane
         earlierRunsExisted = !paths.existingRunFolderNames().isEmpty
         state = bundle == nil ? .unavailable(Message.bundleMissing) : .lockedNoStack
     }
@@ -531,7 +535,8 @@ public final class DeskSession {
                 return
             }
             let host = DeskWebViewHost(hostProtocol: hostProtocol, resolver: resolver, eventSink: sink,
-                                       frame: CGRect(x: 0, y: 0, width: 1100, height: 700), participantLane: lane)
+                                       frame: CGRect(x: 0, y: 0, width: 1100, height: 700),
+                                       participantLane: lane, roomsLane: roomsLane)
             wire(host)
             self.store = store
             self.hostProtocol = hostProtocol
@@ -664,6 +669,7 @@ public final class DeskSession {
     /// window hides the page and shows the overlay, before the host's lock
     /// step. A lock while closed means the next reopen asks the owner.
     public func lock(reason: DeskLockReason) async {
+        if let roomsLane { await roomsLane.handleWindowClosed() }
         if let host = beginLock(reason: reason) { await host.lock(laneLockedByCaller: true) }
     }
 
@@ -671,6 +677,7 @@ public final class DeskSession {
     /// happens now, without waiting for the main queue (an alert shown from
     /// a task holds it), and the host's lock step follows in a task.
     public func lockNow(reason: DeskLockReason) {
+        if let roomsLane { Task { await roomsLane.handleWindowClosed() } }
         if let host = beginLock(reason: reason) { Task { await host.lock(laneLockedByCaller: true) } }
     }
 
@@ -714,6 +721,7 @@ public final class DeskSession {
     public func close(quitting: Bool = false) async {
         closeRequests += 1
         if quitting { quitRequested = true }
+        if let roomsLane { await roomsLane.handleWindowClosed() }
         guard let host else { return }
         if let lane = participantLane {
             if let closing = closingStack, closing.host === host {

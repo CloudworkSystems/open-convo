@@ -336,9 +336,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
 
     public func decisionsInbox(afterCursor: String?) async -> Result<DeskDecisionInboxPage, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.decisionsInbox(afterCursor: afterCursor)
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: { try await $0.decisionsInbox(afterCursor: afterCursor) },
+                v4: { try await $0.decisionsInbox(afterCursor: afterCursor) }
+            )
             return DeskDecisionInboxPage(
                 status: Self.storeStatus(res.status),
                 emptyMessage: res.emptyMessage,
@@ -351,9 +352,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
 
     public func decisionsHistory() async -> Result<DeskDecisionHistoryPage, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.decisionsHistory()
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: { try await $0.decisionsHistory() },
+                v4: { try await $0.decisionsHistory() }
+            )
             return DeskDecisionHistoryPage(
                 status: Self.storeStatus(res.status),
                 entries: res.entries.map { entry in
@@ -393,9 +395,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
             deferMode = .withdraw
         }
         return await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode)
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) },
+                v4: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) }
+            )
             return DeskDecisionActionOutcome(
                 decisionId: res.decisionId,
                 decision: res.decision,
@@ -409,9 +412,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
 
     public func listSnapshots(afterCursor: String?) async -> Result<DeskFenceSnapshotListPage, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.listSnapshots(afterCursor: afterCursor)
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: { try await $0.listSnapshots(afterCursor: afterCursor) },
+                v4: { try await $0.listSnapshots(afterCursor: afterCursor) }
+            )
             return DeskFenceSnapshotListPage(
                 status: Self.storeStatus(res.status),
                 emptyMessage: res.emptyMessage,
@@ -439,13 +443,22 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
                                 afterPath: String?,
                                 expectedConflictStateHash: String?) async -> Result<DeskFenceSnapshotInspection, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.inspectSnapshot(
-                    jobId: jobId,
-                    afterPath: afterPath,
-                    expectedConflictStateHash: expectedConflictStateHash
-                )
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: {
+                    try await $0.inspectSnapshot(
+                        jobId: jobId,
+                        afterPath: afterPath,
+                        expectedConflictStateHash: expectedConflictStateHash
+                    )
+                },
+                v4: {
+                    try await $0.inspectSnapshot(
+                        jobId: jobId,
+                        afterPath: afterPath,
+                        expectedConflictStateHash: expectedConflictStateHash
+                    )
+                }
+            )
             return DeskFenceSnapshotInspection(
                 jobId: res.jobId,
                 status: res.status,
@@ -468,13 +481,22 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
                              confirmConflictOverwrite: Bool,
                              expectedConflictStateHash: String?) async -> Result<DeskFenceUndoOutcome, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.undoSnapshot(
-                    jobId: jobId,
-                    confirmConflictOverwrite: confirmConflictOverwrite,
-                    expectedConflictStateHash: expectedConflictStateHash
-                )
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: {
+                    try await $0.undoSnapshot(
+                        jobId: jobId,
+                        confirmConflictOverwrite: confirmConflictOverwrite,
+                        expectedConflictStateHash: expectedConflictStateHash
+                    )
+                },
+                v4: {
+                    try await $0.undoSnapshot(
+                        jobId: jobId,
+                        confirmConflictOverwrite: confirmConflictOverwrite,
+                        expectedConflictStateHash: expectedConflictStateHash
+                    )
+                }
+            )
             return DeskFenceUndoOutcome(
                 jobId: res.jobId,
                 restoredCount: res.restoredCount,
@@ -488,9 +510,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
 
     public func listJobKeys(jobId: String) async -> Result<DeskFenceJobKeysList, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.listJobKeys(jobId: jobId)
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: { try await $0.listJobKeys(jobId: jobId) },
+                v4: { try await $0.listJobKeys(jobId: jobId) }
+            )
             return DeskFenceJobKeysList(
                 jobId: res.jobId,
                 keys: res.keys.map { DeskFenceJobKeySwitch(keyName: $0.keyName, enabled: $0.enabled) }
@@ -500,9 +523,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
 
     public func toggleJobKey(jobId: String, keyName: String, enabled: Bool) async -> Result<DeskFenceJobKeySwitch, DeskDecisionInboxError> {
         await runDecisions { conn in
-            let res = try await conn.runFence { client in
-                try await client.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled)
-            }
+            let res = try await conn.runFenceCumulative(
+                v3: { try await $0.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled) },
+                v4: { try await $0.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled) }
+            )
             return DeskFenceJobKeySwitch(keyName: res.keyName, enabled: res.enabled)
         }
     }
@@ -561,7 +585,7 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         case .refused?: return .couldNotAnswer
         case .notRunning?, .stuck?, .stopped?, .badReply?, nil:
             switch status {
-            case .notSet, .memoryRefused, .fenceRefused:
+            case .notSet, .memoryRefused, .fenceRefused, .roomsRefused:
                 return .notSetUp
             case .versionMismatch(let seen):
                 return .versionMismatch(expected: expectedVersion, seen: seen)
@@ -694,6 +718,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
             return .notSet
         case .fenceRefused(let reason):
             return .fenceSettingsRefused(reason.plainWords)
+        case .roomsRefused(let reason):
+            return .roomsSettingsRefused(reason.plainWords)
         case .notFound(let path): return .notFound(path: path)
         case .starting: return .starting
         case .running(let version): return .running(version: version)
