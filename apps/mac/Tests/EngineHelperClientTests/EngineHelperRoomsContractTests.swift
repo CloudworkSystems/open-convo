@@ -238,9 +238,10 @@ struct EngineHelperRoomsContractTests {
         #expect(firstLocJobId != nil && retryLocJobId != nil && firstLocJobId != retryLocJobId)
     }
 
-    @Test("F10: EngineHelperRoomsClient encodes exact shared-vector request envelopes for every client-callable v4 case")
+    @Test("F10: Shared v4 send requests encode verbatim and EngineHelperRoomsClient matches every client-callable case")
     func clientReplaysAndMatchesSharedVectorRequests() async throws {
         var replayedCount = 0
+        var verbatimSharedCount = 0
         var activeAttemptByDeliveryId: [String: Int] = [:]
         var sawRetryAttemptTwoCarried = false
         for entry in CasesV4.all {
@@ -256,12 +257,23 @@ struct EngineHelperRoomsContractTests {
                 continue
             }
 
+            // 1. Verify EngineHelperCodecV4 reproduces EVERY unchanged shared fixture request verbatim (including all 11 delivery cases).
+            let codecEncoded = try EngineHelperCodecV4.encodeRequestLine(id: reqId, operation: op, payload: payload).get()
+            let codecTrimmed = codecEncoded.last == 0x0A ? Data(codecEncoded.dropLast()) : codecEncoded
+            let codecCanonical = try JSONSerialization.data(
+                withJSONObject: try JSONSerialization.jsonObject(with: codecTrimmed),
+                options: [.sortedKeys]
+            )
+            let fixtureCanonical = try JSONSerialization.data(withJSONObject: sendObj, options: [.sortedKeys])
+            #expect(codecCanonical == fixtureCanonical, "verbatim shared request mismatch for \(name)")
+            verbatimSharedCount += 1
+
+            // 2. Drive the typed EngineHelperRoomsClient end-to-end against every fixture reply.
             let replyBytes = CasesV4.expectData(entry)
             let transport = RecordingV4Transport(replies: [replyBytes])
             let client = EngineHelperRoomsClient(transport: transport, idGenerator: { reqId })
 
-            // Invoke the exact typed client method matching `op` and `payload`.
-            var expectedPayload = payload
+            var expectedDeliveryAttempt: Int?
             do {
                 switch op {
                 case "hello":
@@ -303,8 +315,8 @@ struct EngineHelperRoomsContractTests {
                     let deliveryRequestId = payload["deliveryRequestId"] as! String
                     // Carry the active attempt returned by the helper (including attempt 2 after rooms.delivery.retry).
                     let attempt = (payload["attempt"] as? Int) ?? activeAttemptByDeliveryId[deliveryRequestId] ?? 1
+                    expectedDeliveryAttempt = attempt
                     if attempt == 2 { sawRetryAttemptTwoCarried = true }
-                    expectedPayload["attempt"] = attempt
                     let reply: EngineHelperRoomDeliveryRecordReply
                     switch status {
                     case "sent":
@@ -445,20 +457,25 @@ struct EngineHelperRoomsContractTests {
             }
 
             #expect(transport.recordedRequests.count == 1, "expected 1 wire request for \(name)")
-            var expectedEnvelope: [String: Any] = [
-                "v": 4,
-                "requestId": reqId,
-                "operation": op,
-                "payload": expectedPayload,
-            ]
+            var actualEnvelope = transport.recordedRequests[0].request
+            if let attempt = expectedDeliveryAttempt,
+               var actualPayload = actualEnvelope["payload"] as? [String: Any],
+               payload["attempt"] == nil {
+                // Typed client enforces required `attempt` for retry safety; verify it equals the active attempt
+                // and that every remaining field matches the unchanged shared fixture byte-for-byte.
+                #expect(actualPayload.removeValue(forKey: "attempt") as? Int == attempt, "wrong retry attempt for \(name)")
+                actualEnvelope["payload"] = actualPayload
+            }
+            var expectedEnvelope = sendObj
             if op == "runs.list" && payload["limit"] == nil {
                 expectedEnvelope["payload"] = ["limit": 50]
             }
             let expectedData = try JSONSerialization.data(withJSONObject: expectedEnvelope, options: [.sortedKeys])
-            let actualData = try JSONSerialization.data(withJSONObject: transport.recordedRequests[0].request, options: [.sortedKeys])
+            let actualData = try JSONSerialization.data(withJSONObject: actualEnvelope, options: [.sortedKeys])
             #expect(actualData == expectedData, "wire envelope mismatch for \(name)")
             replayedCount += 1
         }
+        #expect(verbatimSharedCount == 46)
         #expect(replayedCount == 46)
         #expect(sawRetryAttemptTwoCarried)
     }
@@ -916,13 +933,44 @@ struct EngineHelperRoomsContractTests {
             fenceSettings: fenceSettings,
             logbookPath: nil,
             home: fakeHome.path
-        ) == .halfConfiguredV4)
+        ) == .missingLogbookForV4)
+        #expect(EngineHelperRoomsSettingsRefusal.missingLogbookForV4.plainWords.contains("logbook"))
         #expect(valid.validateCumulativeV4Startup(
             memorySettings: memSettings,
             fenceSettings: fenceSettings,
             logbookPath: "   ",
             home: fakeHome.path
-        ) == .halfConfiguredV4)
+        ) == .missingLogbookForV4)
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: nil,
+            fenceSettings: fenceSettings,
+            logbookPath: logbook,
+            home: fakeHome.path
+        ) == .missingMemoryForV4)
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: memSettings,
+            fenceSettings: nil,
+            logbookPath: logbook,
+            home: fakeHome.path
+        ) == .missingFenceForV4)
+
+        // Existing ordinary file configured where a directory store is required (e.g. vaultDir or roomsDir) fails closed.
+        let regularFileAsVault = root.appendingPathComponent("not-a-dir-vault").path
+        FileManager.default.createFile(atPath: regularFileAsVault, contents: Data("oops".utf8))
+        let fileVaultMem = EngineHelperMemorySettings(vaultDir: regularFileAsVault, memoryDbPath: memDb, keysMode: .testKeychain)
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: fileVaultMem,
+            fenceSettings: fenceSettings,
+            logbookPath: logbook,
+            home: fakeHome.path
+        ) == .invalidPath)
+        #expect(EngineHelperRoomsSettings(roomsDir: regularFileAsVault).refusal(home: fakeHome.path) == .invalidPath)
+
+        // Mounted volume roots (e.g. /Volumes/Invented Disk) are broad roots, while project subfolders on external drives are allowed.
+        #expect(EngineHelperRoomsSettings.isBroadRoot("/Volumes", canonicalHome: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.isBroadRoot("/Volumes/Invented Disk", canonicalHome: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.isBroadRoot("/Volumes/Invented Disk/", canonicalHome: fakeHome.path))
+        #expect(!EngineHelperRoomsSettings.isBroadRoot("/Volumes/Invented Disk/my-project", canonicalHome: fakeHome.path))
         #expect(valid.validateCumulativeV4Startup(
             memorySettings: memSettings,
             fenceSettings: fenceSettings,
