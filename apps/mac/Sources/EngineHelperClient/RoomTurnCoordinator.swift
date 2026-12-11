@@ -393,10 +393,20 @@ public enum RoomProxyUploadAuthorization: Equatable, Sendable {
     case denied(reason: String)
 }
 
+/// Completion status recorded when finishing a single-use upload decision claim (F12).
+public enum RoomProxyUploadOutcome: String, Equatable, Sendable {
+    /// Upstream returned an HTTP 2xx status response.
+    case done
+    /// Upstream returned a non-2xx HTTP status (e.g. 401/403/500) or the claim timed out unused.
+    case failed
+    /// Upstream connection dropped or returned an incomplete/unparseable HTTP status.
+    case unknown
+}
+
 /// Single-use upload gatekeeper enforced by `LoopbackRoomProxySidecar` before forwarding any upload (F2).
 public protocol RoomProxyUploadGatekeeping: Sendable {
     func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization
-    func finishUpload(decisionId: String, claimId: String, succeeded: Bool) async
+    func finishUpload(decisionId: String, claimId: String, outcome: RoomProxyUploadOutcome) async
 }
 
 /// Minimal Contract v3/v4 decision-ledger surface required by `EngineHelperRoomUploadGatekeeper`.
@@ -414,24 +424,34 @@ extension EngineHelperConnectionFenceBridge: RoomUploadDecisionBridging {}
 
 /// Concrete Slice 4 single-use upload gatekeeper backed by `engine-helper`'s Decision Inbox ledger
 /// (`decisions.ask(fenceKind: .upload)` -> owner approves -> single-use `decisions.claim` -> `decisions.finish`).
-/// Fails closed (`403 Forbidden`) until an owner-approved single-use `upload` decision exists and is
-/// claimed for this exact `(host, port, method)`. Any second upload requires a fresh approval (F2).
+/// - F1: Keys and verifies exact `(jobId, host, port, method, path)` AND `card.actionTarget` so two
+///   POSTs to different paths on the same host can never consume each other's single-use approval.
+/// - F2: Keeps the requesting turn waiting cooperatively (with `Task.isCancelled` Stop & timeout support)
+///   after posting a pending Decision Inbox card so approving that card completes the original turn
+///   without forcing a new `jobId` retry.
 public actor EngineHelperRoomUploadGatekeeper: RoomProxyUploadGatekeeping {
     private let bridge: any RoomUploadDecisionBridging
-    /// Candidate decision IDs keyed by `jobId|host:port|method` (from prior `decisions.ask` or test/UI registration).
+    private let approvalWaitTimeout: Duration
+    private let approvalPollInterval: Duration
+    /// Candidate decision IDs keyed by `jobId|host:port|method|path` (F1).
     private var decisionIdsByKey: [String: [String]] = [:]
 
-    public init(bridge: any RoomUploadDecisionBridging) {
+    public init(bridge: any RoomUploadDecisionBridging,
+                approvalWaitTimeout: Duration = .seconds(60),
+                approvalPollInterval: Duration = .milliseconds(100)) {
         self.bridge = bridge
+        self.approvalWaitTimeout = approvalWaitTimeout
+        self.approvalPollInterval = approvalPollInterval
     }
 
-    /// Registers an upload decision ID (e.g. just approved in the native Decision Inbox) for claiming.
+    /// Registers an upload decision ID (matching exact host, port, method, and path) for claiming.
     public func registerUploadDecision(decisionId: String,
                                        jobId: String,
                                        host: String,
                                        port: Int,
-                                       method: String) {
-        let key = Self.key(jobId: jobId, host: host, port: port, method: method)
+                                       method: String,
+                                       path: String) {
+        let key = Self.key(jobId: jobId, host: host, port: port, method: method, path: path)
         var list = decisionIdsByKey[key] ?? []
         if !list.contains(decisionId) {
             list.append(decisionId)
@@ -439,45 +459,65 @@ public actor EngineHelperRoomUploadGatekeeper: RoomProxyUploadGatekeeping {
         }
     }
 
+    /// Canonical `actionTarget` format emitted by `CONVO-CORE/tca/bridge/src/helper/decisions.ts`.
+    public static func expectedActionTarget(host: String,
+                                            port: Int,
+                                            method: String,
+                                            path: String,
+                                            jobId: String?) -> String {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = (jobId?.isEmpty == false) ? " [job:\(jobId!)]" : ""
+        return "\(cleanMethod) \(cleanHost):\(port)\(cleanPath)\(suffix)"
+    }
+
+    private static func cardMatchesRequest(_ card: EngineHelperDecisionCard,
+                                           request: RoomProxyUploadRequest,
+                                           method: EngineHelperUploadMethod) -> Bool {
+        guard card.fenceKind == .upload,
+              let target = card.actionTarget, !target.isEmpty else {
+            return false
+        }
+        let exact = expectedActionTarget(
+            host: request.host,
+            port: request.port,
+            method: method.rawValue,
+            path: request.path,
+            jobId: request.jobId.isEmpty ? nil : request.jobId
+        )
+        let withoutJob = expectedActionTarget(
+            host: request.host,
+            port: request.port,
+            method: method.rawValue,
+            path: request.path,
+            jobId: nil
+        )
+        return target == exact || target == withoutJob
+    }
+
     public func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization {
         guard let uploadMethod = EngineHelperUploadMethod(rawValue: request.method.uppercased()) else {
             return .denied(reason: "upload-method-refused")
         }
-        let exactKey = Self.key(jobId: request.jobId, host: request.host, port: request.port, method: uploadMethod.rawValue)
-        let wildcardJobKey = Self.key(jobId: "*", host: request.host, port: request.port, method: uploadMethod.rawValue)
+        let exactKey = Self.key(jobId: request.jobId, host: request.host, port: request.port, method: uploadMethod.rawValue, path: request.path)
+        let wildcardJobKey = Self.key(jobId: "*", host: request.host, port: request.port, method: uploadMethod.rawValue, path: request.path)
         let candidates = (decisionIdsByKey[exactKey] ?? []) + (decisionIdsByKey[wildcardJobKey] ?? [])
 
-        for decisionId in candidates {
-            guard let status = try? await bridge.decisionStatus(decisionId: decisionId) else { continue }
-            let card = status.decision
-            guard card.fenceKind == .upload,
-                  card.state == "approved",
-                  card.claimId == nil,
-                  let digest = card.digest, !digest.isEmpty else {
-                continue
-            }
-            if let claimId = try? await bridge.claimDecision(
-                decisionId: card.decisionId,
-                actionId: card.actionId,
-                digest: digest
-            ) {
-                // Single-use claim consumed: remove from candidate list so a second upload cannot reuse it.
-                decisionIdsByKey[exactKey]?.removeAll { $0 == decisionId }
-                decisionIdsByKey[wildcardJobKey]?.removeAll { $0 == decisionId }
-                return .approved(decisionId: card.decisionId, claimId: claimId)
-            }
+        if let approved = await tryClaimApprovedCandidate(ids: candidates, request: request, method: uploadMethod, exactKey: exactKey, wildcardJobKey: wildcardJobKey) {
+            return approved
         }
 
-        // No approved unclaimed single-use decision exists yet: post one pending card (if none pending)
-        // in the native Decision Inbox and fail closed (`403 Forbidden`).
-        let existingPending = await hasPendingDecision(ids: candidates)
-        if !existingPending {
+        // No approved unclaimed single-use decision exists yet: reuse an existing pending card for this exact
+        // request or post a fresh card in the native Decision Inbox, then wait cooperatively for owner decision (F2).
+        var pendingDecisionId: String? = await findPendingDecision(ids: candidates, request: request, method: uploadMethod)
+        if pendingDecisionId == nil {
             let newDecisionId = "upload-\(UUID().uuidString.lowercased())"
             let newActionId = "act-\(UUID().uuidString.lowercased())"
             if let asked = try? await bridge.askDecision(
                 decisionId: newDecisionId,
                 actionId: newActionId,
-                description: "Allow one \(uploadMethod.rawValue) upload to \(request.host):\(request.port)",
+                description: "Allow one \(uploadMethod.rawValue) upload to \(request.host):\(request.port)\(request.path)",
                 details: .upload(
                     host: request.host,
                     port: request.port,
@@ -489,31 +529,100 @@ public actor EngineHelperRoomUploadGatekeeper: RoomProxyUploadGatekeeping {
                 var list = decisionIdsByKey[exactKey] ?? []
                 list.append(asked.decisionId)
                 decisionIdsByKey[exactKey] = list
+                pendingDecisionId = asked.decisionId
             }
         }
-        return .denied(reason: "upload-approval-required")
+
+        guard let decisionId = pendingDecisionId, approvalWaitTimeout > .zero else {
+            return .denied(reason: "upload-approval-required")
+        }
+
+        // F2: Wait cooperatively for the owner to approve/deny this exact card in the native Decision Inbox
+        // while respecting Stop (`Task.isCancelled`) and bounded timeout!
+        let deadline = ContinuousClock.now.advanced(by: approvalWaitTimeout)
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            if let status = try? await bridge.decisionStatus(decisionId: decisionId) {
+                let card = status.decision
+                if card.state == "approved" {
+                    guard Self.cardMatchesRequest(card, request: request, method: uploadMethod),
+                          card.claimId == nil,
+                          let digest = card.digest, !digest.isEmpty else {
+                        return .denied(reason: "upload-approval-target-mismatch")
+                    }
+                    if Task.isCancelled {
+                        return .denied(reason: "upload-approval-cancelled")
+                    }
+                    if let claimId = try? await bridge.claimDecision(
+                        decisionId: card.decisionId,
+                        actionId: card.actionId,
+                        digest: digest
+                    ) {
+                        decisionIdsByKey[exactKey]?.removeAll { $0 == decisionId }
+                        decisionIdsByKey[wildcardJobKey]?.removeAll { $0 == decisionId }
+                        return .approved(decisionId: card.decisionId, claimId: claimId)
+                    }
+                    return .denied(reason: "upload-claim-failed")
+                }
+                if card.state != "pending" {
+                    decisionIdsByKey[exactKey]?.removeAll { $0 == decisionId }
+                    return .denied(reason: "upload-approval-\(card.state)")
+                }
+            }
+            try? await Task.sleep(for: approvalPollInterval)
+        }
+        return .denied(reason: Task.isCancelled ? "upload-approval-cancelled" : "upload-approval-timeout")
     }
 
-    public func finishUpload(decisionId: String, claimId: String, succeeded: Bool) async {
+    public func finishUpload(decisionId: String, claimId: String, outcome: RoomProxyUploadOutcome) async {
         _ = try? await bridge.finishDecision(
             decisionId: decisionId,
             claimId: claimId,
-            outcome: succeeded ? "done" : "failed"
+            outcome: outcome.rawValue
         )
     }
 
-    private func hasPendingDecision(ids: [String]) async -> Bool {
+    private func tryClaimApprovedCandidate(ids: [String],
+                                           request: RoomProxyUploadRequest,
+                                           method: EngineHelperUploadMethod,
+                                           exactKey: String,
+                                           wildcardJobKey: String) async -> RoomProxyUploadAuthorization? {
         for decisionId in ids {
-            if let status = try? await bridge.decisionStatus(decisionId: decisionId),
-               status.decision.state == "pending" {
-                return true
+            guard let status = try? await bridge.decisionStatus(decisionId: decisionId) else { continue }
+            let card = status.decision
+            guard Self.cardMatchesRequest(card, request: request, method: method),
+                  card.state == "approved",
+                  card.claimId == nil,
+                  let digest = card.digest, !digest.isEmpty else {
+                continue
+            }
+            if let claimId = try? await bridge.claimDecision(
+                decisionId: card.decisionId,
+                actionId: card.actionId,
+                digest: digest
+            ) {
+                decisionIdsByKey[exactKey]?.removeAll { $0 == decisionId }
+                decisionIdsByKey[wildcardJobKey]?.removeAll { $0 == decisionId }
+                return .approved(decisionId: card.decisionId, claimId: claimId)
             }
         }
-        return false
+        return nil
     }
 
-    private static func key(jobId: String, host: String, port: Int, method: String) -> String {
-        "\(jobId)|\(host.lowercased()):\(port)|\(method.uppercased())"
+    private func findPendingDecision(ids: [String],
+                                     request: RoomProxyUploadRequest,
+                                     method: EngineHelperUploadMethod) async -> String? {
+        for decisionId in ids {
+            if let status = try? await bridge.decisionStatus(decisionId: decisionId),
+               status.decision.state == "pending",
+               Self.cardMatchesRequest(status.decision, request: request, method: method) {
+                return decisionId
+            }
+        }
+        return nil
+    }
+
+    private static func key(jobId: String, host: String, port: Int, method: String, path: String) -> String {
+        "\(jobId)|\(host.lowercased()):\(port)|\(method.uppercased())|\(path)"
     }
 }
 
@@ -539,11 +648,13 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
 
     private let jobId: String
     private let uploadGatekeeper: (any RoomProxyUploadGatekeeping)?
+    private let uploadAuthTimeoutSeconds: TimeInterval
     private let listenFd: Int32
     private let stateLock = NSLock()
     private var stopped = false
     private var activeClientFds: Set<Int32> = []
     private var activeUpstreamFds: Set<Int32> = []
+    private var activeAuthTasks: [UUID: Task<Void, Never>] = [:]
     private let acceptQueue: DispatchQueue
     private let workerQueue: DispatchQueue
     private var acceptSource: DispatchSourceRead?
@@ -581,7 +692,8 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     public init(strictAllowedTargets: [RoomAllowedProxyTarget],
                 defaultBrokerTarget: RoomAllowedProxyTarget? = nil,
                 jobId: String = "",
-                uploadGatekeeper: (any RoomProxyUploadGatekeeping)? = nil) throws {
+                uploadGatekeeper: (any RoomProxyUploadGatekeeping)? = nil,
+                uploadAuthTimeoutSeconds: TimeInterval = 65) throws {
         guard !strictAllowedTargets.isEmpty else {
             throw LoopbackRoomProxyError.emptyStrictAllowedTargets
         }
@@ -603,6 +715,7 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         self.defaultBrokerTarget = defaultBrokerTarget
         self.jobId = jobId
         self.uploadGatekeeper = uploadGatekeeper
+        self.uploadAuthTimeoutSeconds = max(0.05, uploadAuthTimeoutSeconds)
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LoopbackRoomProxyError.socketFailed(errno) }
@@ -653,11 +766,13 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
     }
 
     public func stop() {
-        let source: DispatchSourceRead? = stateLock.withLock {
-            if stopped { return nil }
+        let (source, authTasksToCancel): (DispatchSourceRead?, [Task<Void, Never>]) = stateLock.withLock {
+            if stopped { return (nil, []) }
             stopped = true
             let s = acceptSource
             acceptSource = nil
+            let tasks = Array(activeAuthTasks.values)
+            activeAuthTasks.removeAll()
             // Call `shutdown()` on BOTH client and upstream FDs while holding `stateLock`,
             // synchronized with each handler's `defer` which removes the FD under `stateLock`
             // BEFORE `Darwin.close(fd)`. This guarantees zero FD-reuse race (F16).
@@ -667,7 +782,11 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             for ufd in activeUpstreamFds {
                 _ = Darwin.shutdown(ufd, SHUT_RDWR)
             }
-            return s
+            return (s, tasks)
+        }
+        // Cancel any in-flight upload approval waits so Stop/teardown returns immediately (F2 & F11).
+        for task in authTasksToCancel {
+            task.cancel()
         }
         // Cancel the DispatchSourceRead so its cancel handler closes `listenFd` on macOS
         // without relying on `shutdown()` unblocking a blocking `accept()` (which returns ENOTCONN).
@@ -786,7 +905,7 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
                 method: upperMethod,
                 path: parsed.originPath
             )
-            let auth = Self.awaitUploadAuthorization(gatekeeper: gatekeeper, request: uploadReq)
+            let auth = self.awaitUploadAuthorization(gatekeeper: gatekeeper, request: uploadReq)
             switch auth {
             case .approved(let decisionId, let claimId):
                 claimedUpload = (decisionId, claimId)
@@ -797,20 +916,22 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             }
         }
 
-        var upstreamSucceeded = false
+        // F12: Track exact HTTP response outcome (`done` ONLY on 2xx, `failed` on non-2xx, `unknown` on incomplete).
+        var uploadOutcome: RoomProxyUploadOutcome = .failed
         defer {
             if let claimedUpload, let gatekeeper = uploadGatekeeper {
-                let succeeded = upstreamSucceeded
+                let finalOutcome = uploadOutcome
                 Self.awaitUploadFinish(
                     gatekeeper: gatekeeper,
                     decisionId: claimedUpload.decisionId,
                     claimId: claimedUpload.claimId,
-                    succeeded: succeeded
+                    outcome: finalOutcome
                 )
             }
         }
 
         guard let upstreamFd = Self.connectUpstreamLoopback(host: target.host, port: target.port) else {
+            uploadOutcome = .failed
             Self.writeAll(clientFd, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return
         }
@@ -820,6 +941,7 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
             return false
         }
         if stoppedBeforeRegister {
+            uploadOutcome = .failed
             _ = Darwin.close(upstreamFd)
             return
         }
@@ -839,43 +961,134 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         )
         Self.writeAll(upstreamFd, rewritten)
         var buf = [UInt8](repeating: 0, count: 16_384)
-        var receivedAnyBytes = false
+        var statusPrefix = Data()
+        var parsedStatusCode: Int?
+        var readErrored = false
         while true {
             let n = Darwin.read(upstreamFd, &buf, buf.count)
             if n > 0 {
-                receivedAnyBytes = true
-                Self.writeAll(clientFd, Data(buf[0..<n]))
+                let chunk = Data(buf[0..<n])
+                if parsedStatusCode == nil && statusPrefix.count < 1024 {
+                    statusPrefix.append(chunk.prefix(1024 - statusPrefix.count))
+                    parsedStatusCode = Self.parseHTTPResponseStatusCode(statusPrefix)
+                }
+                Self.writeAll(clientFd, chunk)
             } else if n < 0 && errno == EINTR {
                 continue
             } else {
+                if n < 0 { readErrored = true }
                 break
             }
         }
-        upstreamSucceeded = receivedAnyBytes
+        // F12: Only HTTP 2xx with clean read EOF records `.done`; non-2xx HTTP status (401/403/500)
+        // records `.failed`; incomplete/unparseable or interrupted reads record `.unknown`.
+        if let code = parsedStatusCode {
+            if !readErrored && (200..<300).contains(code) {
+                uploadOutcome = .done
+            } else if (200..<300).contains(code) {
+                uploadOutcome = .unknown
+            } else {
+                uploadOutcome = .failed
+            }
+        } else {
+            uploadOutcome = .unknown
+        }
     }
 
-    private static func awaitUploadAuthorization(gatekeeper: any RoomProxyUploadGatekeeping,
-                                                 request: RoomProxyUploadRequest) -> RoomProxyUploadAuthorization {
-        final class Box: @unchecked Sendable {
-            var value: RoomProxyUploadAuthorization = .denied(reason: "upload-gate-timeout")
+    private static func parseHTTPResponseStatusCode(_ data: Data) -> Int? {
+        guard let lineEnd = data.range(of: Data("\r\n".utf8)),
+              let statusLine = String(data: data[..<lineEnd.lowerBound], encoding: .utf8) else {
+            return nil
         }
-        let box = Box()
+        let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2,
+              parts[0].uppercased().hasPrefix("HTTP/"),
+              parts[1].count == 3,
+              let code = Int(parts[1]),
+              (100...599).contains(code) else {
+            return nil
+        }
+        return code
+    }
+
+    /// Synchronized upload authorization wait eliminating timeout data races AND finishing any late
+    /// single-use approval claim as `.failed` if it completes after timeout or proxy stop (F11).
+    private func awaitUploadAuthorization(gatekeeper: any RoomProxyUploadGatekeeping,
+                                          request: RoomProxyUploadRequest) -> RoomProxyUploadAuthorization {
+        final class UploadAuthCoordinator: @unchecked Sendable {
+            enum State {
+                case pending
+                case completed(RoomProxyUploadAuthorization)
+                case timedOutOrStopped
+            }
+            private let lock = NSLock()
+            private var state: State = .pending
+
+            /// Returns `true` if the caller still owns this authorization; `false` if already timed out/stopped.
+            func deliver(_ auth: RoomProxyUploadAuthorization) -> Bool {
+                lock.withLock {
+                    guard case .pending = state else { return false }
+                    state = .completed(auth)
+                    return true
+                }
+            }
+
+            func resolveAfterWait() -> RoomProxyUploadAuthorization {
+                lock.withLock {
+                    switch state {
+                    case .completed(let auth):
+                        return auth
+                    case .pending, .timedOutOrStopped:
+                        state = .timedOutOrStopped
+                        return .denied(reason: "upload-gate-timeout")
+                    }
+                }
+            }
+        }
+
+        let coordinator = UploadAuthCoordinator()
         let sem = DispatchSemaphore(value: 0)
-        Task.detached {
-            box.value = await gatekeeper.authorizeUpload(request)
-            sem.signal()
+        let taskId = UUID()
+        let task = Task.detached { [weak self] in
+            defer {
+                self?.stateLock.withLock { _ = self?.activeAuthTasks.removeValue(forKey: taskId) }
+                sem.signal()
+            }
+            let auth = await gatekeeper.authorizeUpload(request)
+            let accepted = coordinator.deliver(auth)
+            if !accepted, case .approved(let decisionId, let claimId) = auth {
+                // F11: Timeout/stop already denied the proxy request; finish the late claim immediately
+                // so it is never left dangling or unaccounted for in the ledger.
+                await gatekeeper.finishUpload(decisionId: decisionId, claimId: claimId, outcome: .failed)
+            }
         }
-        _ = sem.wait(timeout: .now() + 10)
-        return box.value
+
+        let alreadyStopped: Bool = stateLock.withLock {
+            if stopped { return true }
+            activeAuthTasks[taskId] = task
+            return false
+        }
+        if alreadyStopped {
+            task.cancel()
+            _ = coordinator.resolveAfterWait()
+            return .denied(reason: "proxy-stopped")
+        }
+
+        let waitResult = sem.wait(timeout: .now() + uploadAuthTimeoutSeconds)
+        if waitResult == .timedOut {
+            task.cancel()
+        }
+        stateLock.withLock { _ = activeAuthTasks.removeValue(forKey: taskId) }
+        return coordinator.resolveAfterWait()
     }
 
     private static func awaitUploadFinish(gatekeeper: any RoomProxyUploadGatekeeping,
                                           decisionId: String,
                                           claimId: String,
-                                          succeeded: Bool) {
+                                          outcome: RoomProxyUploadOutcome) {
         let sem = DispatchSemaphore(value: 0)
         Task.detached {
-            await gatekeeper.finishUpload(decisionId: decisionId, claimId: claimId, succeeded: succeeded)
+            await gatekeeper.finishUpload(decisionId: decisionId, claimId: claimId, outcome: outcome)
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 5)
@@ -1162,6 +1375,15 @@ public enum RoomTurnCoordinatorError: Error, Equatable, Sendable {
     case localModelRunnerUnavailable
     case fencedLauncherUnavailable
     case proxySidecarFailed(String)
+    /// F4: Another seat turn is already active in this room; refuse Retry before mutating helper state.
+    case roomTurnBusy(String)
+}
+
+/// Native gate approval request surfaced when a fenced room seat hits an unapproved D5 provider host
+/// or unconfirmed per-launch metered spend route (F3).
+public enum RoomNativeGateRequest: Equatable, Sendable {
+    case providerHost(providerId: String, host: String, jobId: String)
+    case meteredSpend(providerId: String, chargeableRoute: String, jobId: String)
 }
 
 /// Coordinates per-room multi-seat turns across fenced CLI seats and local-only Ollama seats
@@ -1215,15 +1437,30 @@ public actor RoomTurnCoordinator {
         let localRunId: String
         let messageSeq: Int
         let seat: String
+        let planRevision: Int
         let attempt: Int
         let jobId: String
         let transport: EngineHelperRoomSeatTransport
         let isRetry: Bool
         var isPendingRetryApproval: Bool
         var sentRecorded: Bool
-        /// True when a local Stop tore down the worker but saving `unknown(haltTurn: true)` to the
-        /// helper failed; kept in `activeDeliveries` so repeating Stop retries saving the halt (F7).
+        /// True when a local Stop tore down the worker (or prevented launch) and saving `unknown(haltTurn: true)`
+        /// to the helper still needs confirmation; kept in `activeDeliveries` so repeating Stop retries saving it (F6/F7).
         var pendingHaltSave: Bool = false
+    }
+
+    /// Retained completed reply or non-halting failure awaiting helper commit after `rooms-busy` (F7).
+    private struct PendingTerminalCommit {
+        enum Payload {
+            case delivered(body: String)
+            case unknown(error: String, haltTurn: Bool)
+        }
+        let roomId: String
+        let deliveryRequestId: String
+        let messageSeq: Int
+        let seat: String
+        let attempt: Int
+        let payload: Payload
     }
 
     private static let roomWorkerStdoutLimitBytes = 256 * 1024
@@ -1236,12 +1473,15 @@ public actor RoomTurnCoordinator {
     private let scratchParent: URL
     private var strictProxyTargets: [RoomAllowedProxyTarget]
     private var uploadGatekeeper: (any RoomProxyUploadGatekeeping)?
+    private let nativeGateApprovalHandler: (@Sendable (RoomNativeGateRequest) async -> Bool)?
     private let turnTimeout: Duration
     private let retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)?
     private let workspaceCenter: NotificationCenter?
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
 
     private var activeDeliveries: [String: ActiveDelivery] = [:]
+    /// Uncommitted terminal replies/failures retained across transient `rooms-busy` errors (F7).
+    private var pendingTerminalCommits: [String: PendingTerminalCommit] = [:]
     private var roomTasks: [String: Task<Void, Never>] = [:]
     private var roomStopEpoch: [String: UInt64] = [:]
     /// Monotonic lifecycle counter bumped at the start of `tearDownAllWorkers` so any in-flight
@@ -1261,6 +1501,7 @@ public actor RoomTurnCoordinator {
                 scratchParent: URL,
                 strictProxyTargets: [RoomAllowedProxyTarget] = [],
                 uploadGatekeeper: (any RoomProxyUploadGatekeeping)? = nil,
+                nativeGateApprovalHandler: (@Sendable (RoomNativeGateRequest) async -> Bool)? = nil,
                 turnTimeout: Duration = RoomTurnCoordinator.defaultTurnTimeout,
                 retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)? = nil,
                 workspaceCenter: NotificationCenter? = nil,
@@ -1272,6 +1513,7 @@ public actor RoomTurnCoordinator {
         self.scratchParent = scratchParent
         self.strictProxyTargets = strictProxyTargets
         self.uploadGatekeeper = uploadGatekeeper
+        self.nativeGateApprovalHandler = nativeGateApprovalHandler
         self.turnTimeout = turnTimeout
         self.retryApprovalGate = retryApprovalGate
         self.workspaceCenter = workspaceCenter
@@ -1314,12 +1556,55 @@ public actor RoomTurnCoordinator {
     }
 
     /// Returns currently live delivery request IDs owned by this coordinator process
-    /// (independent of `engine-helper`'s PID).
+    /// (independent of `engine-helper`'s PID), including any retained uncommitted terminal replies (F7).
     public func activeDeliveryRequestIds() -> [String] {
-        activeDeliveries.values
+        var ids = Set(activeDeliveries.values
             .filter { $0.sentRecorded && !$0.isPendingRetryApproval }
-            .map(\.deliveryRequestId)
-            .sorted()
+            .map(\.deliveryRequestId))
+        for pending in pendingTerminalCommits.values {
+            ids.insert(pending.deliveryRequestId)
+        }
+        return ids.sorted()
+    }
+
+    public func hasPendingTerminalCommit(in roomId: String) -> Bool {
+        pendingTerminalCommits[roomId] != nil
+    }
+
+    /// Attempts to flush all retained uncommitted terminal replies/failures without re-running workers (F7).
+    @discardableResult
+    public func flushPendingTerminalCommits() async -> Int {
+        var flushed = 0
+        for (roomId, commit) in pendingTerminalCommits {
+            do {
+                switch commit.payload {
+                case .delivered(let body):
+                    _ = try await helper.recordRoomDeliveryDelivered(
+                        roomId: commit.roomId,
+                        deliveryRequestId: commit.deliveryRequestId,
+                        messageSeq: commit.messageSeq,
+                        seat: commit.seat,
+                        body: body,
+                        attempt: commit.attempt
+                    )
+                case .unknown(let errorCode, let haltTurn):
+                    _ = try await helper.recordRoomDeliveryUnknown(
+                        roomId: commit.roomId,
+                        deliveryRequestId: commit.deliveryRequestId,
+                        messageSeq: commit.messageSeq,
+                        seat: commit.seat,
+                        attempt: commit.attempt,
+                        error: errorCode,
+                        haltTurn: haltTurn
+                    )
+                }
+                pendingTerminalCommits.removeValue(forKey: roomId)
+                flushed += 1
+            } catch {
+                // Keep retained for the next flush attempt.
+            }
+        }
+        return flushed
     }
 
     public func activeDelivery(in roomId: String) -> ActiveDeliverySnapshot? {
@@ -1340,12 +1625,17 @@ public actor RoomTurnCoordinator {
     /// - On fresh app startup (`isHelperRestart == false`): passes `nil` so crashed prior-app
     ///   deliveries become `unknown` (preserving any other live process's lease).
     /// - On helper-only restart (`isHelperRestart == true`): passes `activeDeliveryRequestIds()`
-    ///   so supervised workers still running in this process remain active and non-retryable.
+    ///   so supervised workers still running in this process remain active and non-retryable,
+    ///   and flushes any retained uncommitted terminal replies (F7).
     @discardableResult
     public func reconcileOnHelperStart(roomId: String? = nil,
                                        isHelperRestart: Bool = false) async throws -> EngineHelperRoomResumeReply {
         let liveIds: [String]? = isHelperRestart ? activeDeliveryRequestIds() : nil
-        return try await helper.resumeRooms(roomId: roomId, activeDeliveryRequestIds: liveIds)
+        let reply = try await helper.resumeRooms(roomId: roomId, activeDeliveryRequestIds: liveIds)
+        if isHelperRestart {
+            _ = await flushPendingTerminalCommits()
+        }
+        return reply
     }
 
     /// Awaits completion of any in-flight turn loop in `roomId` (primarily for deterministic tests).
@@ -1359,10 +1649,11 @@ public actor RoomTurnCoordinator {
     // MARK: Owner Commands (Atomic Stored-Revision & Cross-Process Safe)
 
     /// Submits an owner message against `expectedRevision` FIRST.
-    /// Only if `engine-helper` returns `outcome: "ok"` (and no teardown occurred meanwhile, F5)
+    /// Only if `engine-helper` returns `outcome: "ok"` (and neither teardown nor Stop occurred meanwhile, F5)
     /// does this coordinator stop a superseded local worker in `roomId` and begin executing `reply.nextDeliveryPlan`.
     public func say(roomId: String, body: String, expectedRevision: Int) async throws -> EngineHelperRoomSayReply {
         let startTeardownEpoch = teardownEpoch
+        let startStopEpoch = roomStopEpoch[roomId] ?? 0
         let reply = try await helper.sayInRoom(roomId: roomId, body: body, expectedRevision: expectedRevision)
         // `outcome: "ok"` confirmed! Stop any local superseded worker in this room before starting the next plan.
         if let existing = activeDeliveries[roomId] {
@@ -1372,38 +1663,90 @@ public actor RoomTurnCoordinator {
             // Window closed / locked / sleep / quit happened while `say` was in flight (F5): do not dispatch.
             return reply
         }
+        if (roomStopEpoch[roomId] ?? 0) != startStopEpoch {
+            // F5: Owner pressed Stop while `say` was awaiting the helper -> durably halt the accepted turn without launching!
+            if let plan = reply.nextDeliveryPlan {
+                _ = await persistDurableHaltForUnstartedPlan(plan)
+            }
+            return reply
+        }
         if let nextPlan = reply.nextDeliveryPlan {
-            schedulePlanLoop(nextPlan, isRetry: false, startTeardownEpoch: startTeardownEpoch)
+            schedulePlanLoop(nextPlan, isRetry: false, startStopEpoch: startStopEpoch, startTeardownEpoch: startTeardownEpoch)
         }
         return reply
     }
 
     /// Removes a seat against `expectedRevision` FIRST.
     /// Only if `engine-helper` returns `outcome: "ok"` does this coordinator stop an active local
-    /// worker belonging to the removed seat (leaving unrelated or stale-revision turns untouched).
+    /// worker belonging to the removed seat (matching the helper's normalized lowercase seat name & roster, F14).
     public func removeMember(roomId: String,
                              expectedRevision: Int,
                              name: String) async throws -> EngineHelperRoomMemberRemoveReply {
         let reply = try await helper.removeRoomMember(roomId: roomId, expectedRevision: expectedRevision, name: name)
-        if let existing = activeDeliveries[roomId], existing.seat == name {
-            await cancelSupersededLocalDelivery(existing)
+        let normalizedTarget = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let existing = activeDeliveries[roomId] {
+            let activeSeatNorm = existing.seat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let stillInRoster = reply.members.contains {
+                $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == activeSeatNorm
+            }
+            if activeSeatNorm == normalizedTarget || !stillInRoster {
+                await cancelSupersededLocalDelivery(existing)
+            }
         }
         return reply
     }
 
     /// Requests an explicit owner retry of an interrupted delivery (`rooms.delivery.retry`).
+    /// F4: Refuses BEFORE mutating helper state if another participant turn is already active in `roomId`.
+    /// F5: Honors both teardown and Stop arriving while awaiting `helper.retryRoomDelivery`.
     public func retryDelivery(roomId: String,
                               deliveryRequestId: String,
                               expectedRevision: Int) async throws -> EngineHelperRoomDeliveryRetryReply {
+        if activeDeliveries[roomId] != nil {
+            throw RoomTurnCoordinatorError.roomTurnBusy(roomId)
+        }
         let startTeardownEpoch = teardownEpoch
+        let startStopEpoch = roomStopEpoch[roomId] ?? 0
         let reply = try await helper.retryRoomDelivery(
             roomId: roomId,
             deliveryRequestId: deliveryRequestId,
             expectedRevision: expectedRevision
         )
-        guard teardownEpoch == startTeardownEpoch else {
-            // Teardown occurred while `retryDelivery` was awaiting the helper (F5): close the newly
-            // accepted `retry-pending` attempt cleanly without dispatching a worker.
+        let stoppedDuringRetry = (roomStopEpoch[roomId] ?? 0) != startStopEpoch
+        let tornDownDuringRetry = teardownEpoch != startTeardownEpoch
+        if stoppedDuringRetry || tornDownDuringRetry {
+            let isOwnerStop = stoppedDuringRetry && !tornDownDuringRetry
+            let plan = reply.nextDeliveryPlan
+            let saved = (try? await helper.recordRoomDeliveryUnknown(
+                roomId: plan.roomId,
+                deliveryRequestId: plan.deliveryRequestId,
+                messageSeq: plan.messageSeq,
+                seat: plan.seat,
+                attempt: plan.attempt,
+                error: isOwnerStop ? "stopped-by-owner" : "interrupted-by-teardown",
+                haltTurn: isOwnerStop
+            ))?.recorded ?? false
+            if isOwnerStop && !saved {
+                activeDeliveries[roomId] = ActiveDelivery(
+                    roomId: plan.roomId,
+                    deliveryRequestId: plan.deliveryRequestId,
+                    localRunId: UUID().uuidString.lowercased(),
+                    messageSeq: plan.messageSeq,
+                    seat: plan.seat,
+                    planRevision: plan.roomRevision,
+                    attempt: plan.attempt,
+                    jobId: plan.jobId,
+                    transport: plan.fencePlan.transport,
+                    isRetry: true,
+                    isPendingRetryApproval: false,
+                    sentRecorded: false,
+                    pendingHaltSave: true
+                )
+            }
+            return reply
+        }
+        if activeDeliveries[roomId] != nil {
+            // Another turn became active while `retryRoomDelivery` was in flight: close the accepted retry cleanly.
             let plan = reply.nextDeliveryPlan
             _ = try? await helper.recordRoomDeliveryUnknown(
                 roomId: plan.roomId,
@@ -1411,28 +1754,29 @@ public actor RoomTurnCoordinator {
                 messageSeq: plan.messageSeq,
                 seat: plan.seat,
                 attempt: plan.attempt,
-                error: "interrupted-by-teardown",
+                error: "superseded-by-active-turn",
                 haltTurn: false
             )
-            return reply
+            throw RoomTurnCoordinatorError.roomTurnBusy(roomId)
         }
-        schedulePlanLoop(reply.nextDeliveryPlan, isRetry: true, startTeardownEpoch: startTeardownEpoch)
+        schedulePlanLoop(reply.nextDeliveryPlan, isRetry: true, startStopEpoch: startStopEpoch, startTeardownEpoch: startTeardownEpoch)
         return reply
     }
 
     /// Stops an active turn OR a queued/pre-dispatch retry waiting on approval in `roomId`,
     /// tearing down the local worker/proxy and durably recording `unknown` with `haltTurn: true`
     /// so any remaining addressed seats stay paused across relaunch.
-    /// Returns `true` ONLY when an active turn was stopped AND its durable halt was confirmed saved (F7).
+    /// Returns `true` ONLY when an active turn was stopped AND its durable halt was confirmed saved (F6/F7).
     @discardableResult
     public func stopRoom(_ roomId: String) async -> Bool {
         let result = await stopRoomWithStatus(roomId)
         return result.hadActiveTurn && result.saved
     }
 
-    /// Detailed Stop outcome distinguishing local worker teardown from durable helper confirmation (F7).
-    /// If saving the halt to `engine-helper` fails (store busy / disconnected), the pending halt stays
-    /// tracked in `activeDeliveries[roomId]` (`pendingHaltSave = true`) so repeating Stop retries saving it.
+    /// Detailed Stop outcome distinguishing local worker teardown from durable helper confirmation (F6/F7).
+    /// Even when Stop wins before `recordRoomDeliverySent` begins, durably persists `halted` via
+    /// `sent -> unknown(haltTurn: true)` without dispatching a worker, and preserves `pendingHaltSave = true`
+    /// whenever saving fails so repeating Stop retries saving the halt.
     public func stopRoomWithStatus(_ roomId: String) async -> RoomStopResult {
         roomStopEpoch[roomId] = (roomStopEpoch[roomId] ?? 0) &+ 1
         guard let active = activeDeliveries[roomId] else {
@@ -1443,12 +1787,9 @@ public actor RoomTurnCoordinator {
         if active.isPendingRetryApproval {
             invalidatedRetryApprovals.insert(active.deliveryRequestId)
         }
-        let needsDurableHalt = active.sentRecorded || active.isPendingRetryApproval || active.isRetry || active.pendingHaltSave
-        if needsDurableHalt {
-            // Mark `pendingHaltSave = true` BEFORE stopping the local worker so `runPlanLoop` waking on `.stopped`
-            // cannot clear `activeDeliveries[roomId]` while `recordRoomDeliveryUnknown` is still in-flight (F7).
-            activeDeliveries[roomId]?.pendingHaltSave = true
-        }
+        // Always mark `pendingHaltSave = true` BEFORE stopping the local worker or awaiting `roomTasks`
+        // so `runPlanLoop` waking on `.stopped` cannot clear `activeDeliveries[roomId]` before the halt is saved (F6/F7).
+        activeDeliveries[roomId]?.pendingHaltSave = true
 
         // Cancel the local worker or proxy sidecar before recording terminal unknown.
         if !active.isPendingRetryApproval {
@@ -1456,67 +1797,165 @@ public actor RoomTurnCoordinator {
         }
         activeSidecars.removeValue(forKey: active.jobId)?.stop()
 
-        // If `sent` is already recorded on the helper, or this is a pre-dispatch `retry-pending`,
-        // or a prior Stop failed to save its durable halt (`pendingHaltSave`), record `unknown(haltTurn: true)`
-        // and verify helper confirmation BEFORE removing the local pending halt (F7).
-        if needsDurableHalt {
-            do {
-                let reply = try await helper.recordRoomDeliveryUnknown(
-                    roomId: active.roomId,
-                    deliveryRequestId: active.deliveryRequestId,
-                    messageSeq: active.messageSeq,
-                    seat: active.seat,
-                    attempt: active.attempt,
-                    error: "stopped-by-owner",
-                    haltTurn: true
-                )
-                if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
-                   activeDeliveries[roomId]?.attempt == active.attempt {
-                    activeDeliveries.removeValue(forKey: roomId)
-                }
-                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: reply.recorded)
-            } catch {
-                // Preserve pending halt so repeating Stop can retry saving once the helper is reachable.
-                var preserved = activeDeliveries[roomId] ?? active
-                preserved.pendingHaltSave = true
-                if preserved.deliveryRequestId == active.deliveryRequestId,
-                   preserved.attempt == active.attempt {
-                    activeDeliveries[roomId] = preserved
-                }
-                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
-            }
+        let alreadySentOrRetry = active.sentRecorded || active.isPendingRetryApproval || active.isRetry
+        if alreadySentOrRetry {
+            return await persistUnknownHalt(for: active, roomId: roomId)
         }
 
-        // `recordRoomDeliverySent` was still in-flight (not yet `sentRecorded`). Wait for the room task
-        // to finish its pre-dispatch check (which either aborts before sending OR records `unknown(haltTurn: true)`
-        // and preserves `pendingHaltSave = true` if saving that halt failed).
+        // F6: Delivery was newly queued (not yet `sentRecorded`). Wait for `roomTasks[roomId]` to settle
+        // (either it exited before calling `sent`, OR it called `sent` and saved `unknown(haltTurn: true)`).
         if let task = roomTasks[roomId] {
             await task.value
         }
-        if let remaining = activeDeliveries[roomId],
-           remaining.deliveryRequestId == active.deliveryRequestId,
-           remaining.attempt == active.attempt,
-           remaining.pendingHaltSave {
-            return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
+        // Check if `runPlanLoop` already saved the halt (removed `activeDeliveries` or cleared `pendingHaltSave`)
+        // vs exited BEFORE calling `recordRoomDeliverySent` (still `sentRecorded == false`).
+        if let current = activeDeliveries[roomId],
+           current.deliveryRequestId == active.deliveryRequestId,
+           current.attempt == active.attempt {
+            if current.sentRecorded {
+                // `runPlanLoop` sent it and failed to save `unknown(haltTurn: true)` -> retry saving `unknown` now.
+                return await persistUnknownHalt(for: current, roomId: roomId)
+            }
+            // `runPlanLoop` exited BEFORE `recordRoomDeliverySent`! Durably persist the halt on the helper
+            // by transitioning `none -> sent -> unknown(haltTurn: true)` with ZERO worker launch (F6)!
+            do {
+                let sentReply = try await helper.recordRoomDeliverySent(
+                    roomId: current.roomId,
+                    deliveryRequestId: current.deliveryRequestId,
+                    messageSeq: current.messageSeq,
+                    seat: current.seat,
+                    planRevision: current.planRevision,
+                    attempt: current.attempt
+                )
+                if sentReply.recorded {
+                    var sentActive = current
+                    sentActive.sentRecorded = true
+                    activeDeliveries[roomId] = sentActive
+                    return await persistUnknownHalt(for: sentActive, roomId: roomId)
+                }
+                // Another process already claimed/closed it: cannot confirm our halt saved.
+                activeDeliveries.removeValue(forKey: roomId)
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
+            } catch {
+                // Keep `pendingHaltSave = true` so repeating Stop retries once helper/store recovers.
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
+            }
         }
         return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true)
     }
 
+    private func persistUnknownHalt(for active: ActiveDelivery, roomId: String) async -> RoomStopResult {
+        do {
+            let reply = try await helper.recordRoomDeliveryUnknown(
+                roomId: active.roomId,
+                deliveryRequestId: active.deliveryRequestId,
+                messageSeq: active.messageSeq,
+                seat: active.seat,
+                attempt: active.attempt,
+                error: "stopped-by-owner",
+                haltTurn: true
+            )
+            if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
+               activeDeliveries[roomId]?.attempt == active.attempt {
+                activeDeliveries.removeValue(forKey: roomId)
+            }
+            return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: reply.recorded)
+        } catch {
+            var preserved = activeDeliveries[roomId] ?? active
+            preserved.pendingHaltSave = true
+            if preserved.deliveryRequestId == active.deliveryRequestId,
+               preserved.attempt == active.attempt {
+                activeDeliveries[roomId] = preserved
+            }
+            return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
+        }
+    }
+
+    private func persistDurableHaltForUnstartedPlan(_ plan: EngineHelperRoomDeliveryPlan) async -> Bool {
+        do {
+            let sentReply = try await helper.recordRoomDeliverySent(
+                roomId: plan.roomId,
+                deliveryRequestId: plan.deliveryRequestId,
+                messageSeq: plan.messageSeq,
+                seat: plan.seat,
+                planRevision: plan.roomRevision,
+                attempt: plan.attempt
+            )
+            guard sentReply.recorded else { return false }
+            let unknownReply = try await helper.recordRoomDeliveryUnknown(
+                roomId: plan.roomId,
+                deliveryRequestId: plan.deliveryRequestId,
+                messageSeq: plan.messageSeq,
+                seat: plan.seat,
+                attempt: plan.attempt,
+                error: "stopped-by-owner",
+                haltTurn: true
+            )
+            return unknownReply.recorded
+        } catch {
+            activeDeliveries[plan.roomId] = ActiveDelivery(
+                roomId: plan.roomId,
+                deliveryRequestId: plan.deliveryRequestId,
+                localRunId: UUID().uuidString.lowercased(),
+                messageSeq: plan.messageSeq,
+                seat: plan.seat,
+                planRevision: plan.roomRevision,
+                attempt: plan.attempt,
+                jobId: plan.jobId,
+                transport: plan.fencePlan.transport,
+                isRetry: false,
+                isPendingRetryApproval: false,
+                sentRecorded: false,
+                pendingHaltSave: true
+            )
+            return false
+        }
+    }
+
     /// Tears down all active workers and pending retry approvals across every room
     /// (called on window close, `NSWorkspace.willSleepNotification`, and app quit).
+    /// F8: Signals cancellation and closes every proxy across ALL rooms FIRST in parallel,
+    /// before waiting for ANY room's helper write to complete.
     public func tearDownAllWorkers(reason: String = "app-shutdown") async {
         teardownEpoch &+= 1
         let snapshot = Array(activeDeliveries.values)
+
+        // Phase 1: Immediately invalidate epochs, halt attempts, and close ALL proxy sidecars synchronously.
         for active in snapshot {
             roomStopEpoch[active.roomId] = (roomStopEpoch[active.roomId] ?? 0) &+ 1
             let key = Self.attemptKey(deliveryRequestId: active.deliveryRequestId, attempt: active.attempt)
             haltedAttempts.insert(key)
             if active.isPendingRetryApproval {
                 invalidatedRetryApprovals.insert(active.deliveryRequestId)
-            } else {
-                await stopLocalExecution(for: active)
             }
             activeSidecars.removeValue(forKey: active.jobId)?.stop()
+        }
+
+        // Phase 2: Signal cancellation to EVERY running worker & Ollama turn in parallel (never serialized behind helper I/O!).
+        let launcher = await fencedLauncherProvider()
+        let runner = self.localModelRunner
+        await withTaskGroup(of: Void.self) { group in
+            for active in snapshot where !active.isPendingRetryApproval {
+                switch active.transport {
+                case .fencedCLI:
+                    if let launcher {
+                        let jobId = active.jobId
+                        group.addTask { _ = await launcher.cancelJob(jobId: jobId) }
+                    }
+                case .localOllama:
+                    if let runner {
+                        let runId = active.localRunId
+                        group.addTask { await runner.cancel(runId: runId) }
+                    }
+                }
+            }
+            if let runner {
+                group.addTask { await runner.cancelAll() }
+            }
+        }
+
+        // Phase 3: Persist terminal `unknown` outcomes for captured attempts now that every worker has been stopped.
+        for active in snapshot {
             if active.sentRecorded || active.isPendingRetryApproval || active.isRetry || active.pendingHaltSave {
                 _ = try? await helper.recordRoomDeliveryUnknown(
                     roomId: active.roomId,
@@ -1530,16 +1969,15 @@ public actor RoomTurnCoordinator {
             }
             activeDeliveries.removeValue(forKey: active.roomId)
         }
-        await localModelRunner?.cancelAll()
     }
 
     // MARK: Turn Execution Loop
 
     private func schedulePlanLoop(_ plan: EngineHelperRoomDeliveryPlan,
                                   isRetry: Bool,
+                                  startStopEpoch: UInt64,
                                   startTeardownEpoch: UInt64) {
         let roomId = plan.roomId
-        let startStopEpoch = roomStopEpoch[roomId] ?? 0
         let localRunId = UUID().uuidString.lowercased()
         // Synchronously register the queued delivery BEFORE returning from `say`/`retryDelivery`
         // so an immediate `stopRoom(roomId)` always sees it and never misses the turn.
@@ -1549,6 +1987,7 @@ public actor RoomTurnCoordinator {
             localRunId: localRunId,
             messageSeq: plan.messageSeq,
             seat: plan.seat,
+            planRevision: plan.roomRevision,
             attempt: plan.attempt,
             jobId: plan.jobId,
             transport: plan.fencePlan.transport,
@@ -1595,6 +2034,7 @@ public actor RoomTurnCoordinator {
                 localRunId: currentLocalRunId,
                 messageSeq: plan.messageSeq,
                 seat: plan.seat,
+                planRevision: plan.roomRevision,
                 attempt: plan.attempt,
                 jobId: plan.jobId,
                 transport: plan.fencePlan.transport,
@@ -1683,7 +2123,11 @@ public actor RoomTurnCoordinator {
                             activeDeliveries[plan.roomId]?.pendingHaltSave = true
                         }
                     } else {
-                        clearActiveIfMatching(plan)
+                        // Halt confirmed saved! Clear `pendingHaltSave` before clearing `activeDeliveries`.
+                        if activeDeliveries[plan.roomId]?.deliveryRequestId == plan.deliveryRequestId,
+                           activeDeliveries[plan.roomId]?.attempt == plan.attempt {
+                            activeDeliveries.removeValue(forKey: plan.roomId)
+                        }
                     }
                 } catch {
                     if isOwnerStop {
@@ -1715,30 +2159,139 @@ public actor RoomTurnCoordinator {
                 break
             }
 
+            func isTransientBusyError(_ error: Error) -> Bool {
+                if let v4Err = error as? EngineHelperV4Error,
+                   case .refused(let reason, _) = v4Err,
+                   reason == "rooms-busy" {
+                    return true
+                }
+                if let helperErr = error as? EngineHelperError,
+                   case .refused(let reason) = helperErr,
+                   reason == "rooms-busy" {
+                    return true
+                }
+                return false
+            }
+
             func recordNonHaltingUnknown(errorCode: String) async -> EngineHelperRoomDeliveryPlan? {
-                do {
-                    let reply = try await helper.recordRoomDeliveryUnknown(
-                        roomId: plan.roomId,
-                        deliveryRequestId: plan.deliveryRequestId,
-                        messageSeq: plan.messageSeq,
-                        seat: plan.seat,
-                        attempt: plan.attempt,
-                        error: errorCode,
-                        haltTurn: false
-                    )
-                    clearActiveIfMatching(plan)
-                    // F14: Honor the helper's `nextDeliveryPlan` after a non-halting failure (e.g. Seat 2
-                    // in a two-seat room) using the exact same Stop/teardown/replacement guards!
-                    if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
-                        || teardownEpoch != startTeardownEpoch
-                        || haltedAttempts.contains(key)
-                        || supersededAttempts.contains(key) {
+                let backoffs: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(160), .milliseconds(320)]
+                var attemptIdx = 0
+                while true {
+                    do {
+                        let reply = try await helper.recordRoomDeliveryUnknown(
+                            roomId: plan.roomId,
+                            deliveryRequestId: plan.deliveryRequestId,
+                            messageSeq: plan.messageSeq,
+                            seat: plan.seat,
+                            attempt: plan.attempt,
+                            error: errorCode,
+                            haltTurn: false
+                        )
+                        pendingTerminalCommits.removeValue(forKey: plan.roomId)
+                        clearActiveIfMatching(plan)
+                        // F14: Honor the helper's `nextDeliveryPlan` after a non-halting failure (e.g. Seat 2
+                        // in a two-seat room) using the exact same Stop/teardown/replacement guards!
+                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                            || teardownEpoch != startTeardownEpoch
+                            || haltedAttempts.contains(key)
+                            || supersededAttempts.contains(key) {
+                            return nil
+                        }
+                        return reply.recorded ? reply.nextDeliveryPlan : nil
+                    } catch {
+                        if isTransientBusyError(error), attemptIdx < backoffs.count {
+                            try? await Task.sleep(for: backoffs[attemptIdx])
+                            attemptIdx += 1
+                            continue
+                        }
+                        // F7: Retain uncommitted failure so a busy store never strands `sent`!
+                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            roomId: plan.roomId,
+                            deliveryRequestId: plan.deliveryRequestId,
+                            messageSeq: plan.messageSeq,
+                            seat: plan.seat,
+                            attempt: plan.attempt,
+                            payload: .unknown(error: errorCode, haltTurn: false)
+                        )
+                        clearActiveIfMatching(plan)
                         return nil
                     }
-                    return reply.recorded ? reply.nextDeliveryPlan : nil
-                } catch {
-                    clearActiveIfMatching(plan)
-                    return nil
+                }
+            }
+
+            func recordDeliveredWithBusyRetry(body: String) async -> EngineHelperRoomDeliveryPlan? {
+                let backoffs: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(160), .milliseconds(320)]
+                var attemptIdx = 0
+                while true {
+                    do {
+                        let delivered = try await helper.recordRoomDeliveryDelivered(
+                            roomId: plan.roomId,
+                            deliveryRequestId: plan.deliveryRequestId,
+                            messageSeq: plan.messageSeq,
+                            seat: plan.seat,
+                            body: body,
+                            attempt: plan.attempt
+                        )
+                        pendingTerminalCommits.removeValue(forKey: plan.roomId)
+                        clearActiveIfMatching(plan)
+                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                            || teardownEpoch != startTeardownEpoch
+                            || haltedAttempts.contains(key)
+                            || supersededAttempts.contains(key) {
+                            return nil
+                        }
+                        return delivered.nextDeliveryPlan
+                    } catch let v4Err as EngineHelperV4Error {
+                        if case .refused(let reason, _) = v4Err, reason == "reply-too-long" {
+                            return await recordNonHaltingUnknown(errorCode: "reply-too-long")
+                        }
+                        if isTransientBusyError(v4Err), attemptIdx < backoffs.count {
+                            try? await Task.sleep(for: backoffs[attemptIdx])
+                            attemptIdx += 1
+                            continue
+                        }
+                        // F7: Retain completed reply without re-running the worker when the store stays busy!
+                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            roomId: plan.roomId,
+                            deliveryRequestId: plan.deliveryRequestId,
+                            messageSeq: plan.messageSeq,
+                            seat: plan.seat,
+                            attempt: plan.attempt,
+                            payload: .delivered(body: body)
+                        )
+                        clearActiveIfMatching(plan)
+                        return nil
+                    } catch let helperErr as EngineHelperError {
+                        if case .refused(let reason) = helperErr, reason == "reply-too-long" {
+                            return await recordNonHaltingUnknown(errorCode: "reply-too-long")
+                        }
+                        if isTransientBusyError(helperErr), attemptIdx < backoffs.count {
+                            try? await Task.sleep(for: backoffs[attemptIdx])
+                            attemptIdx += 1
+                            continue
+                        }
+                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            roomId: plan.roomId,
+                            deliveryRequestId: plan.deliveryRequestId,
+                            messageSeq: plan.messageSeq,
+                            seat: plan.seat,
+                            attempt: plan.attempt,
+                            payload: .delivered(body: body)
+                        )
+                        clearActiveIfMatching(plan)
+                        return nil
+                    } catch {
+                        pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            roomId: plan.roomId,
+                            deliveryRequestId: plan.deliveryRequestId,
+                            messageSeq: plan.messageSeq,
+                            seat: plan.seat,
+                            attempt: plan.attempt,
+                            payload: .delivered(body: body)
+                        )
+                        clearActiveIfMatching(plan)
+                        return nil
+                    }
                 }
             }
 
@@ -1756,51 +2309,9 @@ public actor RoomTurnCoordinator {
                     currentLocalRunId = UUID().uuidString.lowercased()
                     currentIsRetry = false
                 } else {
-                    do {
-                        let delivered = try await helper.recordRoomDeliveryDelivered(
-                            roomId: plan.roomId,
-                            deliveryRequestId: plan.deliveryRequestId,
-                            messageSeq: plan.messageSeq,
-                            seat: plan.seat,
-                            body: trimmed,
-                            attempt: plan.attempt
-                        )
-                        clearActiveIfMatching(plan)
-                        // Close the in-flight `delivered` stop/teardown race: never advance to Seat 2 if Stop arrived!
-                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
-                            || teardownEpoch != startTeardownEpoch
-                            || haltedAttempts.contains(key)
-                            || supersededAttempts.contains(key) {
-                            currentPlan = nil
-                        } else {
-                            currentPlan = delivered.nextDeliveryPlan
-                            currentLocalRunId = UUID().uuidString.lowercased()
-                            currentIsRetry = false
-                        }
-                    } catch let v4Err as EngineHelperV4Error {
-                        // F8: If the helper still refuses `delivered` as `reply-too-long` (or invalid payload),
-                        // record `unknown` instead of leaving the delivery stranded in `"sent"`.
-                        if case .refused(let reason, _) = v4Err, reason == "reply-too-long" {
-                            currentPlan = await recordNonHaltingUnknown(errorCode: "reply-too-long")
-                            currentLocalRunId = UUID().uuidString.lowercased()
-                            currentIsRetry = false
-                        } else {
-                            clearActiveIfMatching(plan)
-                            currentPlan = nil
-                        }
-                    } catch let helperErr as EngineHelperError {
-                        if case .refused(let reason) = helperErr, reason == "reply-too-long" {
-                            currentPlan = await recordNonHaltingUnknown(errorCode: "reply-too-long")
-                            currentLocalRunId = UUID().uuidString.lowercased()
-                            currentIsRetry = false
-                        } else {
-                            clearActiveIfMatching(plan)
-                            currentPlan = nil
-                        }
-                    } catch {
-                        clearActiveIfMatching(plan)
-                        currentPlan = nil
-                    }
+                    currentPlan = await recordDeliveredWithBusyRetry(body: trimmed)
+                    currentLocalRunId = UUID().uuidString.lowercased()
+                    currentIsRetry = false
                 }
 
             case .replyTooLong:
@@ -1999,49 +2510,70 @@ public actor RoomTurnCoordinator {
         }
         defer { timeoutTask.cancel() }
 
-        do {
-            let outcome = try await launcher.run(request)
-            timeoutTask.cancel()
-            if timedOut.get() {
-                return .failed("turn-timeout")
-            }
-            if outcome.interruptedBySleep {
-                return .failed("interrupted-by-sleep")
-            }
-            if outcome.stdoutLimitReached {
-                return .replyTooLong
-            }
-            guard outcome.snapshotStatus == "completed" else {
-                return .failed("worker-interrupted")
-            }
-            guard let text = String(data: outcome.stdout, encoding: .utf8) else {
-                return .failed("worker-invalid-utf8")
-            }
-            if text.utf16.count > EngineHelperContractV4.maxBodyChars {
-                return .replyTooLong
-            }
-            return .replied(text)
-        } catch let launchErr as FencedAgentLaunchError {
-            timeoutTask.cancel()
-            if timedOut.get() {
-                return .failed("turn-timeout")
-            }
-            switch launchErr {
-            case .providerHostNotApproved:
-                return .failed("provider-host-not-approved")
-            case .meteredSpendNotConfirmed:
-                return .failed("metered-spend-not-confirmed")
-            case .automaticFallbackSpendRefused:
-                return .failed("automatic-fallback-refused")
-            default:
+        // F3: Allow at most two native gate-approval prompts (provider host + metered spend) wired to
+        // the native Decision Inbox so a fresh Test setup can approve and launch without dead-ending.
+        var gatePromptsUsed = 0
+        while true {
+            do {
+                let outcome = try await launcher.run(request)
+                timeoutTask.cancel()
+                if timedOut.get() {
+                    return .failed("turn-timeout")
+                }
+                if outcome.interruptedBySleep {
+                    return .failed("interrupted-by-sleep")
+                }
+                if outcome.stdoutLimitReached {
+                    return .replyTooLong
+                }
+                guard outcome.snapshotStatus == "completed" else {
+                    return .failed("worker-interrupted")
+                }
+                guard let text = String(data: outcome.stdout, encoding: .utf8) else {
+                    return .failed("worker-invalid-utf8")
+                }
+                if text.utf16.count > EngineHelperContractV4.maxBodyChars {
+                    return .replyTooLong
+                }
+                return .replied(text)
+            } catch let launchErr as FencedAgentLaunchError {
+                if timedOut.get() {
+                    timeoutTask.cancel()
+                    return .failed("turn-timeout")
+                }
+                switch launchErr {
+                case .providerHostNotApproved(let providerId, let host):
+                    if gatePromptsUsed < 2, let handler = nativeGateApprovalHandler, !host.isEmpty {
+                        gatePromptsUsed += 1
+                        if await handler(.providerHost(providerId: providerId, host: host, jobId: plan.jobId)), !timedOut.get() {
+                            continue
+                        }
+                    }
+                    timeoutTask.cancel()
+                    return .failed(timedOut.get() ? "turn-timeout" : "provider-host-not-approved")
+                case .meteredSpendNotConfirmed(let providerId, let route):
+                    if gatePromptsUsed < 2, let handler = nativeGateApprovalHandler, !route.isEmpty {
+                        gatePromptsUsed += 1
+                        if await handler(.meteredSpend(providerId: providerId, chargeableRoute: route, jobId: plan.jobId)), !timedOut.get() {
+                            continue
+                        }
+                    }
+                    timeoutTask.cancel()
+                    return .failed(timedOut.get() ? "turn-timeout" : "metered-spend-not-confirmed")
+                case .automaticFallbackSpendRefused:
+                    timeoutTask.cancel()
+                    return .failed("automatic-fallback-refused")
+                default:
+                    timeoutTask.cancel()
+                    return .failed("fenced-launch-failed")
+                }
+            } catch {
+                timeoutTask.cancel()
+                if timedOut.get() {
+                    return .failed("turn-timeout")
+                }
                 return .failed("fenced-launch-failed")
             }
-        } catch {
-            timeoutTask.cancel()
-            if timedOut.get() {
-                return .failed("turn-timeout")
-            }
-            return .failed("fenced-launch-failed")
         }
     }
 

@@ -976,7 +976,7 @@ struct RoomTurnCoordinatorTests {
         }
         let stalledUpstreamStarted = SignalFlag()
         mockAcceptQueue.async {
-            for _ in 0..<4 {
+            for _ in 0..<8 {
                 var ca = sockaddr_in()
                 var cl = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let cfd = withUnsafeMutablePointer(to: &ca) {
@@ -992,6 +992,13 @@ struct RoomTurnCoordinatorTests {
                         stalledUpstreamStarted.signal()
                         // Hold connection open without sending response until peer shuts down (F16).
                         _ = Darwin.read(cfd, &buf, buf.count)
+                        return
+                    }
+                    if reqText.contains("/error500") {
+                        let resp = Data("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nFAIL".utf8)
+                        resp.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress { _ = Darwin.write(cfd, base, raw.count) }
+                        }
                         return
                     }
                     let resp = Data("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nMOCK-OK".utf8)
@@ -1013,26 +1020,47 @@ struct RoomTurnCoordinatorTests {
                 self.targetPort = targetPort
             }
 
-            func seedApprovedUpload(decisionId: String, actionId: String, digest: String) {
+            func seedApprovedUpload(decisionId: String, actionId: String, digest: String, path: String = "/v1/messages", jobId: String = "job-proxy-1") {
                 cards[decisionId] = EngineHelperDecisionCard(
                     decisionId: decisionId, actionId: actionId, kind: "upload", fenceKind: .upload,
-                    actionTarget: "127.0.0.1:\(targetPort)", digest: digest, description: "Allow one POST",
+                    actionTarget: EngineHelperRoomUploadGatekeeper.expectedActionTarget(host: "127.0.0.1", port: targetPort, method: "POST", path: path, jobId: jobId),
+                    digest: digest, description: "Allow one POST",
                     askedAt: nil, expiresAt: nil, state: "approved", answer: "approve", answeredAt: nil,
                     source: "test", withdrawnAt: nil, claimId: nil, completionOutcome: nil
                 )
             }
 
+            func approveCard(_ decisionId: String) {
+                guard let card = cards[decisionId] else { return }
+                cards[decisionId] = EngineHelperDecisionCard(
+                    decisionId: card.decisionId, actionId: card.actionId, kind: card.kind, fenceKind: card.fenceKind,
+                    actionTarget: card.actionTarget, digest: card.digest, description: card.description,
+                    askedAt: nil, expiresAt: nil, state: "approved", answer: "approve", answeredAt: nil,
+                    source: "owner", withdrawnAt: nil, claimId: nil, completionOutcome: nil
+                )
+            }
+
+            func lastAskedDecisionId() -> String? {
+                cards.values.first(where: { $0.state == "pending" })?.decisionId
+            }
+
             func askDecision(decisionId: String, actionId: String, description: String, details: EngineHelperDecisionAskDetails) async throws -> EngineHelperDecisionAskReply {
                 askedCount += 1
+                let target: String
+                if case .upload(let host, let port, let method, let path, let jobId) = details {
+                    target = EngineHelperRoomUploadGatekeeper.expectedActionTarget(host: host, port: port ?? targetPort, method: method.rawValue, path: path ?? "", jobId: jobId)
+                } else {
+                    target = "POST 127.0.0.1:\(targetPort)/v1/messages"
+                }
                 cards[decisionId] = EngineHelperDecisionCard(
                     decisionId: decisionId, actionId: actionId, kind: "upload", fenceKind: .upload,
-                    actionTarget: "127.0.0.1:\(targetPort)", digest: "dig-pending", description: description,
+                    actionTarget: target, digest: "dig-pending", description: description,
                     askedAt: nil, expiresAt: nil, state: "pending", answer: nil, answeredAt: nil,
                     source: nil, withdrawnAt: nil, claimId: nil, completionOutcome: nil
                 )
                 return EngineHelperDecisionAskReply(
                     decisionId: decisionId, actionId: actionId, fenceKind: .upload, kind: "upload",
-                    actionTarget: "127.0.0.1:\(targetPort)", description: description, digest: "dig-pending", status: "pending"
+                    actionTarget: target, description: description, digest: "dig-pending", status: "pending"
                 )
             }
 
@@ -1063,13 +1091,18 @@ struct RoomTurnCoordinatorTests {
         }
 
         let decisionBridge = FakeUploadDecisionBridge(targetPort: mockPort)
-        let gatekeeper = EngineHelperRoomUploadGatekeeper(bridge: decisionBridge)
+        let gatekeeper = EngineHelperRoomUploadGatekeeper(
+            bridge: decisionBridge,
+            approvalWaitTimeout: .milliseconds(250),
+            approvalPollInterval: .milliseconds(20)
+        )
         let brokerTarget = RoomAllowedProxyTarget(host: "127.0.0.1", port: mockPort)
         let proxy = try LoopbackRoomProxySidecar(
             strictAllowedTargets: [brokerTarget],
             defaultBrokerTarget: brokerTarget,
             jobId: "job-proxy-1",
-            uploadGatekeeper: gatekeeper
+            uploadGatekeeper: gatekeeper,
+            uploadAuthTimeoutSeconds: 2
         )
         defer { proxy.stop() }
 
@@ -1111,23 +1144,87 @@ struct RoomTurnCoordinatorTests {
         #expect(allowedGet.contains("200 OK"))
         #expect(allowedGet.contains("MOCK-OK"))
 
-        // 3. F2: POST upload WITHOUT single-use approval -> 403 Forbidden & posts pending decision card!
-        let unapprovedPost = sendRaw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
-        #expect(unapprovedPost.hasPrefix("HTTP/1.1 403 Forbidden"))
-        #expect(await decisionBridge.askedCount == 1)
+        // 3. F2: POST upload WITHOUT approval posts pending card; when owner approves while waiting,
+        //    the ORIGINAL request completes with 200 OK (no retry/new-jobId needed!).
+        let liveApprovalTask = Task.detached {
+            sendRaw("POST /v1/live-approve HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
+        }
+        var pendingId: String?
+        for _ in 0..<40 {
+            if let found = await decisionBridge.lastAskedDecisionId() {
+                pendingId = found
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let approvedPendingId = try #require(pendingId)
+        await decisionBridge.approveCard(approvedPendingId)
+        let liveApprovedResp = await liveApprovalTask.value
+        #expect(liveApprovedResp.contains("200 OK"))
+        #expect(liveApprovedResp.contains("MOCK-OK"))
+        #expect(await decisionBridge.finishedOutcomes.last?.2 == "done")
 
-        // 4. F2 + F3: Seed ONE approved single-use upload decision -> origin-form broker POST succeeds ONCE,
-        //    finishes the decision, and a SECOND POST is refused 403!
-        await decisionBridge.seedApprovedUpload(decisionId: "dec-upload-1", actionId: "act-1", digest: "dig-1")
-        await gatekeeper.registerUploadDecision(decisionId: "dec-upload-1", jobId: "job-proxy-1", host: "127.0.0.1", port: mockPort, method: "POST")
+        // 4. F1: Seed ONE approved upload for `/v1/messages` -> POST to `/v1/other` MUST NOT consume it (403),
+        //    then POST to `/v1/messages` succeeds ONCE, and a SECOND POST to `/v1/messages` is refused 403!
+        await decisionBridge.seedApprovedUpload(decisionId: "dec-upload-1", actionId: "act-1", digest: "dig-1", path: "/v1/messages")
+        await gatekeeper.registerUploadDecision(decisionId: "dec-upload-1", jobId: "job-proxy-1", host: "127.0.0.1", port: mockPort, method: "POST", path: "/v1/messages")
+        let wrongPathPost = sendRaw("POST /v1/other HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
+        #expect(wrongPathPost.hasPrefix("HTTP/1.1 403 Forbidden"))
         let approvedPost = sendRaw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
         #expect(approvedPost.contains("200 OK"))
         #expect(approvedPost.contains("MOCK-OK"))
-        #expect(await decisionBridge.finishedOutcomes.count == 1)
-        #expect(await decisionBridge.finishedOutcomes.first?.2 == "done")
-
         let secondPost = sendRaw("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
         #expect(secondPost.hasPrefix("HTTP/1.1 403 Forbidden"))
+
+        // 4b. F12: Upstream HTTP 500 response MUST record `failed` (NOT `done`)!
+        await decisionBridge.seedApprovedUpload(decisionId: "dec-upload-500", actionId: "act-500", digest: "dig-500", path: "/error500")
+        await gatekeeper.registerUploadDecision(decisionId: "dec-upload-500", jobId: "job-proxy-1", host: "127.0.0.1", port: mockPort, method: "POST", path: "/error500")
+        let err500Resp = sendRaw("POST /error500 HTTP/1.1\r\nHost: 127.0.0.1:\(proxy.port)\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping")
+        #expect(err500Resp.contains("500 Internal Server Error"))
+        #expect(await decisionBridge.finishedOutcomes.last?.0 == "dec-upload-500")
+        #expect(await decisionBridge.finishedOutcomes.last?.2 == "failed")
+
+        // 4c. F11: Late upload approval arriving after proxy timeout MUST be finished as `.failed` (never left dangling)!
+        actor SlowLateApprovingGatekeeper: RoomProxyUploadGatekeeping {
+            var finished: [(String, String, RoomProxyUploadOutcome)] = []
+            func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization {
+                // Intentionally ignore cancellation and return `.approved` after proxy's 80ms timeout expires.
+                try? await Task.sleep(for: .milliseconds(160))
+                return .approved(decisionId: "late-dec", claimId: "late-claim")
+            }
+            func finishUpload(decisionId: String, claimId: String, outcome: RoomProxyUploadOutcome) async {
+                finished.append((decisionId, claimId, outcome))
+            }
+        }
+        let lateGate = SlowLateApprovingGatekeeper()
+        let shortTimeoutProxy = try LoopbackRoomProxySidecar(
+            strictAllowedTargets: [brokerTarget],
+            defaultBrokerTarget: brokerTarget,
+            jobId: "job-late",
+            uploadGatekeeper: lateGate,
+            uploadAuthTimeoutSeconds: 0.06
+        )
+        defer { shortTimeoutProxy.stop() }
+        let lateFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        if lateFd >= 0 {
+            defer { _ = Darwin.close(lateFd) }
+            var la = sockaddr_in()
+            la.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            la.sin_family = sa_family_t(AF_INET)
+            la.sin_port = UInt16(shortTimeoutProxy.port).bigEndian
+            la.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let connOk = withUnsafePointer(to: &la) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(lateFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            #expect(connOk == 0)
+            let req = Data("POST /v1/late HTTP/1.1\r\nHost: 127.0.0.1:\(shortTimeoutProxy.port)\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".utf8)
+            req.withUnsafeBytes { raw in if let base = raw.baseAddress { _ = Darwin.write(lateFd, base, raw.count) } }
+            var b = [UInt8](repeating: 0, count: 1024)
+            let n = Darwin.read(lateFd, &b, b.count)
+            let resp = n > 0 ? String(decoding: b[0..<n], as: UTF8.self) : ""
+            #expect(resp.hasPrefix("HTTP/1.1 403 Forbidden"))
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let lateFinished = await lateGate.finished
+        #expect(lateFinished.contains { $0.0 == "late-dec" && $0.1 == "late-claim" && $0.2 == .failed })
 
         // 5. HTTP smuggling attempts (Transfer-Encoding, duplicate Content-Length, mismatched Host) -> 400 Bad Request!
         let teSmuggle = sendRaw("POST http://127.0.0.1:\(mockPort)/v1/mock HTTP/1.1\r\nHost: 127.0.0.1:\(mockPort)\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
@@ -1536,7 +1633,7 @@ struct RoomTurnCoordinatorTests {
                 }
                 return .denied(reason: "already-used")
             }
-            func finishUpload(decisionId: String, claimId: String, succeeded: Bool) async {}
+            func finishUpload(decisionId: String, claimId: String, outcome: RoomProxyUploadOutcome) async {}
         }
 
         let helper = FakeRoomsHelper()
@@ -1738,9 +1835,174 @@ struct RoomTurnCoordinatorTests {
         #expect(f14Calls.contains { $0.seat == "seat2" && $0.status == "delivered" && $0.body == "Seat 2 still answered!" })
     }
 
+    @Test("Codex Round 2 proofs: busy-retry refusal (F4), Stop during say & pre-sent durable halt (F5/F6), busy-store reply retention (F7), parallel multi-room teardown (F8), normalized removeMember (F14), and native provider gate approval (F3)")
+    func codexRound2HardeningProofs() async throws {
+        let root = try Self.makeTempRoot("codex-round2")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let msg = EngineHelperRoomMessage(
+            seq: 1, id: "m1", at: "2026-12-11T00:00:00Z", type: "message",
+            from: EngineHelperRoomAuthor(name: "patrick", kind: .owner, lane: nil),
+            to: ["oc"], body: "@oc test", replyTo: nil, unavailable: nil, lead: nil
+        )
+
+        // 1. F4: Calling `retryDelivery` while another seat is running in the same room MUST throw `.roomTurnBusy`
+        //    BEFORE calling `helper.retryRoomDelivery`!
+        let f4Helper = FakeRoomsHelper()
+        let seatBPlan = Self.makeDeliveryPlan(roomId: "room-f4", seat: "seatb", lane: "ollama", model: "m", deliveryRequestId: "d1111111-1111-4111-8111-111111111111", attempt: 1, transport: .localOllama, tool: .none)
+        await f4Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: seatBPlan) }
+        let retryMutated = LockedCounter()
+        await f4Helper.setRetryHandler { _, _, _ in
+            _ = retryMutated.increment()
+            return EngineHelperRoomDeliveryRetryReply(roomRevision: 3, nextDeliveryPlan: seatBPlan)
+        }
+        let f4Runner = ControlledLocalRunner(immediateOutcome: nil)
+        let f4Coord = RoomTurnCoordinator(helper: f4Helper, localModelRunner: f4Runner, scratchParent: root)
+        _ = try await f4Coord.say(roomId: "room-f4", body: "@seatb go", expectedRevision: 1)
+        for _ in 0..<50 where await f4Runner.startedRunIds.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        await #expect(throws: RoomTurnCoordinatorError.roomTurnBusy("room-f4")) {
+            _ = try await f4Coord.retryDelivery(roomId: "room-f4", deliveryRequestId: "old-req", expectedRevision: 2)
+        }
+        #expect(retryMutated.current == 0)
+        _ = await f4Coord.stopRoom("room-f4")
+        await f4Coord.waitForRoomIdle("room-f4")
+
+        // 2. F5: Stop pressed while `say` is awaiting the helper MUST durably halt the accepted turn without launching!
+        let f5Helper = FakeRoomsHelper()
+        let f5Plan = Self.makeDeliveryPlan(roomId: "room-f5", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "d2222222-2222-4222-8222-222222222222", attempt: 1, transport: .localOllama, tool: .none)
+        await f5Helper.setSayAsyncHandler { _, _, _ in
+            try? await Task.sleep(for: .milliseconds(70))
+            return Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f5Plan)
+        }
+        let f5Runner = ControlledLocalRunner(immediateOutcome: .replied("Should not run"))
+        let f5Coord = RoomTurnCoordinator(helper: f5Helper, localModelRunner: f5Runner, scratchParent: root)
+        let sayTask = Task { try await f5Coord.say(roomId: "room-f5", body: "@oc go", expectedRevision: 1) }
+        try await Task.sleep(for: .milliseconds(20))
+        _ = await f5Coord.stopRoom("room-f5")
+        _ = try await sayTask.value
+        await f5Coord.waitForRoomIdle("room-f5")
+        #expect(await f5Runner.startedRunIds.isEmpty)
+        let f5Calls = await f5Helper.recordCalls
+        #expect(f5Calls.contains { $0.status == "unknown" && $0.deliveryRequestId == f5Plan.deliveryRequestId && $0.haltTurn == true })
+
+        // 3. F6: Stop winning BEFORE `recordRoomDeliverySent` starts MUST STILL durably persist `sent -> unknown(haltTurn: true)`!
+        let f6Helper = FakeRoomsHelper()
+        let f6Plan = Self.makeDeliveryPlan(roomId: "room-f6", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "d3333333-3333-4333-8333-333333333333", attempt: 1, transport: .localOllama, tool: .none)
+        await f6Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f6Plan) }
+        let f6Runner = ControlledLocalRunner(immediateOutcome: .replied("Should not run"))
+        let f6Coord = RoomTurnCoordinator(helper: f6Helper, localModelRunner: f6Runner, scratchParent: root)
+        _ = try await f6Coord.say(roomId: "room-f6", body: "@oc go", expectedRevision: 1)
+        let f6Stop = await f6Coord.stopRoomWithStatus("room-f6")
+        await f6Coord.waitForRoomIdle("room-f6")
+        #expect(f6Stop.saved)
+        let f6Calls = await f6Helper.recordCalls
+        #expect(f6Calls.contains { $0.status == "unknown" && $0.deliveryRequestId == f6Plan.deliveryRequestId && $0.haltTurn == true })
+
+        // 4. F7: Transient `rooms-busy` on `recordRoomDeliveryDelivered` retries and saves WITHOUT rerunning the worker!
+        let f7Helper = FakeRoomsHelper()
+        let f7Plan = Self.makeDeliveryPlan(roomId: "room-f7-busy", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "d4444444-4444-4444-8444-444444444444", attempt: 1, transport: .localOllama, tool: .none)
+        await f7Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f7Plan) }
+        let deliverAttempts = LockedCounter()
+        await f7Helper.setDeliveredHandler { _, _, _, _, _, _ in
+            if deliverAttempts.increment() <= 2 {
+                throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+            }
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 9, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: nil)
+        }
+        let workerRuns = LockedCounter()
+        let f7Runner = ClosureRoomLocalModelDispatcher(
+            run: { _, _, _, _ in
+                _ = workerRuns.increment()
+                return .replied("Preserved answer!")
+            },
+            cancel: { _ in },
+            cancelAll: {}
+        )
+        let f7Coord = RoomTurnCoordinator(helper: f7Helper, localModelRunner: f7Runner, scratchParent: root)
+        _ = try await f7Coord.say(roomId: "room-f7-busy", body: "@oc go", expectedRevision: 1)
+        await f7Coord.waitForRoomIdle("room-f7-busy")
+        #expect(workerRuns.current == 1) // Worker ran ONCE, never re-ran!
+        #expect(deliverAttempts.current == 3)
+        #expect(await f7Coord.hasPendingTerminalCommit(in: "room-f7-busy") == false)
+
+        // 5. F8: `tearDownAllWorkers` cancels room 2's worker BEFORE waiting on room 1's helper write!
+        let f8Helper = FakeRoomsHelper()
+        let r1Plan = Self.makeDeliveryPlan(roomId: "room-a", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "d5555555-5555-4555-8555-555555555551", attempt: 1, transport: .localOllama, tool: .none)
+        let r2Plan = Self.makeDeliveryPlan(roomId: "room-b", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "d5555555-5555-4555-8555-555555555552", attempt: 1, transport: .localOllama, tool: .none)
+        await f8Helper.setSayHandler { roomId, _, _ in
+            Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: roomId == "room-a" ? r1Plan : r2Plan)
+        }
+        let f8Runner = ControlledLocalRunner(immediateOutcome: nil)
+        let f8Coord = RoomTurnCoordinator(helper: f8Helper, localModelRunner: f8Runner, scratchParent: root)
+        _ = try await f8Coord.say(roomId: "room-a", body: "@oc a", expectedRevision: 1)
+        _ = try await f8Coord.say(roomId: "room-b", body: "@oc b", expectedRevision: 1)
+        for _ in 0..<50 where await f8Runner.startedRunIds.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        await f8Coord.tearDownAllWorkers(reason: "desk-locked")
+        #expect(await f8Runner.cancelledRunIds.count >= 2)
+
+        // 6. F14: `removeMember` with uppercase `"OC"` stops active worker for normalized seat `"oc"`!
+        let f14Helper = FakeRoomsHelper()
+        let f14Plan = Self.makeDeliveryPlan(roomId: "room-f14-norm", seat: "oc", lane: "ollama", model: "m", deliveryRequestId: "d6666666-6666-4666-8666-666666666666", attempt: 1, transport: .localOllama, tool: .none)
+        await f14Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f14Plan) }
+        await f14Helper.setRemoveHandler { _, _, _ in EngineHelperRoomMemberRemoveReply(roomId: "room-f14-norm", roomRevision: 3, lead: nil, members: []) }
+        let f14Runner = ControlledLocalRunner(immediateOutcome: nil)
+        let f14Coord = RoomTurnCoordinator(helper: f14Helper, localModelRunner: f14Runner, scratchParent: root)
+        _ = try await f14Coord.say(roomId: "room-f14-norm", body: "@oc go", expectedRevision: 1)
+        for _ in 0..<50 where await f14Runner.startedRunIds.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        _ = try await f14Coord.removeMember(roomId: "room-f14-norm", expectedRevision: 2, name: "  OC ")
+        #expect(await !f14Runner.cancelledRunIds.isEmpty)
+
+        // 7. F3: Native gate approval handler unlocks unapproved D5 provider host on a fresh setup and launches!
+        let fakeHome = root.appendingPathComponent("f3-home", isDirectory: true)
+        let roomsStore = root.appendingPathComponent("f3-rooms", isDirectory: true)
+        let fenceCode = root.appendingPathComponent("f3-fence", isDirectory: true)
+        let fakeBin = root.appendingPathComponent("f3-claude")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: roomsStore, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fenceCode, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho ok\n".write(to: fakeBin, atomically: true, encoding: .utf8)
+        _ = chmod(fakeBin.path, 0o755)
+        let hostApprovals = ProviderHostApprovalStore(fileURL: root.appendingPathComponent("f3-approvals.json"))
+        let wc = NotificationCenter()
+        let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: wc)
+        let spawner = CapturingFencedSpawner()
+        await spawner.setExit(forCallIndex: 0, exit: FencedAgentRunExit(cleanExit: true, groupCleared: true, stdout: Data("Unblocked after native approval!".utf8)))
+        let launcher = FencedAgentLauncher(
+            helper: FakeFenceHelperForLauncher(protectedDirs: [roomsStore.path], fenceCode: fenceCode.path, home: fakeHome.path),
+            spawner: spawner,
+            hostApprovals: hostApprovals,
+            meteredSpend: metered,
+            workspaceCenter: wc,
+            home: fakeHome.path,
+            expectedFenceCode: fenceCode.path,
+            requiredProtectedStorePaths: [roomsStore.path],
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let f3Helper = FakeRoomsHelper()
+        let f3Plan = Self.makeDeliveryPlan(roomId: "room-f3", seat: "oc", lane: "claude", deliveryRequestId: "d7777777-7777-4777-8777-777777777777", attempt: 1, transport: .fencedCLI, tool: .claude, network: .proxy, requiresHostApproval: true)
+        await f3Helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: f3Plan) }
+        let f3Coord = RoomTurnCoordinator(
+            helper: f3Helper,
+            fencedLauncher: launcher,
+            cliPolicy: RoomCLILanePolicy.defaultVerified(claudeBinary: fakeBin.path, providerHostOverride: "127.0.0.1"),
+            scratchParent: root.appendingPathComponent("f3-scratch", isDirectory: true),
+            strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9999)],
+            nativeGateApprovalHandler: { req in
+                if case .providerHost(let providerId, let host, _) = req {
+                    return (try? hostApprovals.approve(providerId: providerId, host: host)) != nil
+                }
+                return false
+            }
+        )
+        _ = try await f3Coord.say(roomId: "room-f3", body: "@oc approve", expectedRevision: 1)
+        await f3Coord.waitForRoomIdle("room-f3")
+        #expect(await f3Helper.recordCalls.contains { $0.deliveryRequestId == f3Plan.deliveryRequestId && $0.status == "delivered" && $0.body == "Unblocked after native approval!" })
+    }
+
     private final class LockedCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
+        var current: Int { lock.withLock { count } }
         func increment() -> Int { lock.withLock { count += 1; return count } }
     }
 }

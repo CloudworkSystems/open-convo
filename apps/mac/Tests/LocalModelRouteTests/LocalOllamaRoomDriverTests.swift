@@ -527,5 +527,41 @@ struct LocalOllamaRoomDriverTests {
             prompt: "Send emoji"
         )
         #expect(emojiRes == .replyTooLong)
+
+        // F10: Pin file MUST NOT contain plaintext room IDs or model names!
+        let rawPinFile = try String(contentsOf: digestFile, encoding: .utf8)
+        #expect(!rawPinFile.contains("room-pin"))
+        #expect(!rawPinFile.contains("llama3.2:latest"))
+
+        // F9: Damaged/corrupt pin store MUST fail closed (`local-model-pin-store-unreadable`) with ZERO /api/chat!
+        try "{not-valid-json".write(to: digestFile, atomically: true, encoding: .utf8)
+        let corruptDriver = LocalOllamaRoomDriver(endpoint: OllamaEndpoint(port: server.port), pinnedDigestsFileURL: digestFile)
+        let corruptRes = await corruptDriver.runTurn(
+            runId: UUID().uuidString.lowercased(),
+            sessionId: "room-pin",
+            requestedModel: "llama3.2:latest",
+            prompt: "Should refuse"
+        )
+        #expect(corruptRes == .refused(reason: "local-model-pin-store-unreadable"))
+        #expect(server.chatRequestCount == 1)
+
+        // F13: Single-chat `OllamaClient.sweepAliases(keeping: [])` MUST NOT delete an active room's alias!
+        let activeRoomRunId = UUID().uuidString.lowercased()
+        let activeRoomAlias = try #require(OllamaAlias.name(forRunId: activeRoomRunId))
+        let staleRunId = UUID().uuidString.lowercased()
+        let staleAlias = try #require(OllamaAlias.name(forRunId: staleRunId))
+        let sweepServer = try FakeOllamaServer(behavior: .init(
+            modelsJSON: [
+                ["name": activeRoomAlias, "digest": Self.goodDigest, "capabilities": ["completion"]],
+                ["name": staleAlias, "digest": Self.goodDigest, "capabilities": ["completion"]],
+            ]
+        ))
+        defer { sweepServer.stop() }
+        OllamaLiveRoomAliases.register(activeRoomRunId)
+        defer { OllamaLiveRoomAliases.unregister(activeRoomRunId) }
+        let singleChatClient = OllamaClient(endpoint: OllamaEndpoint(port: sweepServer.port))
+        await singleChatClient.sweepAliases(keeping: [])
+        #expect(sweepServer.deletedAliases.contains(staleAlias))
+        #expect(!sweepServer.deletedAliases.contains(activeRoomAlias))
     }
 }

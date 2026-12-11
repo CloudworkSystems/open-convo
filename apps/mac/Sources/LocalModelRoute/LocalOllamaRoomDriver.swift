@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import ParticipantProcess
 
@@ -33,9 +35,9 @@ public actor LocalOllamaRoomDriver {
     private let limits: LocalChatLimits
     private let reservedOutputBytes: Int
     private let pinnedDigestsFileURL: URL?
-    /// Tracks approved local model digests per `(sessionId, modelName)` across turns, retries,
-    /// and (when `pinnedDigestsFileURL` is set) across app restarts (Requirement #6 / F11).
-    private var approvedDigests: [String: String]
+    /// In-memory approved local model digests keyed by opaque SHA-256 of `(sessionId, modelName)`
+    /// (used when `pinnedDigestsFileURL == nil`, and synchronized transactionally when persisted — F9 & F10).
+    private var approvedDigests: [String: String] = [:]
     private var activeRuns: [String: LocalChatRun] = [:]
     private var cancelledRunIds: Set<String> = []
     private var cancelAllEpoch: UInt64 = 0
@@ -48,7 +50,6 @@ public actor LocalOllamaRoomDriver {
         self.limits = limits
         self.reservedOutputBytes = max(1_024, min(reservedOutputBytes, limits.maxContextInputOutputBytes - 1_024))
         self.pinnedDigestsFileURL = pinnedDigestsFileURL
-        self.approvedDigests = Self.loadPinnedDigests(from: pinnedDigestsFileURL)
     }
 
     /// Internal test initializer for hitting a local fake Ollama HTTP server on a loopback port.
@@ -61,7 +62,6 @@ public actor LocalOllamaRoomDriver {
         self.limits = limits
         self.reservedOutputBytes = max(1_024, min(reservedOutputBytes, limits.maxContextInputOutputBytes - 1_024))
         self.pinnedDigestsFileURL = pinnedDigestsFileURL
-        self.approvedDigests = Self.loadPinnedDigests(from: pinnedDigestsFileURL)
     }
 
     /// Cancels an active local Ollama turn immediately (Stop / window close / sleep / quit).
@@ -151,36 +151,37 @@ public actor LocalOllamaRoomDriver {
         if let pinnedDigest, entry.digest != pinnedDigest {
             return .refused(reason: "local-model-changed")
         }
-        // Requirement #6 (F11): Even for a plain model tag without `@<digest>`, pin the first
-        // verified local digest per `(sessionId, modelName)` and refuse any later turn or Retry
-        // if the local tag's digest silently changed.
-        let digestKey = "\(sessionId)::\(targetName)"
-        if let previouslyApproved = approvedDigests[digestKey] {
-            if entry.digest != previouslyApproved {
-                return .refused(reason: "local-model-changed")
-            }
-        } else {
-            approvedDigests[digestKey] = entry.digest
-            Self.savePinnedDigests(approvedDigests, to: pinnedDigestsFileURL)
+        // Requirement #6 (F9 & F10): Hash `(sessionId, targetName)` to an opaque SHA-256 key so
+        // no plaintext room ID or model name is ever written outside the encrypted room store, and
+        // verify/persist pins transactionally under an exclusive file lock (failing closed on unreadable
+        // or unwritable pin stores so a changed model is never silently accepted after restart).
+        let opaqueKey = Self.opaquePinKey(sessionId: sessionId, modelName: targetName)
+        if let pinError = verifyAndPersistPin(opaqueKey: opaqueKey, digest: entry.digest) {
+            return .refused(reason: pinError)
         }
 
         if isCancelled() {
             return .stopped
         }
 
-        // 3. Bind the exact digest to a per-run alias so the model cannot swap mid-flight.
+        // 3. Register live room runId BEFORE `bind` so single-chat `ParticipantCoordinator.sweepAliases`
+        //    never deletes our freshly copied alias mid-turn (F13).
+        OllamaLiveRoomAliases.register(runId)
         let alias: String
         switch await client.bind(entry: entry, runId: runId) {
         case .bound(let boundAlias):
             alias = boundAlias
         case .changed:
+            OllamaLiveRoomAliases.unregister(runId)
             return .refused(reason: "local-model-changed")
         case .unavailable(let reason):
+            OllamaLiveRoomAliases.unregister(runId)
             return .refused(reason: reason.rawValue)
         }
 
         func finishDeletingAlias(_ outcome: LocalOllamaRoomOutcome) async -> LocalOllamaRoomOutcome {
             _ = await client.deleteAlias(alias)
+            OllamaLiveRoomAliases.unregister(runId)
             return outcome
         }
 
@@ -256,34 +257,105 @@ public actor LocalOllamaRoomDriver {
         }
     }
 
-    private static func loadPinnedDigests(from url: URL?) -> [String: String] {
-        guard let url, let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
-        }
-        return decoded
+    /// Returns an opaque 64-hex SHA-256 key so plaintext room IDs and model names never enter the pin file (F10).
+    static func opaquePinKey(sessionId: String, modelName: String) -> String {
+        let digest = SHA256.hash(data: Data("v1|\(sessionId)|\(modelName)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func savePinnedDigests(_ digests: [String: String], to url: URL?) {
-        guard let url, let data = try? JSONEncoder().encode(digests) else { return }
+    /// Transactional read-check-merge-write pin verification (F9).
+    /// Returns `nil` when verified/pinned, or a fixed refusal reason when changed, unreadable, or unsaved.
+    private func verifyAndPersistPin(opaqueKey: String, digest: String) -> String? {
+        guard let url = pinnedDigestsFileURL else {
+            if let existing = approvedDigests[opaqueKey] {
+                return existing == digest ? nil : "local-model-changed"
+            }
+            approvedDigests[opaqueKey] = digest
+            return nil
+        }
+
         let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
+        } catch {
+            return "local-model-pin-save-failed"
+        }
+
+        // Exclusive lock file prevents concurrent processes from overwriting each other's pins (F9).
+        let lockURL = dir.appendingPathComponent(".\(url.lastPathComponent).lock")
+        let lockFd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFd >= 0 else { return "local-model-pin-store-unreadable" }
+        defer {
+            _ = flock(lockFd, LOCK_UN)
+            _ = close(lockFd)
+        }
+        guard flock(lockFd, LOCK_EX) == 0 else { return "local-model-pin-store-unreadable" }
+
+        // Read existing store strictly: ENOENT is a clean first run, ANY other error or malformed JSON fails closed!
+        var onDisk: [String: String]
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            guard errno == ENOENT else { return "local-model-pin-store-unreadable" }
+            onDisk = [:]
+        } else {
+            guard (st.st_mode & S_IFMT) == S_IFREG else { return "local-model-pin-store-unreadable" }
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return "local-model-pin-store-unreadable" }
+            defer { _ = close(fd) }
+            var raw = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n > 0 {
+                    raw.append(contentsOf: buf[0..<n])
+                    if raw.count > 1_048_576 { return "local-model-pin-store-unreadable" }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else if n < 0 {
+                    return "local-model-pin-store-unreadable"
+                } else {
+                    break
+                }
+            }
+            guard let decoded = try? JSONDecoder().decode([String: String].self, from: raw) else {
+                return "local-model-pin-store-unreadable"
+            }
+            onDisk = decoded
+        }
+
+        if let existing = onDisk[opaqueKey] ?? approvedDigests[opaqueKey] {
+            guard existing == digest else { return "local-model-changed" }
+            approvedDigests[opaqueKey] = existing
+            return nil
+        }
+
+        onDisk[opaqueKey] = digest
+        guard let encoded = try? JSONEncoder().encode(onDisk) else {
+            return "local-model-pin-save-failed"
+        }
         let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return }
-        let wrote = data.withUnsafeBytes { raw -> Bool in
+        let wfd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard wfd >= 0 else { return "local-model-pin-save-failed" }
+        let wrote = encoded.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return true }
             var offset = 0
             while offset < raw.count {
-                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                let n = write(wfd, base.advanced(by: offset), raw.count - offset)
                 if n > 0 { offset += n } else if n < 0, errno == EINTR { continue } else { return false }
             }
-            return true
+            return fsync(wfd) == 0
         }
-        _ = close(fd)
-        if !wrote || rename(tmp.path, url.path) != 0 {
+        _ = close(wfd)
+        guard wrote, rename(tmp.path, url.path) == 0 else {
             _ = unlink(tmp.path)
+            return "local-model-pin-save-failed"
         }
+        approvedDigests[opaqueKey] = digest
+        return nil
     }
 
     private static func parseModelSpec(_ raw: String) -> (name: String, digest: String?) {

@@ -16,6 +16,9 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
     public var onChange: (@MainActor () -> Void)?
     /// Invoked whenever the helper transitions into `.running` (initial start or Retry).
     public var onRunning: (@MainActor () -> Void)?
+    /// Invoked whenever the owner approves a Decision Inbox card so `EngineJoin` can synchronize
+    /// room provider-host / metered-spend gates with native AppKit approvals (F3).
+    public var onDecisionApproved: (@Sendable (String) async -> Void)?
 
     private let connection: EngineHelperConnection
     private var watching: Task<Void, Never>?
@@ -394,7 +397,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
             mappedAction = .defer
             deferMode = .withdraw
         }
-        return await runDecisions { conn in
+        let approvedHook = self.onDecisionApproved
+        let result = await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) },
                 v4: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) }
@@ -408,6 +412,10 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
                 state: res.state
             )
         }
+        if case .success(let outcome) = result, action == .approve, outcome.state == "approved" {
+            await approvedHook?(outcome.decisionId)
+        }
+        return result
     }
 
     public func listSnapshots(afterCursor: String?) async -> Result<DeskFenceSnapshotListPage, DeskDecisionInboxError> {

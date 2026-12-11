@@ -104,6 +104,7 @@ public final class EngineJoin {
         self.roomGates = gates
         let uploadGatekeeper = EngineHelperRoomUploadGatekeeper(bridge: fenceBridge)
         self.roomUploadGatekeeper = uploadGatekeeper
+        let nativeGateBroker = NativeRoomGateDecisionBroker(bridge: fenceBridge, gates: gates)
         let scratchRoot = baseWork.appendingPathComponent("room-jobs", isDirectory: true)
         let coordinator = RoomTurnCoordinator(
             helper: EngineHelperConnectionRoomsBridge(connection: connection),
@@ -118,9 +119,17 @@ public final class EngineJoin {
             scratchParent: scratchRoot,
             strictProxyTargets: strictProxyTargets,
             uploadGatekeeper: uploadGatekeeper,
+            nativeGateApprovalHandler: { request in
+                await nativeGateBroker.requestApproval(request)
+            },
             workspaceCenter: NSWorkspace.shared.notificationCenter,
             log: log
         )
+        // F3: Connect native AppKit Decision Inbox approvals directly to `roomGates` so approving a
+        // provider-host or metered-spend card in the native Decision Inbox unblocks waiting room turns!
+        controls.onDecisionApproved = { decisionId in
+            await nativeGateBroker.handleNativeApproval(decisionId: decisionId)
+        }
         self.roomCoordinator = coordinator
         let openManagerBox = OpenManagerBox()
         self.openManagerBox = openManagerBox
@@ -516,6 +525,16 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 await MainActor.run { opener?() }
                 return .ok(request.echo, ["opened": .bool(opener != nil)])
             }
+        } catch let coordErr as RoomTurnCoordinatorError {
+            if case .roomTurnBusy = coordErr {
+                return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                    "reason": .string("rooms-busy"),
+                    "detail": .string("A participant is already answering in this room. Wait for it to finish or press Stop first."),
+                ])
+            }
+            return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                "reason": .string("engine-stopped"),
+            ])
         } catch let v4Err as EngineHelperV4Error {
             switch v4Err {
             case .refused(let reason, _):
@@ -748,6 +767,93 @@ extension EngineJoin {
             localModelRunner: localRoomBridge?.toDispatcher(),
             log: log
         )
+    }
+}
+
+/// Bridges `RoomTurnCoordinator` provider-host & metered-spend gates directly into the native
+/// AppKit Decision Inbox (`decisions.ask(fenceKind: .keyBrokerFirstUse)` -> owner clicks Approve in
+/// `EngineHelperDeskControls.decide(...)` -> persists/confirms in `EngineHelperTestRoomGates` -> claims & finishes) (F3).
+private actor NativeRoomGateDecisionBroker {
+    private let bridge: any RoomUploadDecisionBridging
+    private let gates: EngineHelperTestRoomGates
+    private var pendingByDecisionId: [String: RoomNativeGateRequest] = [:]
+
+    init(bridge: any RoomUploadDecisionBridging, gates: EngineHelperTestRoomGates) {
+        self.bridge = bridge
+        self.gates = gates
+    }
+
+    func handleNativeApproval(decisionId: String) async {
+        guard let req = pendingByDecisionId[decisionId] else { return }
+        applyApproval(req)
+    }
+
+    func requestApproval(_ request: RoomNativeGateRequest) async -> Bool {
+        let decisionId = "roomgate-\(UUID().uuidString.lowercased())"
+        let actionId = "act-\(UUID().uuidString.lowercased())"
+        let (service, keyName, description, jobId): (String, String, String, String)
+        switch request {
+        case .providerHost(let providerId, let host, let jid):
+            service = providerId
+            keyName = host
+            description = "Approve provider host \(host) for \(providerId) room seat"
+            jobId = jid
+        case .meteredSpend(let providerId, let route, let jid):
+            service = providerId
+            keyName = route
+            description = "Confirm metered route \(route) spend for \(providerId) room seat"
+            jobId = jid
+        }
+        guard let asked = try? await bridge.askDecision(
+            decisionId: decisionId,
+            actionId: actionId,
+            description: description,
+            details: .keyBrokerFirstUse(service: service, keyName: keyName, jobId: jobId)
+        ) else {
+            return false
+        }
+        pendingByDecisionId[asked.decisionId] = request
+        defer { pendingByDecisionId.removeValue(forKey: asked.decisionId) }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            if let status = try? await bridge.decisionStatus(decisionId: asked.decisionId) {
+                let card = status.decision
+                if card.state == "approved" {
+                    guard let digest = card.digest, !digest.isEmpty,
+                          let claimId = try? await bridge.claimDecision(
+                              decisionId: card.decisionId,
+                              actionId: card.actionId,
+                              digest: digest
+                          ) else {
+                        return false
+                    }
+                    let applied = applyApproval(request)
+                    _ = try? await bridge.finishDecision(
+                        decisionId: card.decisionId,
+                        claimId: claimId,
+                        outcome: applied ? "done" : "failed"
+                    )
+                    return applied
+                }
+                if card.state != "pending" {
+                    return false
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    @discardableResult
+    private func applyApproval(_ request: RoomNativeGateRequest) -> Bool {
+        switch request {
+        case .providerHost(let providerId, let host, _):
+            return (try? gates.approveProviderHost(providerId: providerId, host: host)) != nil
+        case .meteredSpend(let providerId, let route, _):
+            gates.confirmMeteredSpend(providerId: providerId, chargeableRoute: route)
+            return true
+        }
     }
 }
 
