@@ -718,6 +718,7 @@ enum EngineHelperCodecV4 {
               plan.fencePlan.jobId == plan.jobId,
               plan.fencePlan.writable == false,
               plan.fencePlan.network != .on,
+              plan.fencePlan.readOnly.count <= 1,
               plan.fencePlan.needsIsolatedReadOnlyDir == plan.fencePlan.readOnly.isEmpty else {
             return false
         }

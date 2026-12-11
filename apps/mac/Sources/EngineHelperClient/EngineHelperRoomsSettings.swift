@@ -315,26 +315,25 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
     /// Returns all canonical protected store paths including `--rooms-dir` and role-derived companion
     /// files (`-wal`/`-shm` for `memoryDbPath` and `logbookPath`, `.journal.json` for `decisionsStorePath`)
     /// regardless of filename extension, so Seatbelt `protectedDirs` and overlap guards stay complete.
+    /// Intentionally excludes `fenceSettings.toolHome`: a fenced worker's own isolated tool settings
+    /// folder stays writable for that worker (and disjoint from stores via `validateCumulativeV4Startup`),
+    /// never placed in the launcher's required deny list.
     public func requiredProtectedStorePaths(memorySettings: EngineHelperMemorySettings,
                                             fenceSettings: EngineHelperFenceSettings,
-                                            logbookPath: String? = nil,
+                                            logbookPath: String,
                                             otherProtectedStorePaths: [String] = []) -> [String]? {
-        let trimmed = roomsDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        var specs: [EngineHelperProtectedStoreSpec] = [
-            EngineHelperProtectedStoreSpec(path: trimmed, role: .directoryOrFile),
+        let trimmedRooms = roomsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLogbook = logbookPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRooms.isEmpty, !trimmedLogbook.isEmpty else { return nil }
+        let specs: [EngineHelperProtectedStoreSpec] = [
+            EngineHelperProtectedStoreSpec(path: trimmedRooms, role: .directoryOrFile),
             EngineHelperProtectedStoreSpec(path: memorySettings.vaultDir, role: .directoryOrFile),
             EngineHelperProtectedStoreSpec(path: memorySettings.memoryDbPath, role: .sqliteDatabase),
+            EngineHelperProtectedStoreSpec(path: trimmedLogbook, role: .sqliteDatabase),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsDir, role: .directoryOrFile),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsStorePath, role: .decisionsStore),
             EngineHelperProtectedStoreSpec(path: fenceSettings.snapshotsDir, role: .directoryOrFile),
         ]
-        if let toolHome = fenceSettings.toolHome, !toolHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(EngineHelperProtectedStoreSpec(path: toolHome, role: .directoryOrFile))
-        }
-        if let logbookPath, !logbookPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(EngineHelperProtectedStoreSpec(path: logbookPath, role: .sqliteDatabase))
-        }
         guard let groups = Self.expandedProtectedStoreGroups(specs),
               let expandedOthers = Self.expandedOtherProtectedStorePaths(otherProtectedStorePaths) else {
             return nil
@@ -478,7 +477,10 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             }
             return .notSet
         }
-        guard let memorySettings, let fenceSettings else {
+        guard let memorySettings,
+              let fenceSettings,
+              let logbookPath,
+              !logbookPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .halfConfiguredV4
         }
         guard let canonicalHome = EngineHelperMemorySettings.resolveCanonical(home) else {
@@ -491,15 +493,13 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             EngineHelperProtectedStoreSpec(path: roomsDir, role: .directoryOrFile),
             EngineHelperProtectedStoreSpec(path: memorySettings.vaultDir, role: .directoryOrFile),
             EngineHelperProtectedStoreSpec(path: memorySettings.memoryDbPath, role: .sqliteDatabase),
+            EngineHelperProtectedStoreSpec(path: logbookPath, role: .sqliteDatabase),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsDir, role: .directoryOrFile),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsStorePath, role: .decisionsStore),
             EngineHelperProtectedStoreSpec(path: fenceSettings.snapshotsDir, role: .directoryOrFile),
         ]
         if let toolHome = fenceSettings.toolHome, !toolHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             storeSpecs.append(EngineHelperProtectedStoreSpec(path: toolHome, role: .directoryOrFile))
-        }
-        if let logbookPath, !logbookPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            storeSpecs.append(EngineHelperProtectedStoreSpec(path: logbookPath, role: .sqliteDatabase))
         }
 
         // First validate roomsDir own rules (keysMode, service name, etc.).

@@ -241,6 +241,8 @@ struct EngineHelperRoomsContractTests {
     @Test("F10: EngineHelperRoomsClient encodes exact shared-vector request envelopes for every client-callable v4 case")
     func clientReplaysAndMatchesSharedVectorRequests() async throws {
         var replayedCount = 0
+        var activeAttemptByDeliveryId: [String: Int] = [:]
+        var sawRetryAttemptTwoCarried = false
         for entry in CasesV4.all {
             let name = entry["name"] as! String
             guard let sendObj = CasesV4.sendObject(entry),
@@ -288,38 +290,45 @@ struct EngineHelperRoomsContractTests {
                         limit: payload["limit"] as? Int
                     )
                 case "rooms.say":
-                    _ = try await client.sayInRoom(
+                    let reply = try await client.sayInRoom(
                         roomId: payload["roomId"] as! String,
                         body: payload["body"] as! String,
                         expectedRevision: payload["expectedRevision"] as! Int
                     )
+                    if let plan = reply.nextDeliveryPlan {
+                        activeAttemptByDeliveryId[plan.deliveryRequestId] = plan.attempt
+                    }
                 case "rooms.delivery.record":
                     let status = payload["status"] as! String
-                    let attempt = (payload["attempt"] as? Int) ?? 1
+                    let deliveryRequestId = payload["deliveryRequestId"] as! String
+                    // Carry the active attempt returned by the helper (including attempt 2 after rooms.delivery.retry).
+                    let attempt = (payload["attempt"] as? Int) ?? activeAttemptByDeliveryId[deliveryRequestId] ?? 1
+                    if attempt == 2 { sawRetryAttemptTwoCarried = true }
                     expectedPayload["attempt"] = attempt
+                    let reply: EngineHelperRoomDeliveryRecordReply
                     switch status {
                     case "sent":
-                        _ = try await client.recordRoomDeliverySent(
+                        reply = try await client.recordRoomDeliverySent(
                             roomId: payload["roomId"] as! String,
-                            deliveryRequestId: payload["deliveryRequestId"] as! String,
+                            deliveryRequestId: deliveryRequestId,
                             messageSeq: payload["messageSeq"] as! Int,
                             seat: payload["seat"] as! String,
                             planRevision: payload["planRevision"] as! Int,
                             attempt: attempt
                         )
                     case "delivered":
-                        _ = try await client.recordRoomDeliveryDelivered(
+                        reply = try await client.recordRoomDeliveryDelivered(
                             roomId: payload["roomId"] as! String,
-                            deliveryRequestId: payload["deliveryRequestId"] as! String,
+                            deliveryRequestId: deliveryRequestId,
                             messageSeq: payload["messageSeq"] as! Int,
                             seat: payload["seat"] as! String,
                             body: payload["body"] as! String,
                             attempt: attempt
                         )
                     case "unknown":
-                        _ = try await client.recordRoomDeliveryUnknown(
+                        reply = try await client.recordRoomDeliveryUnknown(
                             roomId: payload["roomId"] as! String,
-                            deliveryRequestId: payload["deliveryRequestId"] as! String,
+                            deliveryRequestId: deliveryRequestId,
                             messageSeq: payload["messageSeq"] as! Int,
                             seat: payload["seat"] as! String,
                             attempt: attempt,
@@ -328,18 +337,26 @@ struct EngineHelperRoomsContractTests {
                         )
                     default:
                         Issue.record("unexpected delivery status \(status) in \(name)")
+                        continue
+                    }
+                    if let plan = reply.nextDeliveryPlan {
+                        activeAttemptByDeliveryId[plan.deliveryRequestId] = plan.attempt
                     }
                 case "rooms.delivery.retry":
-                    _ = try await client.retryRoomDelivery(
+                    let reply = try await client.retryRoomDelivery(
                         roomId: payload["roomId"] as! String,
                         deliveryRequestId: payload["deliveryRequestId"] as! String,
                         expectedRevision: payload["expectedRevision"] as! Int
                     )
+                    activeAttemptByDeliveryId[reply.nextDeliveryPlan.deliveryRequestId] = reply.nextDeliveryPlan.attempt
                 case "rooms.resume":
-                    _ = try await client.resumeRooms(
+                    let reply = try await client.resumeRooms(
                         roomId: payload["roomId"] as? String,
                         activeDeliveryRequestIds: payload["activeDeliveryRequestIds"] as? [String]
                     )
+                    if let plan = reply.nextDeliveryPlan {
+                        activeAttemptByDeliveryId[plan.deliveryRequestId] = plan.attempt
+                    }
                 case "rooms.create":
                     _ = try await client.createRoom(
                         roomId: payload["roomId"] as! String,
@@ -398,12 +415,15 @@ struct EngineHelperRoomsContractTests {
                         name: payload["name"] as! String
                     )
                 case "rooms.subthread.decide":
-                    _ = try await client.decideRoomSubthread(
+                    let reply = try await client.decideRoomSubthread(
                         roomId: payload["roomId"] as! String,
                         expectedRevision: payload["expectedRevision"] as! Int,
                         verdict: EngineHelperRoomSubthreadVerdict(rawValue: payload["verdict"] as! String)!,
                         note: payload["note"] as? String
                     )
+                    if let plan = reply.nextDeliveryPlan {
+                        activeAttemptByDeliveryId[plan.deliveryRequestId] = plan.attempt
+                    }
                 case "rooms.importLegacy":
                     _ = try await client.importLegacyRooms(
                         roomId: payload["roomId"] as? String,
@@ -440,6 +460,7 @@ struct EngineHelperRoomsContractTests {
             replayedCount += 1
         }
         #expect(replayedCount == 46)
+        #expect(sawRetryAttemptTwoCarried)
     }
 
     @Test("EngineHelperRoomsClient encodes v4 payloads, tiered timeouts, and optional F3/F4/F6 fields accurately")
@@ -633,6 +654,33 @@ struct EngineHelperRoomsContractTests {
         }) else {
             Issue.record("expected .badReply for claude plan without provider host approval")
             return
+        }
+        // One-folder-per-seat invariant: delivery plans granting > 1 readOnly folder MUST be rejected.
+        guard case .failure(.helper(.badReply)) = try decodeTamperedPlan(mutateFence: { f in
+            f["readOnly"] = ["/tmp/proj-a", "/tmp/proj-b"]
+            f["needsIsolatedReadOnlyDir"] = false
+        }) else {
+            Issue.record("expected .badReply for delivery plan granting more than one readOnly folder")
+            return
+        }
+
+        // Stale retry attempt (attempt 1 sent while attempt 2 is active) surfaces invalid-transition refusal.
+        let staleAttemptReply: [String: Any] = [
+            "v": 4, "requestId": "req-stale", "operation": "rooms.delivery.record",
+            "outcome": "refused", "reason": "invalid-transition",
+        ]
+        let staleTransport = RecordingV4Transport(replies: [try JSONSerialization.data(withJSONObject: staleAttemptReply)])
+        let staleClient = EngineHelperRoomsClient(transport: staleTransport)
+        do {
+            _ = try await staleClient.recordRoomDeliveryDelivered(
+                roomId: "ops", deliveryRequestId: "room-ops-7-loc", messageSeq: 7, seat: "loc", body: "stale", attempt: 1
+            )
+            Issue.record("expected invalid-transition for stale attempt 1")
+        } catch let error as EngineHelperV4Error {
+            #expect(error == .refused(reason: "invalid-transition", operation: "rooms.delivery.record"))
+            #expect(staleTransport.recordedRequests.count == 1)
+            let sentPayload = staleTransport.recordedRequests[0].request["payload"] as! [String: Any]
+            #expect(sentPayload["attempt"] as? Int == 1)
         }
 
         // F2: Attempt < 1 is rejected client-side before touching transport.
@@ -849,22 +897,55 @@ struct EngineHelperRoomsContractTests {
         #expect(EngineHelperRoomsSettings(roomsDir: "", roomsKeyServiceName: "convo-core.rooms-key")
             .validateCumulativeV4Startup(memorySettings: nil, fenceSettings: nil, home: fakeHome.path) == .refusedInvalidTestKeyService)
 
-        // Half-configured v4 (roomsDir set without memory/fence settings) fails closed instead of silently downgrading.
+        // Half-configured v4 (roomsDir set without memory, fence, or logbook settings) fails closed instead of silently downgrading.
         let valid = EngineHelperRoomsSettings(roomsDir: roomsDir.path)
         #expect(valid.validateCumulativeV4Startup(memorySettings: nil, fenceSettings: nil, home: fakeHome.path) == .halfConfiguredV4)
 
+        let toolHomeDir = root.appendingPathComponent("test-tool-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: toolHomeDir, withIntermediateDirectories: true)
         let memSettings = EngineHelperMemorySettings(vaultDir: vaultDir.path, memoryDbPath: memDb, keysMode: .testKeychain)
         let fenceSettings = EngineHelperFenceSettings(
             decisionsDir: decDir.path,
             decisionsStorePath: decStore,
             snapshotsDir: snapDir.path,
-            keysMode: .testKeychain
+            keysMode: .testKeychain,
+            toolHome: toolHomeDir.path
         )
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: memSettings,
+            fenceSettings: fenceSettings,
+            logbookPath: nil,
+            home: fakeHome.path
+        ) == .halfConfiguredV4)
+        #expect(valid.validateCumulativeV4Startup(
+            memorySettings: memSettings,
+            fenceSettings: fenceSettings,
+            logbookPath: "   ",
+            home: fakeHome.path
+        ) == .halfConfiguredV4)
         #expect(valid.validateCumulativeV4Startup(
             memorySettings: memSettings,
             fenceSettings: fenceSettings,
             logbookPath: logbook,
             home: fakeHome.path
+        ) == nil)
+        // toolHome stays in overlap checks (must not overlap roomsDir), yet is OMITTED from requiredProtectedStorePaths deny list.
+        #expect(EngineHelperRoomsSettings(roomsDir: toolHomeDir.path).validateCumulativeV4Startup(
+            memorySettings: memSettings,
+            fenceSettings: fenceSettings,
+            logbookPath: logbook,
+            home: fakeHome.path
+        ) == .overlappingStores)
+        let deniedWithToolHome = try #require(valid.requiredProtectedStorePaths(
+            memorySettings: memSettings,
+            fenceSettings: fenceSettings,
+            logbookPath: logbook
+        ))
+        #expect(!deniedWithToolHome.contains { $0.hasSuffix("/test-tool-home") })
+        #expect(valid.requiredProtectedStorePaths(
+            memorySettings: memSettings,
+            fenceSettings: fenceSettings,
+            logbookPath: "   "
         ) == nil)
 
         // requiredProtectedStorePaths includes --rooms-dir AND SQLite/journal sidecars.
@@ -924,9 +1005,9 @@ struct EngineHelperRoomsContractTests {
         #expect(roleProtected.contains { $0.hasSuffix("/trace-logbook-shm") })
         #expect(roleProtected.contains { $0.hasSuffix("/decisions-store.journal.json") })
         #expect(EngineHelperRoomsSettings(roomsDir: extlessDecStore + ".journal.json")
-            .validateCumulativeV4Startup(memorySettings: extlessMem, fenceSettings: extlessFence, home: fakeHome.path) == .overlappingStores)
+            .validateCumulativeV4Startup(memorySettings: extlessMem, fenceSettings: extlessFence, logbookPath: extlessLogbook, home: fakeHome.path) == .overlappingStores)
         #expect(EngineHelperRoomsSettings(roomsDir: extlessMemDb + "-wal")
-            .validateCumulativeV4Startup(memorySettings: extlessMem, fenceSettings: extlessFence, home: fakeHome.path) == .overlappingStores)
+            .validateCumulativeV4Startup(memorySettings: extlessMem, fenceSettings: extlessFence, logbookPath: extlessLogbook, home: fakeHome.path) == .overlappingStores)
 
         // F5: Pairwise overlap between logbookPath and memoryDbPath is refused even when rooms/fence are distinct.
         #expect(valid.validateCumulativeV4Startup(
