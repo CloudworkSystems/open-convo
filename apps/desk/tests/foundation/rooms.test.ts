@@ -14,7 +14,10 @@ import {
   buildRoomTree,
   extractRoomTimeline,
   findMentionAutocomplete,
+  hasActiveDelivery,
   interruptedDeliveryMessage,
+  isApprovalDeniedDelivery,
+  mergeRoomEvents,
   roomTurnBudgetSummary,
   type RoomDetail,
   type RoomMember,
@@ -165,6 +168,19 @@ test('roomTurnBudgetSummary, extractRoomTimeline, and interruptedDeliveryMessage
     error: 'host-approval-denied',
   });
   assert.match(approvalPaused, /approval/);
+  assert.equal(isApprovalDeniedDelivery({ messageSeq: 10, seat: 'oc', deliveryRequestId: 'r1', error: 'host-approval-denied' }), true);
+  assert.equal(isApprovalDeniedDelivery({ messageSeq: 10, seat: 'oc', deliveryRequestId: 'r1', error: 'interrupted-before-completion' }), false);
+
+  // F10: `status: "none"` halted entry is NOT an active delivery.
+  assert.equal(hasActiveDelivery({ pendingDeliveries: [{ messageSeq: 10, seat: 'oc', deliveryRequestId: 'r1', status: 'none' }] }), false);
+  assert.equal(hasActiveDelivery({ pendingDeliveries: [{ messageSeq: 10, seat: 'oc', deliveryRequestId: 'r1', status: 'sent' }] }), true);
+
+  // F3: mergeRoomEvents keeps ascending seq order without duplicates across pages.
+  const merged = mergeRoomEvents(
+    [{ seq: 2, id: 'e2', at: 't2', type: 'message' }, { seq: 1, id: 'e1', at: 't1', type: 'created' }],
+    [{ seq: 3, id: 'e3', at: 't3', type: 'message' }, { seq: 2, id: 'e2', at: 't2', type: 'message' }],
+  );
+  assert.deepEqual(merged.map((e) => e.seq), [1, 2, 3]);
 });
 
 test('WebView rooms port admits ONLY the 6 allowed operations and keeps zero authority surface', async () => {
@@ -278,13 +294,25 @@ test('RoomsWorkspace renders empty state, active three-project room, Stop, Retry
       initialRooms: [
         { roomId: 'fit', roomRevision: 8, title: 'Three-Project Trial Room', lead: 'oc', memberCount: 4, domains: ['product'], parent: null, hasFolder: true, pendingSubthread: true },
       ],
-      initialRoom: SAMPLE_ROOM,
+      initialRoomsTruncated: true,
+      initialRoomsNextCursor: 'fit',
+      initialRoom: {
+        ...SAMPLE_ROOM,
+        unknownDeliveries: [
+          ...SAMPLE_ROOM.unknownDeliveries,
+          { messageSeq: 10, seat: 'oc', deliveryRequestId: 'room-fit-10-oc', error: 'host-approval-denied' },
+        ],
+      },
     }),
   );
   assert.match(activeHtml, /Three-Project Trial Room/);
   assert.match(activeHtml, /data-room-domains="fit"/);
   assert.match(activeHtml, /data-header-domains="true"/);
   assert.match(activeHtml, /rooms-domain-badge">product</);
+  assert.match(activeHtml, /data-rooms-load-more="true"/);
+  assert.match(activeHtml, /data-rooms-refresh="sidebar"/);
+  assert.match(activeHtml, /data-review-approval="room-fit-10-oc"/);
+  assert.match(activeHtml, /Review Approval…/);
   assert.match(activeHtml, /@oc/);
   assert.match(activeHtml, /Open Convo/);
   assert.match(activeHtml, /2 of 3 turns used/);

@@ -351,6 +351,24 @@ export function extractRoomTimeline(events: readonly RoomEvent[]): RoomTimelineI
   return items;
 }
 
+/** True when a room has an actively running or awaiting-approval delivery (excludes halted `status: "none"` entries). */
+export function hasActiveDelivery(room: Pick<RoomDetail, 'pendingDeliveries'>): boolean {
+  return room.pendingDeliveries.some((d) => d.status === 'sent' || d.status === 'retry-pending');
+}
+
+/** True when an interrupted delivery paused because provider host or metered-spend approval was denied. */
+export function isApprovalDeniedDelivery(item: RoomUnknownDelivery): boolean {
+  return item.error === 'host-approval-denied' || item.error === 'metered-spend-denied';
+}
+
+/** Merges multiple `rooms.get` event pages cleanly in ascending `seq` order without duplicates. */
+export function mergeRoomEvents(existing: readonly RoomEvent[], incoming: readonly RoomEvent[]): RoomEvent[] {
+  const bySeq = new Map<number, RoomEvent>();
+  for (const ev of existing) bySeq.set(ev.seq, ev);
+  for (const ev of incoming) bySeq.set(ev.seq, ev);
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
 /** Plain-English wording for interrupted deliveries (`unknownDeliveries`) shown with explicit Retry. */
 export function interruptedDeliveryMessage(item: RoomUnknownDelivery): string {
   if (item.error === 'reply-too-long') {

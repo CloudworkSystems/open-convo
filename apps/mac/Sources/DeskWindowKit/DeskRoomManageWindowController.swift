@@ -1,6 +1,12 @@
 import AppKit
 import Foundation
 
+/// Top-aligned document container for `NSScrollView` so sidebar room rows measure
+/// nonzero width and height under Auto Layout.
+private final class DeskRoomListDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// Native AppKit Meeting Rooms Manager window controller (docs/plans/engine-join-rooms.md, PR 3).
 ///
 /// Owns all room authority mutations exclusively inside native AppKit:
@@ -72,6 +78,7 @@ public final class DeskRoomManageWindowController: NSWindowController {
     let subthreadBadgeLabel = NSTextField(labelWithString: "Pending Subthread Proposal")
     let subthreadTitleLabel = NSTextField(wrappingLabelWithString: "")
     let subthreadMetaLabel = NSTextField(wrappingLabelWithString: "")
+    let subthreadBriefLabel = NSTextField(wrappingLabelWithString: "")
     let subthreadNoteField = NSTextField(string: "")
     let confirmSubthreadButton = NSButton(title: "Confirm (C)", target: nil, action: nil)
     let correctSubthreadButton = NSButton(title: "Correct (E)", target: nil, action: nil)
@@ -159,9 +166,29 @@ public final class DeskRoomManageWindowController: NSWindowController {
         }
         let chars = event.charactersIgnoringModifiers ?? ""
         let keyCode = event.keyCode
-        let isSubthreadKey = keyCode == 123 || keyCode == 124 || keyCode == 36 || keyCode == 76 || keyCode == 49
-            || chars.lowercased() == "c" || chars.lowercased() == "e"
-        guard isSubthreadKey else { return false }
+        let isActivateKey = (keyCode == 36 || keyCode == 76 || keyCode == 49)
+        let isArrowKey = (keyCode == 123 || keyCode == 124)
+        let isLetterShortcut = (chars.lowercased() == "c" || chars.lowercased() == "e")
+        guard isActivateKey || isArrowKey || isLetterShortcut else { return false }
+
+        // F4: When an AppKit control has focus, let Space/Return activate THAT exact control
+        // (synchronizing verdict if it's Confirm/Correct, or letting AppKit handle other controls).
+        if isActivateKey, let responder = window?.firstResponder {
+            if responder === confirmSubthreadButton {
+                if event.isARepeat { return true }
+                submitSubthreadFromKeyboard(verdict: .confirmed)
+                return true
+            }
+            if responder === correctSubthreadButton {
+                if event.isARepeat { return true }
+                submitSubthreadFromKeyboard(verdict: .corrected)
+                return true
+            }
+            if responder is NSControl {
+                return false
+            }
+        }
+
         if event.isARepeat {
             return true
         }
@@ -174,11 +201,22 @@ public final class DeskRoomManageWindowController: NSWindowController {
                 isRepeat: false,
                 note: note
             )
-            if self.model.bannerMessage == nil, (keyCode == 36 || keyCode == 76 || keyCode == 49 || chars.lowercased() == "c" || chars.lowercased() == "e") {
+            if self.model.bannerMessage == nil, (isActivateKey || isLetterShortcut) {
                 self.subthreadNoteField.stringValue = ""
             }
         }
         return true
+    }
+
+    private func submitSubthreadFromKeyboard(verdict: DeskRoomSubthreadVerdict) {
+        let note = subthreadNoteField.stringValue
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.model.decideSelectedSubthread(verdict: verdict, note: note)
+            if self.model.bannerMessage == nil {
+                self.subthreadNoteField.stringValue = ""
+            }
+        }
     }
 
     // MARK: - Default Native Pickers
@@ -238,23 +276,28 @@ public final class DeskRoomManageWindowController: NSWindowController {
         statusNoteLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         statusNoteLabel.textColor = .secondaryLabelColor
 
-        // Sidebar
+        // Sidebar: F1 flipped document view pinned to scroll viewport width and sized by rows.
         roomsStack.orientation = .vertical
         roomsStack.alignment = .leading
         roomsStack.spacing = 4
         roomsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let roomsClip = NSView()
-        roomsClip.addSubview(roomsStack)
-        NSLayoutConstraint.activate([
-            roomsStack.topAnchor.constraint(equalTo: roomsClip.topAnchor, constant: 6),
-            roomsStack.leadingAnchor.constraint(equalTo: roomsClip.leadingAnchor, constant: 6),
-            roomsStack.trailingAnchor.constraint(equalTo: roomsClip.trailingAnchor, constant: -6),
-            roomsStack.bottomAnchor.constraint(lessThanOrEqualTo: roomsClip.bottomAnchor, constant: -6),
-        ])
-        roomsScroll.documentView = roomsClip
+        let roomsDocument = DeskRoomListDocumentView()
+        roomsDocument.translatesAutoresizingMaskIntoConstraints = false
+        roomsDocument.addSubview(roomsStack)
+        roomsScroll.documentView = roomsDocument
         roomsScroll.hasVerticalScroller = true
         roomsScroll.borderType = .bezelBorder
+        NSLayoutConstraint.activate([
+            roomsDocument.leadingAnchor.constraint(equalTo: roomsScroll.contentView.leadingAnchor),
+            roomsDocument.trailingAnchor.constraint(equalTo: roomsScroll.contentView.trailingAnchor),
+            roomsDocument.topAnchor.constraint(equalTo: roomsScroll.contentView.topAnchor),
+            roomsDocument.widthAnchor.constraint(equalTo: roomsScroll.contentView.widthAnchor),
+            roomsStack.topAnchor.constraint(equalTo: roomsDocument.topAnchor, constant: 6),
+            roomsStack.leadingAnchor.constraint(equalTo: roomsDocument.leadingAnchor, constant: 6),
+            roomsStack.trailingAnchor.constraint(equalTo: roomsDocument.trailingAnchor, constant: -6),
+            roomsStack.bottomAnchor.constraint(equalTo: roomsDocument.bottomAnchor, constant: -6),
+        ])
 
         newRoomButton.target = self
         newRoomButton.action = #selector(openCreateRoomPanel)
@@ -436,6 +479,8 @@ public final class DeskRoomManageWindowController: NSWindowController {
         subthreadTitleLabel.font = .boldSystemFont(ofSize: NSFont.systemFontSize + 1)
         subthreadMetaLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         subthreadMetaLabel.textColor = .secondaryLabelColor
+        subthreadBriefLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
+        subthreadBriefLabel.isSelectable = true
         subthreadNoteField.placeholderString = "Optional note or correction lesson for the lead…"
         subthreadKeyboardHintLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         subthreadKeyboardHintLabel.textColor = .secondaryLabelColor
@@ -455,6 +500,7 @@ public final class DeskRoomManageWindowController: NSWindowController {
             subthreadBadgeLabel,
             subthreadTitleLabel,
             subthreadMetaLabel,
+            subthreadBriefLabel,
             subthreadNoteField,
             buttonsRow,
             subthreadKeyboardHintLabel,
@@ -589,6 +635,7 @@ public final class DeskRoomManageWindowController: NSWindowController {
             seatsListStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
+        let editEnabled = model.canEditSelectedRoom
         let agents = room.agentMembers
         if agents.isEmpty {
             seatsListStack.addArrangedSubview(NSTextField(wrappingLabelWithString: DeskEngineRoomsWording.emptySeats))
@@ -601,21 +648,22 @@ public final class DeskRoomManageWindowController: NSWindowController {
                 let label = NSTextField(labelWithString: "@\(member.name) (\(lane))\(speaks)\(folder)\(leadMark)")
                 let removeBtn = NSButton(title: "Remove", target: self, action: #selector(removeSeatPressed(_:)))
                 removeBtn.identifier = NSUserInterfaceItemIdentifier(member.name)
-                removeBtn.isEnabled = model.canMutate
+                removeBtn.isEnabled = editEnabled
                 let row = NSStackView(views: [label, removeBtn])
                 row.orientation = .horizontal
                 row.spacing = 8
                 seatsListStack.addArrangedSubview(row)
             }
         }
-        addSeatButton.isEnabled = model.canMutate
-        pickSeatFolderButton.isEnabled = model.canMutate
+        addSeatButton.isEnabled = editEnabled
+        pickSeatFolderButton.isEnabled = editEnabled
     }
 
     private func renderFolders(_ room: DeskRoomDetail) {
+        let editEnabled = model.canEditSelectedRoom
         roomFolderValueLabel.stringValue = room.folder ?? "(No room folder attached)"
-        attachFolderButton.isEnabled = model.canMutate
-        detachFolderButton.isEnabled = model.canMutate && room.folder != nil
+        attachFolderButton.isEnabled = editEnabled
+        detachFolderButton.isEnabled = editEnabled && room.folder != nil
 
         for view in readFirstListStack.arrangedSubviews {
             readFirstListStack.removeArrangedSubview(view)
@@ -628,14 +676,14 @@ public final class DeskRoomManageWindowController: NSWindowController {
                 let label = NSTextField(labelWithString: file)
                 let removeBtn = NSButton(title: "Remove", target: self, action: #selector(removeReadFirstPressed(_:)))
                 removeBtn.identifier = NSUserInterfaceItemIdentifier(file)
-                removeBtn.isEnabled = model.canMutate
+                removeBtn.isEnabled = editEnabled
                 let row = NSStackView(views: [label, removeBtn])
                 row.orientation = .horizontal
                 row.spacing = 8
                 readFirstListStack.addArrangedSubview(row)
             }
         }
-        addReadFirstButton.isEnabled = model.canMutate && room.readFirst.count < DeskEngineRoomsWording.maxReadFirstFiles
+        addReadFirstButton.isEnabled = editEnabled && room.readFirst.count < DeskEngineRoomsWording.maxReadFirstFiles
     }
 
     private func renderSettings(_ room: DeskRoomDetail) {
@@ -651,9 +699,10 @@ public final class DeskRoomManageWindowController: NSWindowController {
                 leadPopup.select(item)
             }
         }
-        saveDomainsButton.isEnabled = model.canMutate
-        saveParentButton.isEnabled = model.canMutate
-        saveLeadButton.isEnabled = model.canMutate && !room.agentMembers.isEmpty
+        let editEnabled = model.canEditSelectedRoom
+        saveDomainsButton.isEnabled = editEnabled
+        saveParentButton.isEnabled = editEnabled
+        saveLeadButton.isEnabled = editEnabled && !room.agentMembers.isEmpty
     }
 
     private func renderSubthreads(_ room: DeskRoomDetail) {
@@ -666,6 +715,14 @@ public final class DeskRoomManageWindowController: NSWindowController {
         subthreadCardBox.isHidden = false
         subthreadTitleLabel.stringValue = pending.title
         subthreadMetaLabel.stringValue = "Subthread ID: \(pending.roomId) · Proposed by @\(pending.by)"
+        if let loaded = model.selectedSubthreadDetail, loaded.roomId == pending.roomId {
+            let brief = loaded.proposalBrief?.trimmingCharacters(in: .whitespacesAndNewlines)
+            subthreadBriefLabel.stringValue = (brief?.isEmpty == false)
+                ? "Proposed brief: \(brief!)"
+                : "Proposed brief: (no extra brief text provided)"
+        } else {
+            subthreadBriefLabel.stringValue = "Loading proposed brief…"
+        }
 
         let enabled = model.canDecideSelectedSubthread
         let buttons: [(DeskRoomSubthreadVerdict, NSButton)] = [

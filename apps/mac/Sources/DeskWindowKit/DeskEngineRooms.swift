@@ -223,6 +223,8 @@ public struct DeskRoomDetail: Equatable, Sendable, Identifiable {
     public var readFirst: [String]
     public var origin: DeskRoomOrigin?
     public var intent: DeskRoomIntent?
+    /// Proposed interpretation brief shown on the native subthread decision card before Confirm/Correct.
+    public var proposalBrief: String?
     public var members: [DeskRoomMember]
     public var halted: [String]?
     public var unknownDeliveries: [DeskRoomUnknownDelivery]
@@ -251,6 +253,7 @@ public struct DeskRoomDetail: Equatable, Sendable, Identifiable {
                 readFirst: [String] = [],
                 origin: DeskRoomOrigin? = nil,
                 intent: DeskRoomIntent? = nil,
+                proposalBrief: String? = nil,
                 members: [DeskRoomMember] = [DeskRoomMember(name: "owner", kind: .owner)],
                 halted: [String]? = nil,
                 unknownDeliveries: [DeskRoomUnknownDelivery] = [],
@@ -268,6 +271,7 @@ public struct DeskRoomDetail: Equatable, Sendable, Identifiable {
         self.readFirst = readFirst
         self.origin = origin
         self.intent = intent
+        self.proposalBrief = proposalBrief
         self.members = members
         self.halted = halted
         self.unknownDeliveries = unknownDeliveries
@@ -480,13 +484,19 @@ public final class DeskRoomManagerModel {
     /// Focused subthread verdict button in the clickable decision card (keyboard + mouse).
     public private(set) var focusedSubthreadVerdict: DeskRoomSubthreadVerdict = .confirmed
     public private(set) var selectedSubthreadId: String?
+    /// Loaded child subthread detail carrying its `proposalBrief` and authoritative `roomRevision`.
+    public private(set) var selectedSubthreadDetail: DeskRoomDetail?
 
     public private(set) var isLoading: Bool = false
+    public private(set) var isLoadingDetail: Bool = false
     public private(set) var isMutating: Bool = false
     public private(set) var blockingError: DeskRoomManagerError?
     public private(set) var lastError: DeskRoomManagerError?
     public private(set) var bannerMessage: String?
     public private(set) var statusNote: String?
+
+    private var detailLoadGeneration: Int = 0
+    private var subthreadLoadGeneration: Int = 0
 
     public var onChange: (() -> Void)?
 
@@ -495,15 +505,25 @@ public final class DeskRoomManagerModel {
     }
 
     public var canMutate: Bool {
-        guard !isMutating else { return false }
+        guard !isMutating, !isLoadingDetail else { return false }
         if let blockingError, blockingError.disablesRoomWrites {
             return false
         }
         return true
     }
 
+    public var canEditSelectedRoom: Bool {
+        guard canMutate, let room = selectedRoom, room.roomId == selectedRoomId else { return false }
+        return true
+    }
+
     public var canDecideSelectedSubthread: Bool {
-        guard canMutate, selectedSubthread != nil else { return false }
+        guard canEditSelectedRoom,
+              let target = selectedSubthread,
+              let loaded = selectedSubthreadDetail,
+              loaded.roomId == target.roomId else {
+            return false
+        }
         return true
     }
 
@@ -615,9 +635,10 @@ public final class DeskRoomManagerModel {
         onChange?()
     }
 
-    public func selectSubthread(roomId: String?) {
+    public func selectSubthread(roomId: String?) async {
         selectedSubthreadId = roomId
         focusedSubthreadVerdict = .confirmed
+        await loadSelectedSubthreadDetail()
         onChange?()
     }
 
@@ -726,7 +747,7 @@ public final class DeskRoomManagerModel {
                         model rawModel: String? = nil,
                         folder rawFolder: String? = nil,
                         speaksFor rawSpeaksFor: String? = nil) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard DeskEngineRoomsWording.isValidIdentifier(name), name != "owner" else {
             applyError(.invalidInput(
@@ -761,7 +782,7 @@ public final class DeskRoomManagerModel {
     }
 
     public func removeSeat(name rawName: String) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !name.isEmpty, name != "owner" else {
             applyError(.invalidInput("The owner seat cannot be removed."))
@@ -776,7 +797,7 @@ public final class DeskRoomManagerModel {
     }
 
     public func attachRoomFolder(_ folder: String?) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let cleaned = trimmedOrNil(folder)
         await runMutation { [provider] in
             await provider.attachFolder(roomId: room.roomId, expectedRevision: room.roomRevision, folder: cleaned)
@@ -787,7 +808,7 @@ public final class DeskRoomManagerModel {
     }
 
     public func setReadFirstFiles(_ files: [String]) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let cleaned = files.compactMap(trimmedOrNil)
         guard cleaned.count <= DeskEngineRoomsWording.maxReadFirstFiles else {
             applyError(.invalidInput(
@@ -804,7 +825,7 @@ public final class DeskRoomManagerModel {
     }
 
     public func setDomains(_ rawDomains: [String]) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let domains = normalizeDomains(rawDomains)
         await runMutation { [provider] in
             await provider.setDomains(roomId: room.roomId, expectedRevision: room.roomRevision, domains: domains)
@@ -814,7 +835,7 @@ public final class DeskRoomManagerModel {
     }
 
     public func setParent(_ rawParent: String?) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let parent = trimmedOrNil(rawParent)?.lowercased()
         if parent == room.roomId {
             applyError(.invalidInput("A room cannot be nested inside itself."))
@@ -830,7 +851,7 @@ public final class DeskRoomManagerModel {
     }
 
     public func setLead(name rawName: String) async {
-        guard canMutate, let room = selectedRoom else { return }
+        guard canEditSelectedRoom, let room = selectedRoom else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard room.agentMembers.contains(where: { $0.name == name }) else {
             applyError(.invalidInput("Choose an agent seat already in this room to be lead."))
@@ -845,32 +866,19 @@ public final class DeskRoomManagerModel {
     }
 
     public func decideSelectedSubthread(verdict: DeskRoomSubthreadVerdict, note rawNote: String? = nil) async {
-        guard canMutate, let target = selectedSubthread else { return }
+        guard canDecideSelectedSubthread,
+              let target = selectedSubthread,
+              let loadedSubthread = selectedSubthreadDetail,
+              loadedSubthread.roomId == target.roomId else { return }
         let note = trimmedOrNil(rawNote)
 
         isMutating = true
         bannerMessage = nil
         onChange?()
 
-        // Fetch target subthread revision if we are viewing it from its parent room.
-        let targetRevision: Int
-        if let current = selectedRoom, current.roomId == target.roomId {
-            targetRevision = current.roomRevision
-        } else {
-            switch await provider.getRoom(roomId: target.roomId) {
-            case .success(let childDetail):
-                targetRevision = childDetail.roomRevision
-            case .failure(let error):
-                isMutating = false
-                applyError(error)
-                onChange?()
-                return
-            }
-        }
-
         let result = await provider.decideSubthread(
             roomId: target.roomId,
-            expectedRevision: targetRevision,
+            expectedRevision: loadedSubthread.roomRevision,
             verdict: verdict,
             note: note
         )
@@ -896,10 +904,26 @@ public final class DeskRoomManagerModel {
     // MARK: - Internals
 
     private func loadRoomDetail(roomId: String) async {
-        selectedRoomId = roomId
+        detailLoadGeneration += 1
+        let generation = detailLoadGeneration
+        // F5: Clear previous detail atomically while loading a different room so failed or
+        // in-flight switches never allow edits against the room we just left.
+        if selectedRoom?.roomId != roomId {
+            selectedRoom = nil
+            selectedRoomId = nil
+            selectedSubthreadId = nil
+            selectedSubthreadDetail = nil
+        }
+        isLoadingDetail = true
+        onChange?()
+
         let result = await provider.getRoom(roomId: roomId)
+        guard generation == detailLoadGeneration else { return }
+        isLoadingDetail = false
+
         switch result {
         case .success(let detail):
+            selectedRoomId = detail.roomId
             selectedRoom = detail
             upsertSummary(from: detail)
             if detail.isUnconfirmedSubthread {
@@ -911,7 +935,37 @@ public final class DeskRoomManagerModel {
                 selectedSubthreadId = detail.pendingSubthreads.first?.roomId
             }
             focusedSubthreadVerdict = .confirmed
+            await loadSelectedSubthreadDetail()
         case .failure(let error):
+            selectedRoomId = nil
+            selectedRoom = nil
+            selectedSubthreadId = nil
+            selectedSubthreadDetail = nil
+            applyError(error)
+        }
+    }
+
+    /// Loads the selected pending subthread's full detail (including its `proposalBrief` and
+    /// authoritative `roomRevision`) so the decision card shows what is being confirmed/corrected (F8).
+    private func loadSelectedSubthreadDetail() async {
+        subthreadLoadGeneration += 1
+        let generation = subthreadLoadGeneration
+        guard let target = selectedSubthread else {
+            selectedSubthreadDetail = nil
+            return
+        }
+        if let room = selectedRoom, room.roomId == target.roomId {
+            selectedSubthreadDetail = room
+            return
+        }
+        selectedSubthreadDetail = nil
+        let result = await provider.getRoom(roomId: target.roomId)
+        guard generation == subthreadLoadGeneration else { return }
+        switch result {
+        case .success(let childDetail):
+            selectedSubthreadDetail = childDetail
+        case .failure(let error):
+            selectedSubthreadDetail = nil
             applyError(error)
         }
     }

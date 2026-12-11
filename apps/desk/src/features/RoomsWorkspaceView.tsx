@@ -13,17 +13,25 @@ import {
   extractRoomTimeline,
   findMentionAutocomplete,
   haltedTurnMessage,
+  hasActiveDelivery,
   interruptedDeliveryMessage,
+  isApprovalDeniedDelivery,
+  mergeRoomEvents,
   ROOMS_MAX_BODY_CHARS,
   roomTurnBudgetSummary,
   type RoomDetail,
+  type RoomEvent,
   type RoomSummary,
   type RoomsViewError,
 } from '../domain/rooms';
 
+const MAX_EVENT_PAGES = 20;
+
 export interface RoomsWorkspaceProps {
   readonly port: RoomsHostPort;
   readonly initialRooms?: readonly RoomSummary[];
+  readonly initialRoomsTruncated?: boolean;
+  readonly initialRoomsNextCursor?: string | null;
   readonly initialRoom?: RoomDetail | null;
   readonly initialError?: RoomsViewError | null;
   readonly autoLoad?: boolean;
@@ -32,33 +40,76 @@ export interface RoomsWorkspaceProps {
 export function RoomsWorkspace({
   port,
   initialRooms = [],
+  initialRoomsTruncated = false,
+  initialRoomsNextCursor = null,
   initialRoom = null,
   initialError = null,
   autoLoad = true,
 }: RoomsWorkspaceProps) {
   const [rooms, setRooms] = useState<readonly RoomSummary[]>(initialRooms);
+  const [roomsTruncated, setRoomsTruncated] = useState(initialRoomsTruncated);
+  const [roomsNextCursor, setRoomsNextCursor] = useState<string | null>(initialRoomsNextCursor);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(initialRoom?.roomId ?? initialRooms[0]?.roomId ?? null);
   const [room, setRoom] = useState<RoomDetail | null>(initialRoom);
   const [error, setError] = useState<RoomsViewError | null>(initialError);
   const [notice, setNotice] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
+  // F6: Store unsent composer drafts per roomId so switching rooms never sends room A's draft into room B.
+  const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
   const [caretIndex, setCaretIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [loadingMoreRooms, setLoadingMoreRooms] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // F11: Monotonic load sequence & selectedRoomId ref so superseded reads never overwrite a newer room switch.
+  const loadSeqRef = useRef(0);
+  const selectedRoomIdRef = useRef<string | null>(selectedRoomId);
+  selectedRoomIdRef.current = selectedRoomId;
+
+  const draft = selectedRoomId ? (draftsByRoom[selectedRoomId] ?? '') : '';
+
+  const setDraftForRoom = (roomId: string, value: string) => {
+    setDraftsByRoom((prev) => ({ ...prev, [roomId]: value }));
+  };
 
   const loadRoom = async (roomId: string, options?: { readonly preserveError?: boolean }) => {
-    const result = await port.getRoom(roomId);
-    if (result.ok) {
-      setRoom(result.value);
-      setSelectedRoomId(result.value.roomId);
-      if (!options?.preserveError) {
-        setError(null);
+    const seq = ++loadSeqRef.current;
+    setSelectedRoomId(roomId);
+    selectedRoomIdRef.current = roomId;
+    setDismissedMentionKey(null);
+
+    // F3: Follow `nextAfterSeq` so rooms with >50 events always load the latest messages in seq order.
+    let combinedEvents: RoomEvent[] = [];
+    let latestDetail: RoomDetail | null = null;
+    let cursor: number | undefined = undefined;
+
+    for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
+      const result = await port.getRoom(roomId, cursor !== undefined ? { afterSeq: cursor } : undefined);
+      if (seq !== loadSeqRef.current) return;
+      if (!result.ok) {
+        setError(result.error);
+        if (room?.roomId !== roomId) {
+          setRoom(null);
+        }
+        return;
       }
-    } else {
-      setError(result.error);
+      latestDetail = result.value;
+      combinedEvents = mergeRoomEvents(combinedEvents, result.value.events);
+      if (!result.value.truncated || typeof result.value.nextAfterSeq !== 'number') {
+        break;
+      }
+      if (cursor !== undefined && result.value.nextAfterSeq <= cursor) {
+        break;
+      }
+      cursor = result.value.nextAfterSeq;
+    }
+
+    if (seq !== loadSeqRef.current || !latestDetail) return;
+    setRoom({ ...latestDetail, events: combinedEvents });
+    setSelectedRoomId(latestDetail.roomId);
+    if (!options?.preserveError) {
+      setError(null);
     }
   };
 
@@ -69,6 +120,8 @@ export function RoomsWorkspace({
       return;
     }
     setRooms(result.value.rooms);
+    setRoomsTruncated(Boolean(result.value.truncated));
+    setRoomsNextCursor(result.value.nextCursor ?? null);
     setError(null);
     const targetId = preserveId && result.value.rooms.some((r) => r.roomId === preserveId)
       ? preserveId
@@ -81,16 +134,56 @@ export function RoomsWorkspace({
     }
   };
 
+  // F9: Append subsequent room-list pages via `nextCursor` so rooms beyond 50 remain reachable.
+  const handleLoadMoreRooms = async () => {
+    if (loadingMoreRooms || !roomsTruncated || !roomsNextCursor) return;
+    setLoadingMoreRooms(true);
+    const result = await port.listRooms({ cursor: roomsNextCursor });
+    setLoadingMoreRooms(false);
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    setRooms((prev) => {
+      const seen = new Set(prev.map((r) => r.roomId));
+      const appended = result.value.rooms.filter((r) => !seen.has(r.roomId));
+      return [...prev, ...appended];
+    });
+    setRoomsTruncated(Boolean(result.value.truncated));
+    setRoomsNextCursor(result.value.nextCursor ?? null);
+  };
+
   useEffect(() => {
     if (!autoLoad) return;
-    void refreshRooms(selectedRoomId);
+    void refreshRooms(selectedRoomIdRef.current);
+  }, [autoLoad]);
+
+  // F2: Refresh room list & selected room when Desk regains focus after native Room Manager edits.
+  useEffect(() => {
+    if (!autoLoad || typeof window === 'undefined') return;
+    const onFocus = () => { void refreshRooms(selectedRoomIdRef.current); };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void refreshRooms(selectedRoomIdRef.current);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [autoLoad]);
 
   const tree = buildRoomTree(rooms);
   const agentMembers = room ? room.members.filter((m) => m.kind === 'lane') : [];
   const budget = room ? roomTurnBudgetSummary(room) : null;
   const timeline = room ? extractRoomTimeline(room.events) : [];
-  const activeDelivery = Boolean(room && room.pendingDeliveries.length > 0);
+  const activeDelivery = Boolean(room && hasActiveDelivery(room));
   const writesDisabled = Boolean(error?.disablesWrites);
   const rawMentionMatch = room ? findMentionAutocomplete(draft, caretIndex, room.members) : null;
   const rawMentionKey = rawMentionMatch
@@ -102,9 +195,9 @@ export function RoomsWorkspace({
     : 0;
 
   const insertMention = (seatName: string) => {
-    if (!mentionMatch) return;
+    if (!mentionMatch || !room) return;
     const completed = applyMentionCompletion(draft, mentionMatch, seatName);
-    setDraft(completed.draft);
+    setDraftForRoom(room.roomId, completed.draft);
     setCaretIndex(completed.caretIndex);
     setMentionIndex(0);
     setDismissedMentionKey(null);
@@ -128,12 +221,13 @@ export function RoomsWorkspace({
     if (port.retryConnection) {
       await port.retryConnection();
     }
-    await refreshRooms(selectedRoomId);
+    await refreshRooms(selectedRoomIdRef.current);
   };
 
   const handleSend = async () => {
     if (!room || writesDisabled || busy) return;
-    const body = draft.trim();
+    const targetRoomId = room.roomId;
+    const body = (draftsByRoom[targetRoomId] ?? '').trim();
     if (!body) return;
     if (body.length > ROOMS_MAX_BODY_CHARS) {
       setError({
@@ -146,54 +240,74 @@ export function RoomsWorkspace({
     }
     setBusy(true);
     setNotice(null);
-    const result = await port.say(room.roomId, body, room.roomRevision);
+    const result = await port.say(targetRoomId, body, room.roomRevision);
     setBusy(false);
     if (!result.ok) {
       setError(result.error);
-      if (result.error.refreshSuggested) {
-        await loadRoom(room.roomId, { preserveError: true });
+      if (result.error.refreshSuggested && selectedRoomIdRef.current === targetRoomId) {
+        await loadRoom(targetRoomId, { preserveError: true });
       }
       return;
     }
-    setDraft('');
-    setCaretIndex(0);
-    setError(null);
-    if (result.value.unavailable.length > 0) {
-      setNotice(`Not in this room: ${result.value.unavailable.map((n) => `@${n}`).join(', ')}. No seats were created.`);
+    setDraftForRoom(targetRoomId, '');
+    if (selectedRoomIdRef.current === targetRoomId) {
+      setCaretIndex(0);
+      setError(null);
+      if (result.value.unavailable.length > 0) {
+        setNotice(`Not in this room: ${result.value.unavailable.map((n) => `@${n}`).join(', ')}. No seats were created.`);
+      }
+      await loadRoom(targetRoomId);
     }
-    await loadRoom(room.roomId);
   };
 
   const handleStop = async () => {
     if (!room || stopping) return;
+    const targetRoomId = room.roomId;
     setStopping(true);
-    const result = await port.stop(room.roomId);
+    const result = await port.stop(targetRoomId);
     setStopping(false);
     if (!result.ok) {
       setError(result.error);
       return;
     }
-    setNotice('Stopped the active room reply.');
-    await loadRoom(room.roomId);
+    // F10: Only report stopped when the native coordinator actually stopped a running turn.
+    setNotice(
+      result.value.stopped
+        ? 'Stopped the active room reply.'
+        : 'No active reply was running — refreshed the latest room state.',
+    );
+    if (selectedRoomIdRef.current === targetRoomId) {
+      await loadRoom(targetRoomId);
+    }
   };
 
   const handleRetryDelivery = async (deliveryRequestId: string) => {
     if (!room || writesDisabled || busy) return;
+    const targetRoomId = room.roomId;
     setBusy(true);
-    const result = await port.retryDelivery(room.roomId, deliveryRequestId, room.roomRevision);
+    const result = await port.retryDelivery(targetRoomId, deliveryRequestId, room.roomRevision);
     setBusy(false);
     if (!result.ok) {
       setError(result.error);
-      if (result.error.refreshSuggested) {
-        await loadRoom(room.roomId, { preserveError: true });
+      if (result.error.refreshSuggested && selectedRoomIdRef.current === targetRoomId) {
+        await loadRoom(targetRoomId, { preserveError: true });
       }
       return;
     }
-    setError(null);
-    await loadRoom(room.roomId);
+    if (selectedRoomIdRef.current === targetRoomId) {
+      setError(null);
+      await loadRoom(targetRoomId);
+    }
   };
 
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // F12: Check Cmd+Enter / Ctrl+Enter send shortcut BEFORE mention completion so messages
+    // ending with `@seat` still send immediately when the owner presses Cmd+Enter.
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      void handleSend();
+      return;
+    }
     if (mentionMatch) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -205,7 +319,7 @@ export function RoomsWorkspace({
         setMentionIndex((idx) => (idx - 1 + mentionMatch.candidates.length) % mentionMatch.candidates.length);
         return;
       }
-      if (event.key === 'Enter' || event.key === 'Tab') {
+      if ((event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) || event.key === 'Tab') {
         event.preventDefault();
         insertMention(mentionMatch.candidates[clampedMentionIndex].name);
         return;
@@ -216,10 +330,6 @@ export function RoomsWorkspace({
         return;
       }
     }
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      void handleSend();
-    }
   };
 
   return (
@@ -227,14 +337,24 @@ export function RoomsWorkspace({
       <aside className="rooms-sidebar" aria-label="Room list">
         <div className="rooms-sidebar-header">
           <h2>Meeting Rooms</h2>
-          <button
-            type="button"
-            className="rooms-button"
-            data-rooms-manage-open="sidebar"
-            onClick={() => void handleOpenManager()}
-          >
-            Manage rooms…
-          </button>
+          <div className="rooms-header-actions">
+            <button
+              type="button"
+              className="rooms-button"
+              data-rooms-refresh="sidebar"
+              onClick={() => void refreshRooms(selectedRoomIdRef.current)}
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="rooms-button"
+              data-rooms-manage-open="sidebar"
+              onClick={() => void handleOpenManager()}
+            >
+              Manage rooms…
+            </button>
+          </div>
         </div>
 
         {tree.length === 0 ? (
@@ -283,6 +403,18 @@ export function RoomsWorkspace({
               );
             })}
           </ul>
+        )}
+
+        {roomsTruncated && roomsNextCursor && (
+          <button
+            type="button"
+            className="rooms-button"
+            data-rooms-load-more="true"
+            disabled={loadingMoreRooms}
+            onClick={() => void handleLoadMoreRooms()}
+          >
+            {loadingMoreRooms ? 'Loading…' : 'Load more rooms'}
+          </button>
         )}
       </aside>
 
@@ -457,25 +589,39 @@ export function RoomsWorkspace({
                 })
               )}
 
-              {room.unknownDeliveries.map((item) => (
-                <div
-                  key={item.deliveryRequestId}
-                  className="rooms-interrupted-card"
-                  role="alert"
-                  data-interrupted-delivery={item.deliveryRequestId}
-                >
-                  <span>{interruptedDeliveryMessage(item)}</span>
-                  <button
-                    type="button"
-                    className="rooms-button primary"
-                    data-retry-delivery={item.deliveryRequestId}
-                    disabled={writesDisabled || busy}
-                    onClick={() => void handleRetryDelivery(item.deliveryRequestId)}
+              {room.unknownDeliveries.map((item) => {
+                const approvalDenied = isApprovalDeniedDelivery(item);
+                return (
+                  <div
+                    key={item.deliveryRequestId}
+                    className="rooms-interrupted-card"
+                    role="alert"
+                    data-interrupted-delivery={item.deliveryRequestId}
                   >
-                    Retry
-                  </button>
-                </div>
-              ))}
+                    <span>{interruptedDeliveryMessage(item)}</span>
+                    {approvalDenied ? (
+                      <button
+                        type="button"
+                        className="rooms-button primary"
+                        data-review-approval={item.deliveryRequestId}
+                        onClick={() => void handleOpenManager()}
+                      >
+                        Review Approval…
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rooms-button primary"
+                        data-retry-delivery={item.deliveryRequestId}
+                        disabled={writesDisabled || busy}
+                        onClick={() => void handleRetryDelivery(item.deliveryRequestId)}
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <form
@@ -515,7 +661,9 @@ export function RoomsWorkspace({
                 value={draft}
                 disabled={writesDisabled || busy}
                 onChange={(event) => {
-                  setDraft(event.target.value);
+                  if (room) {
+                    setDraftForRoom(room.roomId, event.target.value);
+                  }
                   setCaretIndex(event.target.selectionStart ?? event.target.value.length);
                   setMentionIndex(0);
                   setDismissedMentionKey(null);

@@ -181,7 +181,7 @@ private final class FakeRoomsProvider: DeskEngineRoomsProviding {
 @Suite("DeskWindowKit: Native AppKit Meeting Rooms Manager (PR 3)")
 struct DeskEngineRoomsTests {
     @Test("First-run missing store shows empty state cleanly without writing and allows creating three-project room")
-    func firstRunAndThreeProjectLifecycle() async {
+    func firstRunAndThreeProjectLifecycle() async throws {
         let provider = FakeRoomsProvider()
         let model = DeskRoomManagerModel(provider: provider)
         let controller = DeskRoomManageWindowController(
@@ -226,16 +226,37 @@ struct DeskEngineRoomsTests {
         await model.setReadFirstFiles(Array(repeating: "/tmp/invented/proj-shared/BRIEF.md", count: 21))
         #expect(model.bannerMessage?.contains("20") == true)
 
-        // Create nested child room and verify orderedRoomTree indentation depth.
+        // Create nested child room and verify orderedRoomTree indentation depth and clickable layout frames (F1).
         await model.createRoom(roomId: "ops", title: "Ops Check", turnBudget: 3, parent: "fit")
         let tree = model.orderedRoomTree
         #expect(tree.count == 2)
         #expect(tree[0].room.roomId == "fit" && tree[0].depth == 0)
         #expect(tree[1].room.roomId == "ops" && tree[1].depth == 1)
 
+        // F1: Verify scroll document & room row buttons measure nonzero clickable frames under macOS Auto Layout.
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
+        let docView = try #require(controller.roomsScroll.documentView)
+        #expect(docView.frame.width > 0)
+        #expect(docView.frame.height > 0)
+        #expect(controller.roomsStack.arrangedSubviews.count == 2)
+        for row in controller.roomsStack.arrangedSubviews {
+            #expect(row.frame.width > 0 && row.frame.height > 0)
+        }
+
+        // F5: Failed room switch clears editable detail so mutations cannot target the previous room.
+        provider.getHandler = { roomId in
+            roomId == "ops" ? .failure(.roomsBusy) : .success(provider.roomsById[roomId]!)
+        }
+        await model.focusRoom(roomId: "ops")
+        #expect(model.selectedRoom == nil)
+        #expect(model.selectedRoomId == nil)
+        #expect(!model.canEditSelectedRoom)
+        provider.getHandler = nil
+
         // Focus specific room (mirrors rooms.manageOpen signal).
         await model.focusRoom(roomId: "fit")
         #expect(model.selectedRoomId == "fit")
+        #expect(model.canEditSelectedRoom)
 
         // Owner seat cannot be removed; agent seat removes cleanly.
         await model.removeSeat(name: "owner")
@@ -267,7 +288,8 @@ struct DeskEngineRoomsTests {
             title: "App signing",
             parent: "fit",
             origin: DeskRoomOrigin(parent: "fit", message: 10, by: "oc"),
-            intent: nil
+            intent: nil,
+            proposalBrief: "Verify notarization and hardened runtime flow."
         )
 
         let model = DeskRoomManagerModel(provider: provider)
@@ -276,13 +298,54 @@ struct DeskEngineRoomsTests {
         model.selectTab(.subthreads)
 
         #expect(model.selectedSubthread?.roomId == "fit--signing")
+        #expect(model.selectedSubthreadDetail?.proposalBrief == "Verify notarization and hardened runtime flow.")
+        #expect(controller.subthreadBriefLabel.stringValue.contains("Verify notarization"))
         #expect(model.focusedSubthreadVerdict == .confirmed)
         #expect(!controller.subthreadCardBox.isHidden)
+
+        // F4: Space while focused on Correct button activates Correct (never submits default Confirm).
+        controller.window?.makeFirstResponder(controller.correctSubthreadButton)
+        if let spaceEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: false,
+            keyCode: 49
+        ) {
+            provider.decideSubthreadHandler = { _, _, _, _ in .failure(.roomsBusy) }
+            #expect(controller.handleKeyEvent(spaceEvent))
+            try? await Task.sleep(for: .milliseconds(25))
+            #expect(provider.recordedVerdicts.last?.verdict == .corrected)
+            provider.decideSubthreadHandler = nil
+        }
+        // F4: Space while focused on another NSControl (e.g. + New Room) is NOT hijacked by subthread handler.
+        controller.window?.makeFirstResponder(controller.newRoomButton)
+        if let spaceEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: false,
+            keyCode: 49
+        ) {
+            #expect(!controller.handleKeyEvent(spaceEvent))
+        }
+        controller.window?.makeFirstResponder(nil)
+        let verdictsBeforeGuard = provider.recordedVerdicts.count
 
         // Held/repeating key MUST be ignored (non-repeat keyboard guard).
         let ignored = await model.handleSubthreadKey(characters: "c", keyCode: 8, isRepeat: true)
         #expect(ignored)
-        #expect(provider.recordedVerdicts.isEmpty)
+        #expect(provider.recordedVerdicts.count == verdictsBeforeGuard)
 
         // Controller handleKeyEvent MUST NOT hijack Cmd+C (Copy), unrelated repeat keys, or Create Room typing.
         if let cmdC = NSEvent.keyEvent(
@@ -331,7 +394,7 @@ struct DeskEngineRoomsTests {
             #expect(!controller.handleKeyEvent(plainC))
         }
         controller.cancelCreateRoomButton.performClick(nil)
-        #expect(provider.recordedVerdicts.isEmpty)
+        #expect(provider.recordedVerdicts.count == verdictsBeforeGuard)
 
         // Failed verdict preserves typed correction note in subthreadNoteField (never silently discards).
         controller.subthreadNoteField.stringValue = "Check notarization only"
@@ -348,11 +411,11 @@ struct DeskEngineRoomsTests {
         #expect(model.focusedSubthreadVerdict == .corrected)
 
         _ = await model.handleSubthreadKey(characters: "\r", keyCode: 36, isRepeat: false, note: "Check notarization only")
-        #expect(provider.recordedVerdicts.count == 2)
-        #expect(provider.recordedVerdicts[1].roomId == "fit--signing")
-        #expect(provider.recordedVerdicts[1].expectedRevision == 2)
-        #expect(provider.recordedVerdicts[1].verdict == .corrected)
-        #expect(provider.recordedVerdicts[1].note == "Check notarization only")
+        #expect(provider.recordedVerdicts.count == verdictsBeforeGuard + 2)
+        #expect(provider.recordedVerdicts.last?.roomId == "fit--signing")
+        #expect(provider.recordedVerdicts.last?.expectedRevision == 2)
+        #expect(provider.recordedVerdicts.last?.verdict == .corrected)
+        #expect(provider.recordedVerdicts.last?.note == "Check notarization only")
         #expect(model.selectedRoom?.pendingSubthreads.isEmpty == true)
     }
 
