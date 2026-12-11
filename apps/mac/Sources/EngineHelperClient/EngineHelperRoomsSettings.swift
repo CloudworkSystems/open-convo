@@ -56,6 +56,8 @@ public enum EngineHelperRoomsSettingsRefusal: Error, Equatable, Sendable {
     case refusedReadFirstPath
     /// Real key custody mode (`--keys keychain`) was requested in Test mode.
     case refusedRealKeyMode
+    /// Rooms, memory, and safety-fence settings disagree on `--keys` custody mode.
+    case conflictingKeysMode
     /// A Test-mode room key service name does not end with `.test`.
     case refusedInvalidTestKeyService
 
@@ -93,6 +95,8 @@ public enum EngineHelperRoomsSettingsRefusal: Error, Equatable, Sendable {
             return "Read-first files must be regular non-secret files outside private seat folders (at most 20 files)."
         case .refusedRealKeyMode:
             return "True Convo Test cannot use the real Keychain key mode."
+        case .conflictingKeysMode:
+            return "Rooms, memory, and safety-fence settings must all use the same key storage mode."
         case .refusedInvalidTestKeyService:
             return "True Convo Test only allows test key services ending in .test."
         }
@@ -423,6 +427,9 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             case .sqliteDatabase, .decisionsStore:
                 if mode != S_IFREG { return .invalidPath }
             }
+        } else if errno != ENOENT {
+            // ENOTDIR (ancestor is a regular file), ELOOP, ENAMETOOLONG, EACCES, etc.
+            return .invalidPath
         }
         guard let canonical = EngineHelperMemorySettings.resolveCanonical(trimmed) else {
             return .invalidPath
@@ -473,6 +480,8 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
             let mode = roomsStat.st_mode & S_IFMT
             if mode == S_IFLNK { return .refusedSymlinkStore }
             if mode != S_IFDIR { return .invalidPath }
+        } else if errno != ENOENT {
+            return .invalidPath
         }
         guard let canonicalHome = EngineHelperMemorySettings.resolveCanonical(home),
               let canonicalRooms = EngineHelperMemorySettings.resolveCanonical(trimmed) else {
@@ -567,6 +576,10 @@ public struct EngineHelperRoomsSettings: Equatable, Sendable {
                                       home: home,
                                       otherProtectedStorePaths: []) {
             return roomsRefusal
+        }
+        // The helper takes a single `--keys` flag: all v4 stores must agree on one custody mode.
+        if memorySettings.keysMode != keysMode || fenceSettings.keysMode != keysMode {
+            return .conflictingKeysMode
         }
         // Memory & Fence settings must also satisfy their own guards.
         if memorySettings.refusal(

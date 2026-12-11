@@ -277,7 +277,7 @@ struct EngineHelperRoomsContractTests {
             do {
                 switch op {
                 case "hello":
-                    _ = try await client.handshake()
+                    _ = try await client.handshake(verifyDeliveryCapabilities: false)
                 case "bye":
                     _ = try await client.bye()
                 case "runs.list":
@@ -488,8 +488,13 @@ struct EngineHelperRoomsContractTests {
         let resumeCase = CasesV4.all.first { ($0["name"] as? String) == "rooms.resume on missing store returns empty with zero writes" }!
         let attachNullCase = CasesV4.all.first { ($0["name"] as? String) == "rooms.attach clears room folder on ops" }!
 
+        let capabilityOkReply: [String: Any] = [
+            "v": 4, "requestId": "req-probe", "operation": "rooms.delivery.record",
+            "outcome": "refused", "reason": "invalid-payload",
+        ]
         let transport = RecordingV4Transport(replies: [
             CasesV4.expectData(helloReady),
+            try JSONSerialization.data(withJSONObject: capabilityOkReply),
             CasesV4.expectData(sayCase),
             CasesV4.expectData(sentCase),
             CasesV4.expectData(sentCase),
@@ -529,7 +534,7 @@ struct EngineHelperRoomsContractTests {
         _ = try await client.resumeRooms(roomId: "ops", activeDeliveryRequestIds: [plan.deliveryRequestId])
         _ = try await client.attachRoomFolder(roomId: "ops", expectedRevision: 2, folder: nil)
 
-        #expect(transport.recordedRequests.count == 6)
+        #expect(transport.recordedRequests.count == 7)
         // All rooms.* operations use the 5s fast timeout; snapshot ops still get 60s.
         for rec in transport.recordedRequests {
             #expect(rec.request["v"] as? Int == 4)
@@ -538,19 +543,23 @@ struct EngineHelperRoomsContractTests {
         #expect(EngineHelperContractV4.timeout(for: "fence.snapshots.undo") == EngineHelperContractV4.filesystemTimeout)
         #expect(EngineHelperContractV4.timeout(for: "rooms.say") == EngineHelperContractV4.defaultTimeout)
 
-        let sentPayload = transport.recordedRequests[2].request["payload"] as! [String: Any]
+        let probePayload = transport.recordedRequests[1].request["payload"] as! [String: Any]
+        #expect(transport.recordedRequests[1].request["operation"] as? String == "rooms.delivery.record")
+        #expect(probePayload["attempt"] as? Int == 1 && probePayload["haltTurn"] as? Bool == true)
+
+        let sentPayload = transport.recordedRequests[3].request["payload"] as! [String: Any]
         #expect(sentPayload["planRevision"] as? Int == plan.roomRevision)
         #expect(sentPayload["attempt"] as? Int == 1)
 
-        let unknownPayload = transport.recordedRequests[3].request["payload"] as! [String: Any]
+        let unknownPayload = transport.recordedRequests[4].request["payload"] as! [String: Any]
         #expect(unknownPayload["status"] as? String == "unknown")
         #expect(unknownPayload["haltTurn"] as? Bool == true)
         #expect(unknownPayload["attempt"] as? Int == 1)
 
-        let resumePayload = transport.recordedRequests[4].request["payload"] as! [String: Any]
+        let resumePayload = transport.recordedRequests[5].request["payload"] as! [String: Any]
         #expect((resumePayload["activeDeliveryRequestIds"] as? [String]) == [plan.deliveryRequestId])
 
-        let attachPayload = transport.recordedRequests[5].request["payload"] as! [String: Any]
+        let attachPayload = transport.recordedRequests[6].request["payload"] as! [String: Any]
         #expect(attachPayload["folder"] is NSNull)
     }
 
@@ -567,6 +576,23 @@ struct EngineHelperRoomsContractTests {
         let client = EngineHelperRoomsClient(transport: transport)
         let hs = try await client.handshake()
         #expect(hs == .versionMismatch(seen: 3))
+
+        // Outdated v4 helper that rejects `attempt`/`haltTurn` with `unknown-field` is caught during handshake.
+        let helloCase = CasesV4.all.first { ($0["name"] as? String) == "hello reports rooms ready after first room created" }!
+        let outdatedProbeReply: [String: Any] = [
+            "v": 4, "requestId": "req-probe", "operation": "rooms.delivery.record",
+            "outcome": "refused", "reason": "unknown-field",
+        ]
+        let outdatedTransport = RecordingV4Transport(replies: [
+            CasesV4.expectData(helloCase),
+            try JSONSerialization.data(withJSONObject: outdatedProbeReply),
+        ])
+        let outdatedClient = EngineHelperRoomsClient(transport: outdatedTransport)
+        let outdatedHs = try await outdatedClient.handshake()
+        guard case .incompatibleHelper = outdatedHs else {
+            Issue.record("expected .incompatibleHelper when helper refuses attempt/haltTurn probe, got \(outdatedHs)")
+            return
+        }
 
         // Codec MUST reject any delivery plan claiming writable: true (Slice 5 is strictly read-only).
         let sayCase = CasesV4.all.first { ($0["name"] as? String) == "rooms.say on ops plans folderless local turn" }!
@@ -965,6 +991,15 @@ struct EngineHelperRoomsContractTests {
             home: fakeHome.path
         ) == .invalidPath)
         #expect(EngineHelperRoomsSettings(roomsDir: regularFileAsVault).refusal(home: fakeHome.path) == .invalidPath)
+        // Store paths nested beneath a regular file fail with ENOTDIR instead of looking like first-run missing directories.
+        #expect(EngineHelperRoomsSettings(roomsDir: regularFileAsVault + "/rooms").refusal(home: fakeHome.path) == .invalidPath)
+        #expect(EngineHelperRoomsSettings(roomsDir: regularFileAsVault + "/sub/rooms")
+            .validateCumulativeV4Startup(memorySettings: memSettings, fenceSettings: fenceSettings, logbookPath: logbook, home: fakeHome.path) == .invalidPath)
+        // Conflicting `--keys` custody modes across rooms, memory, and fence settings are refused before launch.
+        #expect(EngineHelperRoomsSettings(roomsDir: roomsDir.path, keysMode: .memory)
+            .validateCumulativeV4Startup(memorySettings: memSettings, fenceSettings: fenceSettings, logbookPath: logbook, home: fakeHome.path) == .conflictingKeysMode)
+        let memOnlyMemory = EngineHelperMemorySettings(vaultDir: vaultDir.path, memoryDbPath: memDb, keysMode: .memory)
+        #expect(valid.validateCumulativeV4Startup(memorySettings: memOnlyMemory, fenceSettings: fenceSettings, logbookPath: logbook, home: fakeHome.path) == .conflictingKeysMode)
 
         // Mounted volume roots (e.g. /Volumes/Invented Disk) are broad roots, while project subfolders on external drives are allowed.
         #expect(EngineHelperRoomsSettings.isBroadRoot("/Volumes", canonicalHome: fakeHome.path))

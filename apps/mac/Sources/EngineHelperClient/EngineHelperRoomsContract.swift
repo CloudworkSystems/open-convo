@@ -227,6 +227,9 @@ public struct EngineHelperHelloV4: Equatable, Sendable, Decodable {
 public enum EngineHelperV4Handshake: Equatable, Sendable {
     case ready(EngineHelperHelloV4)
     case versionMismatch(seen: Int)
+    /// Helper spoke Contract v4 and listed all 53 operations, but rejected `attempt`/`haltTurn`
+    /// delivery-record fields (e.g. an older v4 build prior to attempt-bound retries).
+    case incompatibleHelper(reason: String)
 }
 
 public struct EngineHelperRoomMember: Equatable, Sendable, Decodable, Identifiable {
@@ -940,7 +943,7 @@ public actor EngineHelperRoomsClient {
 
     // MARK: Core & Runs (4 ops)
 
-    public func handshake() async throws -> EngineHelperV4Handshake {
+    public func handshake(verifyDeliveryCapabilities: Bool = true) async throws -> EngineHelperV4Handshake {
         await acquireTurn()
         defer { releaseTurn() }
         try Task.checkCancellation()
@@ -967,13 +970,41 @@ public actor EngineHelperRoomsClient {
         guard Set(EngineHelperContractV4.operations).isSubset(of: Set(reply.operations)) else {
             throw EngineHelperV4Error.helper(.badReply)
         }
+        if verifyDeliveryCapabilities {
+            // Zero-side-effect schema probe: an up-to-date v4 helper accepts `attempt` and `haltTurn`
+            // in `onlyKeys` and immediately refuses missing `roomId` with `invalid-payload` before
+            // touching disk or Keychain; an older v4 build refuses them with `unknown-field`.
+            let probeId = idGenerator()
+            let probeLine: Data
+            switch EngineHelperCodecV4.encodeRequestLine(
+                id: probeId,
+                operation: "rooms.delivery.record",
+                payload: ["attempt": 1, "haltTurn": true]
+            ) {
+            case .success(let encoded): probeLine = encoded
+            case .failure(let error): throw error
+            }
+            let probeReply = try await exchangeMapped(probeLine, operation: "rooms.delivery.record")
+            switch EngineHelperCodecV4.head(probeReply, id: probeId, operation: "rooms.delivery.record") {
+            case .failure(.refused(reason: EngineHelperRefusalReasonV4.invalidPayload.rawValue, operation: "rooms.delivery.record")):
+                break
+            case .failure(.refused(reason: EngineHelperRefusalReasonV4.unknownField.rawValue, operation: "rooms.delivery.record")):
+                return .incompatibleHelper(
+                    reason: "This engine helper does not support attempt-bound room deliveries. Update the engine helper and try again."
+                )
+            case .success:
+                throw EngineHelperV4Error.helper(.badReply)
+            case .failure(let error):
+                throw error
+            }
+        }
         return .ready(reply)
     }
 
-    public func hello() async throws -> EngineHelperHelloV4 {
-        switch try await handshake() {
+    public func hello(verifyDeliveryCapabilities: Bool = true) async throws -> EngineHelperHelloV4 {
+        switch try await handshake(verifyDeliveryCapabilities: verifyDeliveryCapabilities) {
         case .ready(let reply): return reply
-        case .versionMismatch: throw EngineHelperV4Error.helper(.badReply)
+        case .versionMismatch, .incompatibleHelper: throw EngineHelperV4Error.helper(.badReply)
         }
     }
 
