@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { chromium, expect } from '@playwright/test';
@@ -18,15 +18,19 @@ let browser;
 let origin;
 
 before(async () => {
+  assert.ok(existsSync(join(root, 'dist/index.html')), 'Run npm run build before browser checks.');
   const probe = createServer();
   probe.listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const port = probe.address().port;
   await new Promise((done) => probe.close(done));
   origin = `http://127.0.0.1:${port}`;
+  // Serve the built production bundle via vite preview so Atlas tests verify
+  // real lazy chunks + production CSP and never contend on node_modules/.vite
+  // with parallel dev-server tests.
   server = spawn(
     process.execPath,
-    ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
+    ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
     { cwd: root, detached: true, stdio: 'ignore' },
   );
   let available = false;
@@ -39,7 +43,7 @@ before(async () => {
     } catch { /* startup */ }
     await pause(100);
   }
-  assert.ok(available, 'Focused Atlas dev fixture failed to start.');
+  assert.ok(available, 'Focused Atlas preview fixture failed to start.');
   browser = await chromium.launch({
     headless: true,
     executablePath:

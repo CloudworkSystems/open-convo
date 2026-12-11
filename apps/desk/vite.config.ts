@@ -80,6 +80,9 @@ export default defineConfig(({ command, mode }) => {
         this.emitFile({ type: 'asset', fileName: 'licenses/ISC-d3.txt', source: readFileSync(new URL('./node_modules/d3-zoom/LICENSE', import.meta.url), 'utf8') });
         this.emitFile({ type: 'asset', fileName: 'licenses/BSD-3-Clause-d3-ease.txt', source: readFileSync(new URL('./node_modules/d3-ease/LICENSE', import.meta.url), 'utf8') });
         this.emitFile({ type: 'asset', fileName: 'licenses/MIT-react-compiler-runtime.txt', source: readFileSync(new URL('./node_modules/react/LICENSE', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-sigma.txt', source: readFileSync(new URL('./node_modules/sigma/LICENSE.txt', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-graphology.txt', source: readFileSync(new URL('./node_modules/graphology/LICENSE.txt', import.meta.url), 'utf8') });
+        this.emitFile({ type: 'asset', fileName: 'licenses/MIT-events.txt', source: readFileSync(new URL('./node_modules/events/LICENSE', import.meta.url), 'utf8') });
       },
     },
     {

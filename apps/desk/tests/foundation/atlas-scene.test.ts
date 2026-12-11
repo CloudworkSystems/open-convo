@@ -298,6 +298,16 @@ test('missing-target ghost identities distinguish source-relative markdown links
   });
 });
 
+test('duplicate flags stay attached to note filenames containing commas and spaces', () => {
+  const wiki = extractAtlasGraph([
+    { path: 'Tea, Coffee.md', text: '# Beverages\n\nSteep for four minutes.\n' },
+    { path: 'drinks.md', text: '# Beverages\n\nSteep for four minutes.\n' },
+  ]);
+  const scene = buildAtlasScene({ wiki });
+  assert.ok(scene.nodes.find((n) => n.id === 'wiki-note:Tea, Coffee.md')?.healthFlags.includes('duplicate'));
+  assert.ok(scene.nodes.find((n) => n.id === 'wiki-note:drinks.md')?.healthFlags.includes('duplicate'));
+});
+
 test('atlas-scene.ts stays renderer-agnostic with zero third-party graph imports', () => {
   const source = readFileSync(new URL('../../src/domain/atlas-scene.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /@xyflow|reactflow|sigma|graphology/i);

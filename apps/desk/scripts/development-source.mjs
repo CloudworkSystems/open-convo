@@ -30,7 +30,7 @@ export const DEVELOPMENT_SOURCE_FILES = Object.freeze([
   'src/features/MemoryPage.tsx', 'src/features/memory.css',
   'src/features/domain-note.css', 'src/features/composer.css', 'src/features/workspace-layout.css',
   'src/features/RoadmapBoard.tsx', 'src/features/roadmap.css',
-  'src/features/Navigation.tsx', 'src/features/UserOptions.tsx', 'src/features/NexusViews.tsx', 'src/features/ReactFlowCanvas.tsx', 'src/features/react-flow-canvas.css',
+  'src/features/Navigation.tsx', 'src/features/UserOptions.tsx', 'src/features/NexusViews.tsx', 'src/features/ReactFlowCanvas.tsx', 'src/features/react-flow-canvas.css', 'src/features/SigmaAtlas.tsx', 'src/features/sigma-atlas.css', 'src/content/atlas-sample.ts',
   'src/features/RailMap.tsx', 'src/features/rail-map.css', 'src/domain/rail-map.ts', 'src/content/rail-map.json', 'src/shell/foundation.css', 'src/shell/nexus.css',
   'src/ui/Icon.tsx', 'src/ui/Modal.tsx', 'src/ui/ResizeHandle.tsx',
   'src/ui/FolderIcon.tsx', 'src/ui/modal.css', 'src/ui/lucide/LICENSE',
