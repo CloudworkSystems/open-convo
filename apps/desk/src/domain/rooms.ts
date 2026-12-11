@@ -295,13 +295,26 @@ export function applyMentionCompletion(
   return { draft: next, caretIndex: match.tokenStart + inserted.length };
 }
 
-/** Summarizes the room's 3-turn budget and halt state for the header badge and banner. */
-export function roomTurnBudgetSummary(room: Pick<RoomDetail, 'turnsUsed' | 'turnBudget' | 'halted'>): RoomTurnBudgetSummary {
+/** Summarizes the room's turn budget and pause reason for the header badge (F10). */
+export function roomTurnBudgetSummary(
+  room: Pick<RoomDetail, 'turnsUsed' | 'turnBudget' | 'halted'> & { readonly events?: readonly RoomEvent[] },
+): RoomTurnBudgetSummary {
   const remaining = Math.max(0, room.turnBudget - room.turnsUsed);
   const halted = Array.isArray(room.halted) && room.halted.length > 0;
-  const label = halted
-    ? `Paused at ${room.turnBudget}-turn limit — send a message to continue`
-    : `${room.turnsUsed} of ${room.turnBudget} turns used`;
+  let label = `${room.turnsUsed} of ${room.turnBudget} turns used`;
+  if (halted) {
+    const latestHalt = room.events
+      ? [...room.events].reverse().find((ev) => ev.type === 'halted')
+      : undefined;
+    const reason = (latestHalt?.reason ?? '').toLowerCase();
+    if (reason.includes('stopped')) {
+      label = `Paused by owner (${room.turnsUsed} of ${room.turnBudget} turns) — send a message to continue`;
+    } else if (room.turnsUsed >= room.turnBudget) {
+      label = `Paused at ${room.turnBudget}-turn limit — send a message to continue`;
+    } else {
+      label = `Paused (${room.turnsUsed} of ${room.turnBudget} turns) — send a message to continue`;
+    }
+  }
   return { turnsUsed: room.turnsUsed, turnBudget: room.turnBudget, remaining, halted, label };
 }
 
@@ -361,6 +374,15 @@ export function isApprovalDeniedDelivery(item: RoomUnknownDelivery): boolean {
   return item.error === 'host-approval-denied' || item.error === 'metered-spend-denied';
 }
 
+/** True when an interrupted delivery is still eligible for owner Retry (F12: excludes removed seats). */
+export function canRetryUnknownDelivery(
+  item: RoomUnknownDelivery,
+  members: readonly RoomMember[],
+): boolean {
+  if (item.error === 'seat-removed') return false;
+  return members.some((m) => m.kind === 'lane' && m.name === item.seat);
+}
+
 /** Merges multiple `rooms.get` event pages cleanly in ascending `seq` order without duplicates. */
 export function mergeRoomEvents(existing: readonly RoomEvent[], incoming: readonly RoomEvent[]): RoomEvent[] {
   const bySeq = new Map<number, RoomEvent>();
@@ -389,12 +411,16 @@ export function interruptedDeliveryMessage(item: RoomUnknownDelivery): string {
   return `Reply from @${item.seat} was interrupted — unsure if it finished. Click Retry to ask @${item.seat} again (your turn budget will not be double-counted).`;
 }
 
-/** Plain-English wording for room halt banners (avoids exposing raw slug tokens). */
+/** Plain-English wording for room halt banners (F10: handles both "stopped-by-owner" and "stopped by owner"). */
 export function haltedTurnMessage(reason: string, turnBudget: number): string {
-  if (reason === 'stopped-by-owner') {
+  const normalized = reason.toLowerCase();
+  if (normalized.includes('stopped')) {
     return 'Room paused after you clicked Stop. Send a message or click Retry when you want seats to continue.';
   }
-  return `Room paused after ${turnBudget} turns. Send a message when you want seats to continue.`;
+  if (normalized.includes('budget') || normalized.includes('limit')) {
+    return `Room paused after ${turnBudget} turns. Send a message when you want seats to continue.`;
+  }
+  return 'Room paused. Send a message when you want seats to continue.';
 }
 
 /** Maps every Slice 5 "When It Goes Wrong" refusal/error code into plain-English UI state. */

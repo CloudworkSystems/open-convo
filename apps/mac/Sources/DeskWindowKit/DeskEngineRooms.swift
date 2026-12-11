@@ -871,6 +871,12 @@ public final class DeskRoomManagerModel {
               let loadedSubthread = selectedSubthreadDetail,
               loadedSubthread.roomId == target.roomId else { return }
         let note = trimmedOrNil(rawNote)
+        // F11: Contract v4 requires a correction explanation for `.corrected`.
+        if verdict == .corrected, note == nil {
+            applyError(.invalidInput("Enter a short correction note explaining what to adjust before clicking Correct."))
+            onChange?()
+            return
+        }
 
         isMutating = true
         bannerMessage = nil
@@ -994,10 +1000,13 @@ public final class DeskRoomManagerModel {
     }
 
     private func applyUpdatedRoom(_ detail: DeskRoomDetail, note: String) {
-        selectedRoom = detail
-        selectedRoomId = detail.roomId
         upsertSummary(from: detail)
-        statusNote = note
+        // F9: Update detail pane only if this room is still the active selection so a slow edit
+        // finishing on room A never yanks the owner away from room B.
+        if selectedRoomId == detail.roomId {
+            selectedRoom = detail
+            statusNote = note
+        }
     }
 
     private func applyError(_ error: DeskRoomManagerError) {

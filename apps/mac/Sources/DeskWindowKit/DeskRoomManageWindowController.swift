@@ -18,15 +18,17 @@ private final class DeskRoomListDocumentView: NSView {
 public final class DeskRoomManageWindowController: NSWindowController {
     public let model: DeskRoomManagerModel
 
-    /// Injectable file/folder picker seams so automated tests verify folder & brief attachment
-    /// without blocking on modal `NSOpenPanel` dialogs.
+    /// Injectable file/folder picker & native approvals seams so automated tests verify wiring
+    /// without blocking on modal dialogs, and PR 2b wires `onOpenApprovals` to Decision Inbox (F3).
     public var folderPicker: () -> String?
     public var filePicker: () -> [String]
+    public var onOpenApprovals: (() -> Void)?
 
     // MARK: - Top Banner & Controls
     let bannerBox = NSBox()
     let bannerLabel = NSTextField(wrappingLabelWithString: "")
     let retryButton = NSButton(title: "Retry", target: nil, action: nil)
+    let openApprovalsButton = NSButton(title: "Open Approvals…", target: nil, action: nil)
     let statusNoteLabel = NSTextField(labelWithString: "")
 
     // MARK: - Left Sidebar (Room Tree)
@@ -96,6 +98,9 @@ public final class DeskRoomManageWindowController: NSWindowController {
     let confirmCreateRoomButton = NSButton(title: "Create Room", target: nil, action: nil)
     let cancelCreateRoomButton = NSButton(title: "Cancel", target: nil, action: nil)
     private var isCreatePanelOpen = false
+    /// F8: Track last rendered targets so unsaved seat/subthread drafts never carry across switches.
+    private var lastRenderedRoomId: String?
+    private var lastRenderedSubthreadId: String?
 
     private var keyMonitor: Any?
 
@@ -192,6 +197,16 @@ public final class DeskRoomManageWindowController: NSWindowController {
         if event.isARepeat {
             return true
         }
+        // F2: Handle Left/Right synchronously and move AppKit firstResponder to match the
+        // highlighted button so Space/Return ALWAYS activates the visibly highlighted choice.
+        if isArrowKey {
+            model.moveSubthreadFocus(forward: keyCode == 124)
+            let focusedButton = (model.focusedSubthreadVerdict == .confirmed)
+                ? confirmSubthreadButton
+                : correctSubthreadButton
+            window?.makeFirstResponder(focusedButton)
+            return true
+        }
         let note = subthreadNoteField.stringValue
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -203,6 +218,8 @@ public final class DeskRoomManageWindowController: NSWindowController {
             )
             if self.model.bannerMessage == nil, (isActivateKey || isLetterShortcut) {
                 self.subthreadNoteField.stringValue = ""
+            } else if self.model.lastError == .invalidInput("Enter a short correction note explaining what to adjust before clicking Correct.") {
+                self.window?.makeFirstResponder(self.subthreadNoteField)
             }
         }
         return true
@@ -215,6 +232,8 @@ public final class DeskRoomManageWindowController: NSWindowController {
             await self.model.decideSelectedSubthread(verdict: verdict, note: note)
             if self.model.bannerMessage == nil {
                 self.subthreadNoteField.stringValue = ""
+            } else if verdict == .corrected && note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.window?.makeFirstResponder(self.subthreadNoteField)
             }
         }
     }
@@ -319,6 +338,14 @@ public final class DeskRoomManageWindowController: NSWindowController {
         roomHeaderLabel.font = .boldSystemFont(ofSize: NSFont.systemFontSize + 2)
         readOnlyNoticeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         readOnlyNoticeLabel.textColor = .secondaryLabelColor
+        openApprovalsButton.target = self
+        openApprovalsButton.action = #selector(openApprovalsPressed)
+        openApprovalsButton.bezelStyle = .rounded
+
+        let headerRow = NSStackView(views: [roomHeaderLabel, openApprovalsButton])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 10
 
         tabControl.selectedSegment = 0
         tabControl.target = self
@@ -331,7 +358,7 @@ public final class DeskRoomManageWindowController: NSWindowController {
         buildCreateRoomPanel()
 
         let detailStack = NSStackView(views: [
-            roomHeaderLabel,
+            headerRow,
             readOnlyNoticeLabel,
             tabControl,
             createRoomBox,
@@ -481,7 +508,7 @@ public final class DeskRoomManageWindowController: NSWindowController {
         subthreadMetaLabel.textColor = .secondaryLabelColor
         subthreadBriefLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
         subthreadBriefLabel.isSelectable = true
-        subthreadNoteField.placeholderString = "Optional note or correction lesson for the lead…"
+        subthreadNoteField.placeholderString = "Optional for Confirm · required for Correct (explain what to adjust)…"
         subthreadKeyboardHintLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         subthreadKeyboardHintLabel.textColor = .secondaryLabelColor
 
@@ -600,6 +627,13 @@ public final class DeskRoomManageWindowController: NSWindowController {
         confirmCreateRoomButton.isEnabled = model.canMutate
 
         guard let room = model.selectedRoom else {
+            if lastRenderedRoomId != nil {
+                clearSeatDraftFields()
+                subthreadNoteField.stringValue = ""
+                lastRenderedRoomId = nil
+                lastRenderedSubthreadId = nil
+            }
+            openApprovalsButton.isHidden = (onOpenApprovals == nil)
             roomHeaderLabel.stringValue = model.rooms.isEmpty
                 ? DeskEngineRoomsWording.emptyRooms
                 : DeskEngineRoomsWording.selectRoomPrompt
@@ -611,6 +645,18 @@ public final class DeskRoomManageWindowController: NSWindowController {
             subthreadsContainer.isHidden = true
             return
         }
+
+        // F8: Reset unsaved add-seat & subthread-note drafts whenever the active room or proposal changes.
+        if lastRenderedRoomId != room.roomId {
+            clearSeatDraftFields()
+            lastRenderedRoomId = room.roomId
+        }
+        let currentSubthreadId = model.selectedSubthread?.roomId
+        if lastRenderedSubthreadId != currentSubthreadId {
+            subthreadNoteField.stringValue = ""
+            lastRenderedSubthreadId = currentSubthreadId
+        }
+        openApprovalsButton.isHidden = (onOpenApprovals == nil)
 
         tabControl.isHidden = false
         tabControl.selectedSegment = model.selectedTab.rawValue
@@ -745,6 +791,17 @@ public final class DeskRoomManageWindowController: NSWindowController {
 
     @objc private func retryPressed() {
         Task { @MainActor in await model.retryConnection() }
+    }
+
+    @objc private func openApprovalsPressed() {
+        onOpenApprovals?()
+    }
+
+    private func clearSeatDraftFields() {
+        seatNameField.stringValue = ""
+        seatModelField.stringValue = ""
+        seatFolderField.stringValue = ""
+        seatSpeaksForField.stringValue = ""
     }
 
     @objc private func loadMorePressed() {
@@ -895,6 +952,8 @@ public final class DeskRoomManageWindowController: NSWindowController {
             await self.model.decideSelectedSubthread(verdict: .corrected, note: note)
             if self.model.bannerMessage == nil {
                 self.subthreadNoteField.stringValue = ""
+            } else if note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.window?.makeFirstResponder(self.subthreadNoteField)
             }
         }
     }

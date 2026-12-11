@@ -12,8 +12,10 @@ import {
   applyMentionCompletion,
   buildRoomsViewError,
   buildRoomTree,
+  canRetryUnknownDelivery,
   extractRoomTimeline,
   findMentionAutocomplete,
+  haltedTurnMessage,
   hasActiveDelivery,
   interruptedDeliveryMessage,
   isApprovalDeniedDelivery,
@@ -142,6 +144,26 @@ test('roomTurnBudgetSummary, extractRoomTimeline, and interruptedDeliveryMessage
   const halted = roomTurnBudgetSummary({ turnsUsed: 3, turnBudget: 3, halted: ['oc'] });
   assert.equal(halted.halted, true);
   assert.match(halted.label, /Paused at 3-turn limit/);
+
+  // F10: Owner-stopped pause is distinguished from an exhausted 3-turn budget (including "stopped by owner").
+  const ownerStopped = roomTurnBudgetSummary({
+    turnsUsed: 1,
+    turnBudget: 3,
+    halted: ['tc'],
+    events: [{ seq: 5, id: 'e5', at: 't5', type: 'halted', reason: 'stopped by owner', pending: ['tc'] }],
+  });
+  assert.match(ownerStopped.label, /Paused by owner \(1 of 3 turns\)/);
+  assert.match(haltedTurnMessage('stopped by owner', 3), /clicked Stop/);
+
+  // F12: Removed seats cannot be retried even though their interruption notice stays visible.
+  assert.equal(
+    canRetryUnknownDelivery({ messageSeq: 10, seat: 'gone', deliveryRequestId: 'r-gone', error: 'seat-removed' }, SAMPLE_MEMBERS),
+    false,
+  );
+  assert.equal(
+    canRetryUnknownDelivery({ messageSeq: 10, seat: 'cc', deliveryRequestId: 'r-cc', error: 'interrupted-before-completion' }, SAMPLE_MEMBERS),
+    true,
+  );
 
   const timeline = extractRoomTimeline(SAMPLE_ROOM.events);
   assert.equal(timeline.length, 3);
@@ -298,9 +320,12 @@ test('RoomsWorkspace renders empty state, active three-project room, Stop, Retry
       initialRoomsNextCursor: 'fit',
       initialRoom: {
         ...SAMPLE_ROOM,
+        truncated: true,
+        nextAfterSeq: 12,
         unknownDeliveries: [
           ...SAMPLE_ROOM.unknownDeliveries,
           { messageSeq: 10, seat: 'oc', deliveryRequestId: 'room-fit-10-oc', error: 'host-approval-denied' },
+          { messageSeq: 10, seat: 'removed_seat', deliveryRequestId: 'room-fit-10-removed', error: 'seat-removed' },
         ],
       },
     }),
@@ -310,9 +335,15 @@ test('RoomsWorkspace renders empty state, active three-project room, Stop, Retry
   assert.match(activeHtml, /data-header-domains="true"/);
   assert.match(activeHtml, /rooms-domain-badge">product</);
   assert.match(activeHtml, /data-rooms-load-more="true"/);
+  assert.match(activeHtml, /data-rooms-load-more-events="true"/);
   assert.match(activeHtml, /data-rooms-refresh="sidebar"/);
+  // F3: Approval-denied card renders BOTH Review Approval and Retry buttons.
   assert.match(activeHtml, /data-review-approval="room-fit-10-oc"/);
+  assert.match(activeHtml, /data-retry-delivery="room-fit-10-oc"/);
   assert.match(activeHtml, /Review Approval…/);
+  // F12: Removed seat keeps its notice but hides Retry.
+  assert.match(activeHtml, /data-interrupted-delivery="room-fit-10-removed"/);
+  assert.doesNotMatch(activeHtml, /data-retry-delivery="room-fit-10-removed"/);
   assert.match(activeHtml, /@oc/);
   assert.match(activeHtml, /Open Convo/);
   assert.match(activeHtml, /2 of 3 turns used/);

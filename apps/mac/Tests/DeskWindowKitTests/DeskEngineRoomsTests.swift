@@ -253,6 +253,13 @@ struct DeskEngineRoomsTests {
         #expect(!model.canEditSelectedRoom)
         provider.getHandler = nil
 
+        // F8: Unsaved seat draft clears when switching rooms so folders/names never bleed across rooms.
+        controller.seatNameField.stringValue = "unsaved-seat"
+        controller.seatFolderField.stringValue = "/tmp/invented/proj-unsaved"
+        await model.focusRoom(roomId: "ops")
+        #expect(controller.seatNameField.stringValue.isEmpty)
+        #expect(controller.seatFolderField.stringValue.isEmpty)
+
         // Focus specific room (mirrors rooms.manageOpen signal).
         await model.focusRoom(roomId: "fit")
         #expect(model.selectedRoomId == "fit")
@@ -303,8 +310,25 @@ struct DeskEngineRoomsTests {
         #expect(model.focusedSubthreadVerdict == .confirmed)
         #expect(!controller.subthreadCardBox.isHidden)
 
-        // F4: Space while focused on Correct button activates Correct (never submits default Confirm).
-        controller.window?.makeFirstResponder(controller.correctSubthreadButton)
+        // F4 & F2: Right Arrow moves AppKit firstResponder from Confirm -> Correct so Space/Return ALWAYS matches highlight.
+        controller.window?.makeFirstResponder(controller.confirmSubthreadButton)
+        controller.subthreadNoteField.stringValue = "Need narrower scope"
+        if let rightArrow = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 124
+        ) {
+            #expect(controller.handleKeyEvent(rightArrow))
+            #expect(model.focusedSubthreadVerdict == .corrected)
+            #expect(controller.window?.firstResponder === controller.correctSubthreadButton)
+        }
         if let spaceEvent = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
@@ -323,6 +347,20 @@ struct DeskEngineRoomsTests {
             #expect(provider.recordedVerdicts.last?.verdict == .corrected)
             provider.decideSubthreadHandler = nil
         }
+
+        // F11: Submitting `.corrected` with a blank note is refused client-side before calling provider.
+        let countBeforeBlankCorrect = provider.recordedVerdicts.count
+        await model.decideSelectedSubthread(verdict: .corrected, note: "   ")
+        #expect(provider.recordedVerdicts.count == countBeforeBlankCorrect)
+        #expect(model.bannerMessage?.contains("correction note") == true)
+
+        // F3: Open Approvals button triggers injected native Decision Inbox callback.
+        var openedApprovals = 0
+        controller.onOpenApprovals = { openedApprovals += 1 }
+        controller.render()
+        #expect(!controller.openApprovalsButton.isHidden)
+        controller.openApprovalsButton.performClick(nil)
+        #expect(openedApprovals == 1)
         // F4: Space while focused on another NSControl (e.g. + New Room) is NOT hijacked by subthread handler.
         controller.window?.makeFirstResponder(controller.newRoomButton)
         if let spaceEvent = NSEvent.keyEvent(
@@ -406,7 +444,9 @@ struct DeskEngineRoomsTests {
         #expect(!controller.retryButton.isHidden)
         provider.decideSubthreadHandler = nil
 
-        // Right arrow moves focus from Confirm -> Correct; Return submits Correct with note.
+        // Left arrow wraps back to Confirm, Right arrow moves focus to Correct; Return submits Correct with note.
+        _ = await model.handleSubthreadKey(characters: "", keyCode: 123, isRepeat: false)
+        #expect(model.focusedSubthreadVerdict == .confirmed)
         _ = await model.handleSubthreadKey(characters: "", keyCode: 124, isRepeat: false)
         #expect(model.focusedSubthreadVerdict == .corrected)
 
