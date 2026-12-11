@@ -125,6 +125,9 @@ test('findMentionAutocomplete matches @name and spoken @ name for agent seats on
 
   const mOwner = findMentionAutocomplete('@own', 4, SAMPLE_MEMBERS);
   assert.equal(mOwner, null);
+
+  // Newline after `@` must not match as a spoken-space mention across lines.
+  assert.equal(findMentionAutocomplete('@\noc', 4, SAMPLE_MEMBERS), null);
 });
 
 test('roomTurnBudgetSummary, extractRoomTimeline, and interruptedDeliveryMessage format state accurately', () => {
@@ -154,6 +157,14 @@ test('roomTurnBudgetSummary, extractRoomTimeline, and interruptedDeliveryMessage
     error: 'reply-too-long',
   });
   assert.match(tooLong, /20,000-character limit/);
+
+  const approvalPaused = interruptedDeliveryMessage({
+    messageSeq: 10,
+    seat: 'oc',
+    deliveryRequestId: 'room-fit-10-oc',
+    error: 'host-approval-denied',
+  });
+  assert.match(approvalPaused, /approval/);
 });
 
 test('WebView rooms port admits ONLY the 6 allowed operations and keeps zero authority surface', async () => {
@@ -216,6 +227,12 @@ test('WebView rooms port admits ONLY the 6 allowed operations and keeps zero aut
   const stopped = await port.stop('fit');
   assert.equal(stopped.ok, true);
   assert.deepEqual(calls[3], { op: 'rooms.stop', payload: { roomId: 'fit' } });
+
+  // Non-finite numbers (NaN / Infinity) are stripped instead of serialized into limit/afterSeq.
+  await port.listRooms({ limit: Number.NaN });
+  assert.deepEqual(calls[4], { op: 'rooms.list', payload: {} });
+  await port.getRoom('fit', { afterSeq: Number.POSITIVE_INFINITY, limit: Number.NaN });
+  assert.deepEqual(calls[5], { op: 'rooms.get', payload: { roomId: 'fit' } });
 });
 
 test('buildRoomsViewError covers every When It Goes Wrong failure mode in plain English', () => {
@@ -265,10 +282,15 @@ test('RoomsWorkspace renders empty state, active three-project room, Stop, Retry
     }),
   );
   assert.match(activeHtml, /Three-Project Trial Room/);
+  assert.match(activeHtml, /data-room-domains="fit"/);
+  assert.match(activeHtml, /data-header-domains="true"/);
+  assert.match(activeHtml, /rooms-domain-badge">product</);
   assert.match(activeHtml, /@oc/);
   assert.match(activeHtml, /Open Convo/);
   assert.match(activeHtml, /2 of 3 turns used/);
   assert.match(activeHtml, /Not in this room: @nobody/);
+  assert.match(activeHtml, /Room paused after 3 turns\./);
+  assert.doesNotMatch(activeHtml, /\(turn-budget\)/);
   assert.match(activeHtml, /Reply from @cc was interrupted — unsure if it finished/);
   assert.match(activeHtml, /data-retry-delivery="room-fit-10-cc"/);
   assert.match(activeHtml, /data-rooms-stop="true"/);

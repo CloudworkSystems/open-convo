@@ -484,6 +484,7 @@ public final class DeskRoomManagerModel {
     public private(set) var isLoading: Bool = false
     public private(set) var isMutating: Bool = false
     public private(set) var blockingError: DeskRoomManagerError?
+    public private(set) var lastError: DeskRoomManagerError?
     public private(set) var bannerMessage: String?
     public private(set) var statusNote: String?
 
@@ -522,7 +523,7 @@ public final class DeskRoomManagerModel {
 
     /// Ordered room list grouped by parent->child nesting for display in the sidebar.
     public var orderedRoomTree: [(room: DeskRoomSummary, depth: Int)] {
-        let byId = Dictionary(uniqueKeysWithValues: rooms.map { ($0.roomId, $0) })
+        let byId = Dictionary(rooms.map { ($0.roomId, $0) }, uniquingKeysWith: { first, _ in first })
         var childrenByParent: [String?: [DeskRoomSummary]] = [:]
         for room in rooms {
             let parentKey: String? = (room.parent != nil && byId[room.parent!] != nil && room.parent != room.roomId)
@@ -565,6 +566,7 @@ public final class DeskRoomManagerModel {
             roomsTruncated = page.truncated
             roomsNextCursor = page.nextCursor
             blockingError = nil
+            lastError = nil
             if preserveSelection, let currentId = selectedRoomId, rooms.contains(where: { $0.roomId == currentId }) {
                 await loadRoomDetail(roomId: currentId)
             } else if let first = rooms.first {
@@ -683,14 +685,14 @@ public final class DeskRoomManagerModel {
         guard canMutate else { return }
         let roomId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard DeskEngineRoomsWording.isValidIdentifier(roomId) else {
-            bannerMessage = DeskRoomManagerError.invalidInput(
+            applyError(.invalidInput(
                 "Room ID must start with a lowercase letter and use only lowercase letters, numbers, dashes, or underscores."
-            ).plainWords
+            ))
             onChange?()
             return
         }
         guard DeskEngineRoomsWording.turnBudgetRange.contains(turnBudget) else {
-            bannerMessage = DeskRoomManagerError.invalidInput("Turn budget must be between 1 and 5.").plainWords
+            applyError(.invalidInput("Turn budget must be between 1 and 5."))
             onChange?()
             return
         }
@@ -727,15 +729,15 @@ public final class DeskRoomManagerModel {
         guard canMutate, let room = selectedRoom else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard DeskEngineRoomsWording.isValidIdentifier(name), name != "owner" else {
-            bannerMessage = DeskRoomManagerError.invalidInput(
+            applyError(.invalidInput(
                 "Seat name must start with a lowercase letter (not \"owner\") and use only letters, numbers, dashes, or underscores."
-            ).plainWords
+            ))
             onChange?()
             return
         }
         let lane = rawLane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lane.isEmpty else {
-            bannerMessage = DeskRoomManagerError.invalidInput("Choose a lane for this seat.").plainWords
+            applyError(.invalidInput("Choose a lane for this seat."))
             onChange?()
             return
         }
@@ -762,7 +764,7 @@ public final class DeskRoomManagerModel {
         guard canMutate, let room = selectedRoom else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !name.isEmpty, name != "owner" else {
-            bannerMessage = DeskRoomManagerError.invalidInput("The owner seat cannot be removed.").plainWords
+            applyError(.invalidInput("The owner seat cannot be removed."))
             onChange?()
             return
         }
@@ -788,9 +790,9 @@ public final class DeskRoomManagerModel {
         guard canMutate, let room = selectedRoom else { return }
         let cleaned = files.compactMap(trimmedOrNil)
         guard cleaned.count <= DeskEngineRoomsWording.maxReadFirstFiles else {
-            bannerMessage = DeskRoomManagerError.invalidInput(
+            applyError(.invalidInput(
                 "A room can have at most \(DeskEngineRoomsWording.maxReadFirstFiles) read-first files."
-            ).plainWords
+            ))
             onChange?()
             return
         }
@@ -815,7 +817,7 @@ public final class DeskRoomManagerModel {
         guard canMutate, let room = selectedRoom else { return }
         let parent = trimmedOrNil(rawParent)?.lowercased()
         if parent == room.roomId {
-            bannerMessage = DeskRoomManagerError.invalidInput("A room cannot be nested inside itself.").plainWords
+            applyError(.invalidInput("A room cannot be nested inside itself."))
             onChange?()
             return
         }
@@ -831,7 +833,7 @@ public final class DeskRoomManagerModel {
         guard canMutate, let room = selectedRoom else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard room.agentMembers.contains(where: { $0.name == name }) else {
-            bannerMessage = DeskRoomManagerError.invalidInput("Choose an agent seat already in this room to be lead.").plainWords
+            applyError(.invalidInput("Choose an agent seat already in this room to be lead."))
             onChange?()
             return
         }
@@ -876,6 +878,7 @@ public final class DeskRoomManagerModel {
         switch result {
         case .success(let outcome):
             blockingError = nil
+            lastError = nil
             statusNote = outcome.verdict == .confirmed
                 ? "Confirmed subthread \"\(target.title)\"."
                 : "Sent correction for subthread \"\(target.title)\"."
@@ -925,6 +928,7 @@ public final class DeskRoomManagerModel {
         switch result {
         case .success(let detail):
             blockingError = nil
+            lastError = nil
             onSuccess(detail)
         case .failure(let error):
             applyError(error)
@@ -943,14 +947,17 @@ public final class DeskRoomManagerModel {
     }
 
     private func applyError(_ error: DeskRoomManagerError) {
+        lastError = error
+        switch error {
+        case .roomsLocked: storeStatus = .locked
+        case .roomsUnreadable: storeStatus = .unreadable
+        case .roomsBusy: storeStatus = .busy
+        default: break
+        }
         if error.disablesRoomWrites {
             blockingError = error
-            switch error {
-            case .roomsLocked: storeStatus = .locked
-            case .roomsUnreadable: storeStatus = .unreadable
-            case .roomsBusy: storeStatus = .busy
-            default: break
-            }
+        } else if error == .roomsBusy || error == .timedOut {
+            blockingError = nil
         }
         bannerMessage = error.plainWords
     }

@@ -284,16 +284,75 @@ struct DeskEngineRoomsTests {
         #expect(ignored)
         #expect(provider.recordedVerdicts.isEmpty)
 
+        // Controller handleKeyEvent MUST NOT hijack Cmd+C (Copy), unrelated repeat keys, or Create Room typing.
+        if let cmdC = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 8
+        ) {
+            #expect(!controller.handleKeyEvent(cmdC))
+        }
+        if let unrelatedRepeat = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "x",
+            charactersIgnoringModifiers: "x",
+            isARepeat: true,
+            keyCode: 7
+        ) {
+            #expect(!controller.handleKeyEvent(unrelatedRepeat))
+        }
+        // When Create Room panel is open, pressing 'c' is not hijacked into confirming a subthread.
+        controller.newRoomButton.performClick(nil)
+        #expect(!controller.createRoomBox.isHidden)
+        if let plainC = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 8
+        ) {
+            #expect(!controller.handleKeyEvent(plainC))
+        }
+        controller.cancelCreateRoomButton.performClick(nil)
+        #expect(provider.recordedVerdicts.isEmpty)
+
+        // Failed verdict preserves typed correction note in subthreadNoteField (never silently discards).
+        controller.subthreadNoteField.stringValue = "Check notarization only"
+        provider.decideSubthreadHandler = { _, _, _, _ in .failure(.roomsBusy) }
+        controller.correctSubthreadButton.performClick(nil)
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(controller.subthreadNoteField.stringValue == "Check notarization only")
+        #expect(!controller.retryButton.isHidden)
+        provider.decideSubthreadHandler = nil
+
         // Right arrow moves focus from Confirm -> Correct; Return submits Correct with note.
         _ = await model.handleSubthreadKey(characters: "", keyCode: 124, isRepeat: false)
         #expect(model.focusedSubthreadVerdict == .corrected)
 
         _ = await model.handleSubthreadKey(characters: "\r", keyCode: 36, isRepeat: false, note: "Check notarization only")
-        #expect(provider.recordedVerdicts.count == 1)
-        #expect(provider.recordedVerdicts[0].roomId == "fit--signing")
-        #expect(provider.recordedVerdicts[0].expectedRevision == 2)
-        #expect(provider.recordedVerdicts[0].verdict == .corrected)
-        #expect(provider.recordedVerdicts[0].note == "Check notarization only")
+        #expect(provider.recordedVerdicts.count == 2)
+        #expect(provider.recordedVerdicts[1].roomId == "fit--signing")
+        #expect(provider.recordedVerdicts[1].expectedRevision == 2)
+        #expect(provider.recordedVerdicts[1].verdict == .corrected)
+        #expect(provider.recordedVerdicts[1].note == "Check notarization only")
         #expect(model.selectedRoom?.pendingSubthreads.isEmpty == true)
     }
 
@@ -324,9 +383,12 @@ struct DeskEngineRoomsTests {
             #expect(controller.window?.styleMask.contains(.closable) == true)
         }
 
-        // Busy room store shows plain-English busy notice and offers Retry.
+        // Busy room store shows plain-English busy notice, updates storeStatus to .busy,
+        // clears stale blockingError from earlier .roomsUnreadable, and offers Retry.
         provider.listHandler = { _ in .failure(.roomsBusy) }
         await model.refresh()
+        #expect(model.storeStatus == .busy)
+        #expect(model.blockingError == nil)
         #expect(controller.bannerLabel.stringValue.contains("busy in another window"))
         #expect(!controller.retryButton.isHidden)
 
@@ -339,12 +401,32 @@ struct DeskEngineRoomsTests {
         #expect(model.canMutate)
         #expect(model.selectedRoom?.roomId == "fit")
 
-        // Stale revisionConflict automatically reloads latest room state without clobbering.
+        // Non-retryable input validation error hides Retry button (offersRetry == false).
+        await model.createRoom(roomId: "BAD ID!", title: "Oops")
+        #expect(controller.retryButton.isHidden)
+
+        // Stale revisionConflict automatically reloads latest room state without clobbering, and hides Retry button.
         provider.roomsById["fit"]?.roomRevision = 9
         provider.roomsById["fit"]?.title = "Updated Elsewhere"
         await model.setDomains(["security"])
         #expect(model.bannerMessage?.contains("Room updated elsewhere") == true)
+        #expect(controller.retryButton.isHidden)
         #expect(model.selectedRoom?.roomRevision == 9)
         #expect(model.selectedRoom?.title == "Updated Elsewhere")
+
+        // Injectable folder & brief picker wiring populates seat folder field and attaches room folder/briefs.
+        controller.folderPicker = { "/tmp/invented/picked-seat" }
+        controller.pickSeatFolderButton.performClick(nil)
+        #expect(controller.seatFolderField.stringValue == "/tmp/invented/picked-seat")
+
+        controller.folderPicker = { "/tmp/invented/picked-room" }
+        controller.attachFolderButton.performClick(nil)
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(model.selectedRoom?.folder == "/tmp/invented/picked-room")
+
+        controller.filePicker = { ["/tmp/invented/picked-room/BRIEF.md"] }
+        controller.addReadFirstButton.performClick(nil)
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(model.selectedRoom?.readFirst == ["/tmp/invented/picked-room/BRIEF.md"])
     }
 }

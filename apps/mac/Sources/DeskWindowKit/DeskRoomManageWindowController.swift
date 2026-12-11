@@ -147,33 +147,38 @@ public final class DeskRoomManageWindowController: NSWindowController {
     @discardableResult
     func handleKeyEvent(_ event: NSEvent) -> Bool {
         guard window?.isKeyWindow == true || keyMonitor == nil else { return false }
-        guard model.selectedTab == .subthreads, model.canDecideSelectedSubthread else { return false }
-        // Don't hijack typing inside the optional correction note text field.
-        if let fieldEditor = window?.firstResponder as? NSTextView,
-           fieldEditor.delegate as AnyObject? === subthreadNoteField {
+        guard !isCreatePanelOpen, model.selectedTab == .subthreads, model.canDecideSelectedSubthread else {
+            return false
+        }
+        // Never hijack standard shortcuts (Cmd+C, Cmd+E, Ctrl+..., Opt+...) or typing in any text field.
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            return false
+        }
+        if window?.firstResponder is NSTextView {
             return false
         }
         let chars = event.charactersIgnoringModifiers ?? ""
         let keyCode = event.keyCode
-        let isRepeat = event.isARepeat
+        let isSubthreadKey = keyCode == 123 || keyCode == 124 || keyCode == 36 || keyCode == 76 || keyCode == 49
+            || chars.lowercased() == "c" || chars.lowercased() == "e"
+        guard isSubthreadKey else { return false }
+        if event.isARepeat {
+            return true
+        }
         let note = subthreadNoteField.stringValue
-        if isRepeat {
-            return true
-        }
-        if keyCode == 123 || keyCode == 124 || keyCode == 36 || keyCode == 76 || keyCode == 49
-            || chars.lowercased() == "c" || chars.lowercased() == "e" {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.model.handleSubthreadKey(
-                    characters: chars,
-                    keyCode: keyCode,
-                    isRepeat: isRepeat,
-                    note: note
-                )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.model.handleSubthreadKey(
+                characters: chars,
+                keyCode: keyCode,
+                isRepeat: false,
+                note: note
+            )
+            if self.model.bannerMessage == nil, (keyCode == 36 || keyCode == 76 || keyCode == 49 || chars.lowercased() == "c" || chars.lowercased() == "e") {
+                self.subthreadNoteField.stringValue = ""
             }
-            return true
         }
-        return false
+        return true
     }
 
     // MARK: - Default Native Pickers
@@ -510,7 +515,7 @@ public final class DeskRoomManageWindowController: NSWindowController {
         if let banner = model.bannerMessage, !banner.isEmpty {
             bannerLabel.stringValue = banner
             bannerBox.isHidden = false
-            retryButton.isHidden = !(model.blockingError?.offersRetry ?? true)
+            retryButton.isHidden = !(model.lastError?.offersRetry ?? false)
         } else {
             bannerBox.isHidden = true
         }
@@ -820,7 +825,9 @@ public final class DeskRoomManageWindowController: NSWindowController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.model.decideSelectedSubthread(verdict: .confirmed, note: note)
-            self.subthreadNoteField.stringValue = ""
+            if self.model.bannerMessage == nil {
+                self.subthreadNoteField.stringValue = ""
+            }
         }
     }
 
@@ -829,7 +836,9 @@ public final class DeskRoomManageWindowController: NSWindowController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.model.decideSelectedSubthread(verdict: .corrected, note: note)
-            self.subthreadNoteField.stringValue = ""
+            if self.model.bannerMessage == nil {
+                self.subthreadNoteField.stringValue = ""
+            }
         }
     }
 }

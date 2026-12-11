@@ -257,7 +257,7 @@ export function findMentionAutocomplete(
 ): MentionMatch | null {
   const safeCaret = Math.max(0, Math.min(caretIndex, draft.length));
   const before = draft.slice(0, safeCaret);
-  const match = /(?:^|[\s(])(@\s?[a-zA-Z0-9_-]*)$/.exec(before);
+  const match = /(?:^|[ \t(\n])(@[ \t]?[a-zA-Z0-9_-]*)$/.exec(before);
   if (!match) return null;
 
   const rawToken = match[1];
@@ -359,7 +359,24 @@ export function interruptedDeliveryMessage(item: RoomUnknownDelivery): string {
   if (item.error === 'stopped-by-owner') {
     return `@${item.seat} was stopped before finishing. Click Retry if you want @${item.seat} to try again.`;
   }
+  if (item.error === 'interrupted-by-owner') {
+    return `@${item.seat}'s earlier reply was superseded when you sent a new message. Click Retry if you still want that reply.`;
+  }
+  if (item.error === 'seat-removed') {
+    return `@${item.seat} was removed from this room before finishing.`;
+  }
+  if (item.error === 'host-approval-denied' || item.error === 'metered-spend-denied') {
+    return `@${item.seat} is paused waiting for provider host or metered-usage approval in native Room Manager / Decision Inbox. Other seats' replies stay intact.`;
+  }
   return `Reply from @${item.seat} was interrupted — unsure if it finished. Click Retry to ask @${item.seat} again (your turn budget will not be double-counted).`;
+}
+
+/** Plain-English wording for room halt banners (avoids exposing raw slug tokens). */
+export function haltedTurnMessage(reason: string, turnBudget: number): string {
+  if (reason === 'stopped-by-owner') {
+    return 'Room paused after you clicked Stop. Send a message or click Retry when you want seats to continue.';
+  }
+  return `Room paused after ${turnBudget} turns. Send a message when you want seats to continue.`;
 }
 
 /** Maps every Slice 5 "When It Goes Wrong" refusal/error code into plain-English UI state. */

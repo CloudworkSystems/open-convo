@@ -70,6 +70,38 @@
   white-space: nowrap;
 }
 
+.rooms-tree-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rooms-header-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rooms-domain-list {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rooms-domain-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--tca-surface-2);
+  color: var(--tca-text-muted);
+  border: 1px solid var(--tca-border-subtle);
+}
+
 .rooms-pending-dot {
   display: inline-block;
   width: 8px;

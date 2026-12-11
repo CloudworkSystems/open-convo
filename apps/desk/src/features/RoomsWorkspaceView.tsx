@@ -12,6 +12,7 @@ import {
   buildRoomTree,
   extractRoomTimeline,
   findMentionAutocomplete,
+  haltedTurnMessage,
   interruptedDeliveryMessage,
   ROOMS_MAX_BODY_CHARS,
   roomTurnBudgetSummary,
@@ -43,16 +44,19 @@ export function RoomsWorkspace({
   const [draft, setDraft] = useState('');
   const [caretIndex, setCaretIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const loadRoom = async (roomId: string) => {
+  const loadRoom = async (roomId: string, options?: { readonly preserveError?: boolean }) => {
     const result = await port.getRoom(roomId);
     if (result.ok) {
       setRoom(result.value);
       setSelectedRoomId(result.value.roomId);
-      setError(null);
+      if (!options?.preserveError) {
+        setError(null);
+      }
     } else {
       setError(result.error);
     }
@@ -88,7 +92,11 @@ export function RoomsWorkspace({
   const timeline = room ? extractRoomTimeline(room.events) : [];
   const activeDelivery = Boolean(room && room.pendingDeliveries.length > 0);
   const writesDisabled = Boolean(error?.disablesWrites);
-  const mentionMatch = room ? findMentionAutocomplete(draft, caretIndex, room.members) : null;
+  const rawMentionMatch = room ? findMentionAutocomplete(draft, caretIndex, room.members) : null;
+  const rawMentionKey = rawMentionMatch
+    ? `${rawMentionMatch.tokenStart}:${rawMentionMatch.tokenEnd}:${rawMentionMatch.query}`
+    : null;
+  const mentionMatch = rawMentionMatch && rawMentionKey !== dismissedMentionKey ? rawMentionMatch : null;
   const clampedMentionIndex = mentionMatch
     ? Math.max(0, Math.min(mentionIndex, mentionMatch.candidates.length - 1))
     : 0;
@@ -99,6 +107,7 @@ export function RoomsWorkspace({
     setDraft(completed.draft);
     setCaretIndex(completed.caretIndex);
     setMentionIndex(0);
+    setDismissedMentionKey(null);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (el) {
@@ -142,7 +151,7 @@ export function RoomsWorkspace({
     if (!result.ok) {
       setError(result.error);
       if (result.error.refreshSuggested) {
-        await loadRoom(room.roomId);
+        await loadRoom(room.roomId, { preserveError: true });
       }
       return;
     }
@@ -176,7 +185,7 @@ export function RoomsWorkspace({
     if (!result.ok) {
       setError(result.error);
       if (result.error.refreshSuggested) {
-        await loadRoom(room.roomId);
+        await loadRoom(room.roomId, { preserveError: true });
       }
       return;
     }
@@ -203,7 +212,7 @@ export function RoomsWorkspace({
       }
       if (event.key === 'Escape') {
         event.preventDefault();
-        setCaretIndex(0);
+        setDismissedMentionKey(rawMentionKey);
         return;
       }
     }
@@ -253,10 +262,19 @@ export function RoomsWorkspace({
                     data-room-id={summary.roomId}
                     onClick={() => void loadRoom(summary.roomId)}
                   >
-                    <span>
-                      {summary.title}
-                      {summary.pendingSubthread && (
-                        <span className="rooms-pending-dot" title="Pending subthread waiting for Room Manager review" />
+                    <span className="rooms-tree-label">
+                      <span>
+                        {summary.title}
+                        {summary.pendingSubthread && (
+                          <span className="rooms-pending-dot" title="Pending subthread waiting for Room Manager review" />
+                        )}
+                      </span>
+                      {summary.domains.length > 0 && (
+                        <span className="rooms-domain-list" data-room-domains={summary.roomId}>
+                          {summary.domains.map((domain) => (
+                            <span key={domain} className="rooms-domain-badge">{domain}</span>
+                          ))}
+                        </span>
                       )}
                     </span>
                     <span className="rooms-tree-meta">{summary.memberCount}</span>
@@ -304,7 +322,16 @@ export function RoomsWorkspace({
           <>
             <header className="rooms-header">
               <div className="rooms-header-top">
-                <h3>{room.title}</h3>
+                <div className="rooms-header-title-group">
+                  <h3>{room.title}</h3>
+                  {room.domains.length > 0 && (
+                    <span className="rooms-domain-list" data-header-domains="true">
+                      {room.domains.map((domain) => (
+                        <span key={domain} className="rooms-domain-badge">{domain}</span>
+                      ))}
+                    </span>
+                  )}
+                </div>
                 <div className="rooms-header-actions">
                   {budget && (
                     <span
@@ -408,9 +435,7 @@ export function RoomsWorkspace({
                   if (item.kind === 'halted') {
                     return (
                       <div key={item.id} className="rooms-halt-card" role="status" data-rooms-halted="true">
-                        <span>
-                          Room paused after {room.turnBudget} turns ({item.reason}). Send a message when you want seats to continue.
-                        </span>
+                        <span>{haltedTurnMessage(item.reason, room.turnBudget)}</span>
                       </div>
                     );
                   }
@@ -493,6 +518,7 @@ export function RoomsWorkspace({
                   setDraft(event.target.value);
                   setCaretIndex(event.target.selectionStart ?? event.target.value.length);
                   setMentionIndex(0);
+                  setDismissedMentionKey(null);
                 }}
                 onKeyUp={(event) => setCaretIndex(event.currentTarget.selectionStart ?? draft.length)}
                 onClick={(event) => setCaretIndex(event.currentTarget.selectionStart ?? draft.length)}

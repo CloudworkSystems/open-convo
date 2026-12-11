@@ -104,13 +104,19 @@ export function createValidatedRoomsPort(
     listRooms(opts) {
       const payload: Record<string, unknown> = {};
       if (opts?.cursor) payload.cursor = opts.cursor;
-      if (typeof opts?.limit === 'number') payload.limit = Math.max(1, Math.min(100, Math.floor(opts.limit)));
+      if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+        payload.limit = Math.max(1, Math.min(100, Math.floor(opts.limit)));
+      }
       return invoke<RoomListPage>('rooms.list', payload);
     },
     getRoom(roomId, opts) {
       const payload: Record<string, unknown> = { roomId };
-      if (typeof opts?.afterSeq === 'number') payload.afterSeq = Math.max(0, Math.floor(opts.afterSeq));
-      if (typeof opts?.limit === 'number') payload.limit = Math.max(1, Math.min(100, Math.floor(opts.limit)));
+      if (typeof opts?.afterSeq === 'number' && Number.isFinite(opts.afterSeq)) {
+        payload.afterSeq = Math.max(0, Math.floor(opts.afterSeq));
+      }
+      if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+        payload.limit = Math.max(1, Math.min(100, Math.floor(opts.limit)));
+      }
       return invoke<RoomDetail>('rooms.get', payload);
     },
     say(roomId, body, expectedRevision) {
