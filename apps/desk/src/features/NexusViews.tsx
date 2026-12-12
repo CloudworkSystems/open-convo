@@ -6,6 +6,7 @@ import { emptyCanvasLayout, shapeBounds, zoomCanvasView, type CanvasLayoutRecord
 import { buildNeutralCanvasScene, type CanvasNodeKind, type CanvasScene, type CanvasSceneNode } from '../domain/canvas-scene';
 
 const LazyReactFlowCanvas = lazy(() => import('./ReactFlowCanvas'));
+const LazySigmaAtlas = lazy(() => import('./SigmaAtlas'));
 
 interface ViewProps {
   state: DeskState;
@@ -575,20 +576,41 @@ export function Canvas({ state, onDomain, onSession, onDomainRenameRequest, onSe
   </section>;
 }
 
-export function Atlas(_props: ViewProps) {
-  return <section className="nexus-atlas" aria-label="Atlas">
-    <div className="nexus-view-intro"><span className="eyebrow">CLOUDWORK ATLAS · PLANNED</span><h2>A 3D map of what you know.</h2>
-      <p>The intended Atlas connects concepts, source notes and evidence in an Obsidian-like knowledge graph.</p></div>
-    <div className="atlas-planned">
-      <div className="atlas-planned-heading"><span className="quiet-badge">Planned · not connected</span></div>
-      <h3>Explore the knowledge behind your work.</h3>
-      <p>The planned Atlas brings together a 3D graph, a Karpathy-style LLM wiki and graph retrieval (RAG), with sources you can inspect.</p>
-      <dl className="atlas-capabilities">
-        <div><dt>3D knowledge graph</dt><dd>Explore how concepts and evidence connect.</dd></div>
-        <div><dt>Source-linked wiki</dt><dd>Keep explanations and their supporting notes together.</dd></div>
-        <div><dt>Graph retrieval</dt><dd>Find relevant knowledge to support a conversation.</dd></div>
-      </dl>
-      <p className="atlas-scope">These capabilities are planned. This sample has no connected 3D graph, wiki index or RAG service. Your recorded folder and session map is in Canvas.</p>
-    </div>
-  </section>;
+class AtlasErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  override render() {
+    if (this.state.failed) {
+      return (
+        <section className="nexus-atlas" aria-label="Atlas">
+          <div className="nexus-view-intro">
+            <span className="eyebrow">CLOUDWORK ATLAS · SAMPLE WIKI</span>
+            <h2>Interactive knowledge graph (2D-first, 3D-ready)</h2>
+            <p role="alert">Atlas view could not be loaded. Reload to try again.</p>
+          </div>
+        </section>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function Atlas({ state, onDomain, onSession }: ViewProps) {
+  return (
+    <AtlasErrorBoundary>
+      <Suspense
+        fallback={
+          <section className="nexus-atlas" aria-label="Atlas" data-atlas-mode="loading">
+            <div className="nexus-view-intro">
+              <span className="eyebrow">CLOUDWORK ATLAS · SAMPLE WIKI</span>
+              <h2>Interactive knowledge graph (2D-first, 3D-ready)</h2>
+              <p>Loading local sample wiki and workspace knowledge graph…</p>
+            </div>
+          </section>
+        }
+      >
+        <LazySigmaAtlas state={state} onDomain={onDomain} onSession={onSession} />
+      </Suspense>
+    </AtlasErrorBoundary>
+  );
 }
