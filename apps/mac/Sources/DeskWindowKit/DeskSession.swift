@@ -224,8 +224,9 @@ public final class DeskSession {
     /// host. `roomsLane` is nil in the real shipping app (True Convo Test only).
     public init(paths: DeskPaths, bundle: DeskBundleLocation?, info: HostInfo, storage: Storage = .perRunInMemory,
                 recoveryCompanion: (any RecoveryCompanion)? = nil,
-                log: @escaping Log = { _, _ in }, makeParticipantLane: (@MainActor () -> any DeskParticipantLane)? = nil,
-                roomsLane: (any DeskRoomsWebViewLane)? = nil) {
+                log: @escaping Log = { _, _ in },
+                roomsLane: (any DeskRoomsWebViewLane)? = nil,
+                makeParticipantLane: (@MainActor () -> any DeskParticipantLane)? = nil) {
         self.paths = paths
         self.recoveryCompanion = recoveryCompanion
         self.storage = storage

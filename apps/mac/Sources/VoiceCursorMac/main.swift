@@ -11496,8 +11496,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let session = DeskSession(paths: paths, bundle: deskBundle, info: DeskSession.hostInfo(), storage: .keychain(identity: .current),
                                   recoveryCompanion: Archive.recovery,
                                   log: { RunLog.write($0, $1) },
-                                  makeParticipantLane: LocalConversationLane.factory(for: AppIdentity.current, claude: claudeConversation),
-                                  roomsLane: engineJoin?.roomsWebViewLane)
+                                  roomsLane: engineJoin?.roomsWebViewLane,
+                                  makeParticipantLane: LocalConversationLane.factory(for: AppIdentity.current, claude: claudeConversation))
         claudeConversation?.follow(session)
         deskSessionStorage = session
         return session
