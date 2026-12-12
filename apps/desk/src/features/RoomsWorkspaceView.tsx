@@ -98,11 +98,14 @@ export function RoomsWorkspace({
       readonly startAfterSeq?: number;
       readonly baseEvents?: readonly RoomEvent[];
     },
-  ): Promise<boolean> => {
+  ): Promise<'ok' | 'superseded' | 'error'> => {
     const seq = ++loadSeqRef.current;
+    const roomChanged = selectedRoomIdRef.current !== roomId;
     setSelectedRoomId(roomId);
     selectedRoomIdRef.current = roomId;
-    setDismissedMentionKey(null);
+    if (roomChanged) {
+      setDismissedMentionKey(null);
+    }
 
     // F3 & F6: Follow `nextAfterSeq` up to MAX_EVENT_PAGES, retaining any remaining cursor for "Load newer messages".
     let combinedEvents: RoomEvent[] = options?.baseEvents ? [...options.baseEvents] : [];
@@ -111,13 +114,13 @@ export function RoomsWorkspace({
 
     for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
       const result = await port.getRoom(roomId, cursor !== undefined ? { afterSeq: cursor } : undefined);
-      if (seq !== loadSeqRef.current) return false;
+      if (seq !== loadSeqRef.current) return 'superseded';
       if (!result.ok) {
         setError(result.error);
         if (room?.roomId !== roomId) {
           setRoom(null);
         }
-        return false;
+        return 'error';
       }
       latestDetail = result.value;
       combinedEvents = mergeRoomEvents(combinedEvents, result.value.events);
@@ -130,13 +133,13 @@ export function RoomsWorkspace({
       cursor = result.value.nextAfterSeq;
     }
 
-    if (seq !== loadSeqRef.current || !latestDetail) return false;
+    if (seq !== loadSeqRef.current || !latestDetail) return 'superseded';
     setRoom({ ...latestDetail, events: combinedEvents });
     setSelectedRoomId(latestDetail.roomId);
     if (!options?.preserveError) {
       setError(null);
     }
-    return true;
+    return 'ok';
   };
 
   const handleLoadMoreEvents = async () => {
@@ -168,8 +171,8 @@ export function RoomsWorkspace({
     // F7: Preserve the currently selected room at response time even if it sits beyond page 1.
     const currentId = selectedRoomIdRef.current ?? preferredId ?? null;
     if (currentId) {
-      const ok = await loadRoom(currentId);
-      if (ok || selectedRoomIdRef.current !== currentId) {
+      const status = await loadRoom(currentId);
+      if (status === 'ok' || status === 'superseded' || selectedRoomIdRef.current !== currentId) {
         return;
       }
     }
@@ -234,18 +237,34 @@ export function RoomsWorkspace({
   const activeDelivery = Boolean(activeRoom && hasActiveDelivery(activeRoom));
   const writesDisabled = Boolean(error?.disablesWrites);
 
-  // F5: Poll the selected room gently while a delivery is running so finished replies appear live
-  // without resending anything.
+  // F5 + Codex PR #381 P1: Poll the selected room sequentially while a delivery is running so slow
+  // room reads (>1.5s) are never cancelled by an overlapping interval tick and timeouts land cleanly
+  // with the manual Retry control.
   useEffect(() => {
-    if (!autoLoad || !activeRoom || !activeDelivery) return;
+    if (!autoLoad || !activeRoom || !activeDelivery || error?.offersRetry) return;
     const targetId = activeRoom.roomId;
-    const timer = setInterval(() => {
-      if (selectedRoomIdRef.current === targetId) {
-        void loadRoom(targetId, { preserveError: true });
-      }
-    }, ACTIVE_DELIVERY_POLL_MS);
-    return () => clearInterval(timer);
-  }, [autoLoad, activeRoom?.roomId, activeDelivery]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled || selectedRoomIdRef.current !== targetId) return;
+        void loadRoom(targetId, { preserveError: true }).then((status) => {
+          if (!cancelled && status !== 'error' && selectedRoomIdRef.current === targetId) {
+            scheduleNext();
+          }
+        });
+      }, ACTIVE_DELIVERY_POLL_MS);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [autoLoad, activeRoom?.roomId, activeDelivery, error?.offersRetry]);
 
   const rawMentionMatch = activeRoom ? findMentionAutocomplete(draft, caretIndex, activeRoom.members) : null;
   const rawMentionKey = rawMentionMatch
