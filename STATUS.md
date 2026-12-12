@@ -105,6 +105,15 @@ chats only). Scope:
   an isolated invented workspace and local mock vendor server. Plan:
   [docs/plans/engine-join-fence.md](docs/plans/engine-join-fence.md),
   contract: [docs/engine-helper-contract-v3.md](docs/engine-helper-contract-v3.md).
+- Engine join, slice 5 (one set of meeting rooms — Desk sessions and engine
+  rooms become one): engine phases A1 to A3 (AES-256-GCM `TCROOM1\n` encrypted
+  room store, pure headless `RoomTurnPlanner`, cumulative Contract v4 `rooms.*`
+  operations with Seatbelt `--rooms-dir` protection, and 50 pinned shared
+  vectors) are built, independently verified, and merged in CONVO-CORE
+  (`f33bf53`); PR 1 (plan, Contract v4, and 50 pinned shared vectors) drafted
+  for review. Plan:
+  [docs/plans/engine-join-rooms.md](docs/plans/engine-join-rooms.md),
+  contract: [docs/engine-helper-contract-v4.md](docs/engine-helper-contract-v4.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
