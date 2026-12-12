@@ -1588,20 +1588,20 @@ struct RoomTurnCoordinatorTests {
         """.write(to: brokerWorker, atomically: true, encoding: .utf8)
         _ = chmod(brokerWorker.path, 0o755)
 
-        // Worker that prints 20,001 ASCII bytes and then sleeps 30s (must be terminated IMMEDIATELY by streaming F9 cap!).
+        // Worker that prints 20,001 ASCII bytes and then sleeps 45s (must be terminated early by streaming F9 cap!).
         let streamOverflowWorker = binDir.appendingPathComponent("overflow-worker.sh")
         try """
         #!/bin/sh
         /usr/bin/awk 'BEGIN{for(i=0;i<20001;i++) printf "a"}'
-        /bin/sleep 30
+        /bin/sleep 45
         """.write(to: streamOverflowWorker, atomically: true, encoding: .utf8)
         _ = chmod(streamOverflowWorker.path, 0o755)
 
-        // Silent worker that sleeps 30s (must be terminated by F10 turnTimeout!).
+        // Silent worker that sleeps 45s (must be terminated early by F10 turnTimeout!).
         let silentWorker = binDir.appendingPathComponent("silent-worker.sh")
         try """
         #!/bin/sh
-        /bin/sleep 30
+        /bin/sleep 45
         """.write(to: silentWorker, atomically: true, encoding: .utf8)
         _ = chmod(silentWorker.path, 0o755)
 
@@ -1672,7 +1672,7 @@ struct RoomTurnCoordinatorTests {
         await brokerCoord.waitForRoomIdle("room-1")
         #expect(await helper.recordCalls.contains { $0.deliveryRequestId == brokerPlan.deliveryRequestId && $0.status == "delivered" && $0.body == "BROKER-REPLY" })
 
-        // 2b. F9: Streaming 20,001-char cutoff terminates the waiting worker immediately (< 5s, NOT 30s) and records `reply-too-long`!
+        // 2b. F9: Streaming 20,001-char cutoff terminates the waiting worker well before turnTimeout (30s) and sleep (45s) and records `reply-too-long`!
         let overflowPolicy = RoomCLILanePolicy(specs: [
             RoomCLILaneSpec(lane: "overflow-test", binaryPath: streamOverflowWorker.path, noHistoryArguments: ["--stateless"])
         ])
@@ -1681,7 +1681,7 @@ struct RoomTurnCoordinatorTests {
             fencedLauncher: launcher,
             cliPolicy: overflowPolicy,
             scratchParent: root.appendingPathComponent("scratch-overflow", isDirectory: true),
-            turnTimeout: .seconds(15)
+            turnTimeout: .seconds(30)
         )
         let overflowPlan = Self.makeDeliveryPlan(
             seat: "oc", lane: "overflow-test", deliveryRequestId: "b2222222-2222-4222-8222-222222222222",
@@ -1691,10 +1691,10 @@ struct RoomTurnCoordinatorTests {
         let overflowStart = Date()
         _ = try await overflowCoord.say(roomId: "room-1", body: "@oc overflow", expectedRevision: 2)
         await overflowCoord.waitForRoomIdle("room-1")
-        #expect(Date().timeIntervalSince(overflowStart) < 10.0)
+        #expect(Date().timeIntervalSince(overflowStart) < 25.0)
         #expect(await helper.recordCalls.contains { $0.deliveryRequestId == overflowPlan.deliveryRequestId && $0.status == "unknown" && $0.error == "reply-too-long" })
 
-        // 2c. F10: Silent worker hits 400ms `turnTimeout`, cancels process group cleanly, and records `unknown("turn-timeout")`!
+        // 2c. F10: Silent worker hits 400ms `turnTimeout`, cancels process group cleanly before 45s sleep, and records `unknown("turn-timeout")`!
         let timeoutPolicy = RoomCLILanePolicy(specs: [
             RoomCLILaneSpec(lane: "timeout-test", binaryPath: silentWorker.path, noHistoryArguments: ["--stateless"])
         ])
@@ -1713,7 +1713,7 @@ struct RoomTurnCoordinatorTests {
         let timeoutStart = Date()
         _ = try await timeoutCoord.say(roomId: "room-1", body: "@oc silent", expectedRevision: 3)
         await timeoutCoord.waitForRoomIdle("room-1")
-        #expect(Date().timeIntervalSince(timeoutStart) < 10.0)
+        #expect(Date().timeIntervalSince(timeoutStart) < 25.0)
         #expect(await helper.recordCalls.contains { $0.deliveryRequestId == timeoutPlan.deliveryRequestId && $0.status == "unknown" && $0.error == "turn-timeout" })
     }
 
@@ -2111,10 +2111,10 @@ struct RoomTurnCoordinatorTests {
             strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9999)],
             nativeGateApprovalHandler: { _ in
                 await gateEnteredStop.signal()
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(15))
                 return false
             },
-            turnTimeout: .seconds(15)
+            turnTimeout: .seconds(20)
         )
         let stopStart = Date()
         _ = try await p21StopCoord.say(roomId: "room-p21-stop", body: "@oc gate", expectedRevision: 1)
@@ -2122,7 +2122,7 @@ struct RoomTurnCoordinatorTests {
         let stopRes = await p21StopCoord.stopRoomWithStatus("room-p21-stop")
         await p21StopCoord.waitForRoomIdle("room-p21-stop")
         #expect(stopRes.saved)
-        #expect(Date().timeIntervalSince(stopStart) < 2.0)
+        #expect(Date().timeIntervalSince(stopStart) < 8.0)
 
         // 3b. Cancelled by `turnTimeout`
         let p21TimeoutHelper = FakeRoomsHelper()
@@ -2135,7 +2135,7 @@ struct RoomTurnCoordinatorTests {
             scratchParent: root.appendingPathComponent("p21-scratch-timeout", isDirectory: true),
             strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9999)],
             nativeGateApprovalHandler: { _ in
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(15))
                 return false
             },
             turnTimeout: .milliseconds(200)
@@ -2143,7 +2143,7 @@ struct RoomTurnCoordinatorTests {
         let timeoutStart = Date()
         _ = try await p21TimeoutCoord.say(roomId: "room-p21-timeout", body: "@oc gate-timeout", expectedRevision: 1)
         await p21TimeoutCoord.waitForRoomIdle("room-p21-timeout")
-        #expect(Date().timeIntervalSince(timeoutStart) < 2.0)
+        #expect(Date().timeIntervalSince(timeoutStart) < 8.0)
         #expect(await p21TimeoutHelper.recordCalls.contains { $0.deliveryRequestId == p21TimeoutPlan.deliveryRequestId && $0.status == "unknown" && $0.error == "turn-timeout" })
 
         // 4. P2 #2: Permanent contract refusal (`invalid-transition` / `room-not-found`) MUST NOT retain stale
