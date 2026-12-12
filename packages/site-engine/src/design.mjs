@@ -165,7 +165,11 @@ function parseScalar(rawInput, fieldPath, lineNumber) {
   }
 
   if (cleaned.startsWith('"')) {
-    if (cleaned.length < 2 || !cleaned.endsWith('"')) {
+    let trailingBackslashes = 0;
+    for (let b = cleaned.length - 2; b >= 1 && cleaned[b] === "\\"; b -= 1) {
+      trailingBackslashes += 1;
+    }
+    if (cleaned.length < 2 || !cleaned.endsWith('"') || trailingBackslashes % 2 === 1) {
       throw new SiteEngineError(`Design field ${fieldPath} has an unclosed quote (line ${lineNumber}).`);
     }
     const str = parseDoubleQuoted(cleaned, lineNumber);
@@ -335,7 +339,7 @@ export async function readDesignFile(designPath) {
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
   } catch (error) {
-    if (error.code === "ELOOP" || error.code === "EPERM") {
+    if (error.code === "ELOOP") {
       throw new SiteEngineError("Design file cannot be a symbolic link.");
     }
     throw new SiteEngineError("Design file could not be opened.");
@@ -482,6 +486,11 @@ export function resolveDesign(design = null, factsBrand = {}) {
 
   return {
     colors: { background, surface, text, muted, accent, border },
+    explicitColors: {
+      surface: Boolean(normalizeHex(dc.surface)),
+      muted: Boolean(normalizeHex(dc.muted)),
+      border: Boolean(normalizeHex(dc.border)),
+    },
     typography: {
       stack: design?.typography?.stack ?? DESIGN_DEFAULTS.typography.stack,
       baseSizeRem: design?.typography?.baseSizeRem ?? DESIGN_DEFAULTS.typography.baseSizeRem,

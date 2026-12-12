@@ -235,6 +235,9 @@ function renderDesignCss(colors, scheme, design) {
 }
 main > section {
   margin-block: var(--se-section-gap);
+}
+main > section h2 {
+  margin-top: 0;
 }`;
     mobileCss = `  header, main, footer { width: min(var(--se-measure), calc(100% - 1.5rem)); }`;
   } else if (variant === "banded") {
@@ -280,8 +283,8 @@ main > section h2 {
   const headerAlignCss = headerAlign === "center" ? "  text-align: center;\n" : "";
   const motionCss =
     design.motion.transitions === "subtle"
-      ? `a { transition: opacity 150ms ease; }
-a:hover { opacity: 0.85; }
+      ? `a { transition: text-decoration-thickness 150ms ease, text-underline-offset 150ms ease; }
+a:hover { text-decoration-thickness: 0.14em; text-underline-offset: 0.22em; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition: none !important;

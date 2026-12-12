@@ -911,12 +911,33 @@ function diffSiteUrl(before, after) {
   ];
 }
 
-function diffDesign(oldDesign, newDesign) {
+const INHERITED_COLOR_KEYS = {
+  "colors.surface": "surface",
+  "colors.muted": "muted",
+  "colors.border": "border",
+};
+
+function diffDesign(oldSide, newSide) {
+  const oldDesign = oldSide.design;
+  const newDesign = newSide.design;
   if (!oldDesign || !newDesign) return [];
   const changes = [];
   for (const [field, label, read] of DESIGN_DIFF_FIELDS) {
-    const before = read(oldDesign);
-    const after = read(newDesign);
+    const inheritedKey = INHERITED_COLOR_KEYS[field];
+    if (
+      inheritedKey &&
+      !oldDesign.explicitColors?.[inheritedKey] &&
+      !newDesign.explicitColors?.[inheritedKey]
+    ) {
+      continue;
+    }
+
+    let before = read(oldDesign);
+    let after = read(newDesign);
+    if (field === "typography.measureCh" && oldSide.hasDesign !== newSide.hasDesign) {
+      before = oldSide.hasDesign ? `${before}ch` : "40rem";
+      after = newSide.hasDesign ? `${after}ch` : "40rem";
+    }
     if (before !== after) {
       changes.push(
         change(
@@ -946,18 +967,19 @@ function diffChecked(current, next) {
     ...diffSocial(current.facts, next.facts),
     ...diffColors(current.colors, next.colors),
     ...diffSiteUrl(current.facts.siteUrl, next.facts.siteUrl),
-    ...diffDesign(current.design, next.design),
+    ...diffDesign(current, next),
   ];
 }
 
 async function loadChecked(factsPath, designPath = null, includeDesign = false) {
   const { factsPath: resolved, facts: parsed } = await readFactsFile(factsPath);
   const facts = validateFacts(parsed);
+  const hasDesign = designPath !== null && designPath !== undefined;
   let colors;
   let design = null;
   if (includeDesign) {
     let validDesign = null;
-    if (designPath !== null && designPath !== undefined) {
+    if (hasDesign) {
       const { design: parsedDesign } = await readDesignFile(designPath);
       validDesign = validateDesign(parsedDesign);
     }
@@ -969,7 +991,7 @@ async function loadChecked(factsPath, designPath = null, includeDesign = false) 
     assertContrast(colors);
   }
   const images = await prepareImages(path.dirname(resolved), facts.images ?? []);
-  return { facts, colors, design, images };
+  return { facts, colors, design, hasDesign, images };
 }
 
 async function loadSide(factsPath, which, designPath = null, includeDesign = false) {

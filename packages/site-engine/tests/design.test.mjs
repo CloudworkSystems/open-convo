@@ -230,6 +230,7 @@ test("4. closed-schema, YAML, injection, symlink, size, and inside-out refusals 
       ["raw-css-semi", "---\nschemaVersion: 1\nlayout:\n  variant: \"cards; color: red\"\n---\n"],
       ["duplicate-key", "---\nschemaVersion: 1\nlayout:\n  variant: cards\n  variant: banded\n---\n"],
       ["bad-indent", "---\nschemaVersion: 1\ncolors:\n  background: \"#15110f\"\n   text: \"#f7f2ee\"\n---\n"],
+      ["escaped-closing-quote", "---\nschemaVersion: 1\nlayout:\n  variant: \"cards\\\"\n---\n"],
       ["multi-doc", "---\nschemaVersion: 1\n...\n---\n"],
     ];
 
@@ -358,6 +359,7 @@ test("6. motion.transitions: subtle emits prefers-reduced-motion guard, while no
     const noneCss = await readFile(path.join(outNone, "site.css"), "utf8");
     assert.ok(subtleCss.includes("transition:"));
     assert.ok(subtleCss.includes("@media (prefers-reduced-motion: reduce)"));
+    assert.equal(subtleCss.includes("opacity:"), false, "hover must not fade accent contrast");
     assert.equal(noneCss.includes("transition:"), false);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -459,6 +461,30 @@ colors:
     assert.equal(shadowedCli.status, 0, shadowedCli.stderr);
     assert.equal(shadowedCli.stdout.trim(), "Nothing on the site changes.");
 
+    // (c2) Changing facts.brand.text with the same minimal design.md on both sides does not duplicate inherited muted/border
+    const minimalDesign = await writeDesign(root, "---\nschemaVersion: 1\n---\n", "minimal.md");
+    const altTextFactsPath = await writeJson(
+      root,
+      { ...baseFacts, brand: { ...baseFacts.brand, text: "#ffffff" } },
+      "alt-text.facts.json",
+    );
+    const noDupRes = await diffFacts(withBrandPath, altTextFactsPath, {
+      oldDesignPath: minimalDesign,
+      newDesignPath: minimalDesign,
+    });
+    assert.deepEqual(
+      noDupRes.changes.map((c) => [c.area, c.path, c.sentence]),
+      [["colors", "brand.text", "Text color: #f7f2ee becomes #ffffff"]],
+    );
+
+    // (c3) Adding a defaults-only design.md against no design reports the width change (40rem -> 65ch), never "Nothing on the site changes."
+    const addMinCli = runDiff(withBrandPath, withBrandPath, { newDesign: minimalDesign });
+    assert.equal(addMinCli.status, 0, addMinCli.stderr);
+    assert.equal(addMinCli.stdout.trim(), "Design line measure (ch): 40rem becomes 65ch");
+    const removeMinCli = runDiff(withBrandPath, withBrandPath, { oldDesign: minimalDesign });
+    assert.equal(removeMinCli.status, 0, removeMinCli.stderr);
+    assert.equal(removeMinCli.stdout.trim(), "Design line measure (ch): 65ch becomes 40rem");
+
     // (d) Adding --new-design against defaults (omitting --old-design) reports exact fixed-order design entries
     const dCards = await writeDesign(
       root,
@@ -500,9 +526,9 @@ motion:
           "design",
           "changed",
           "design.typography.measureCh",
-          65,
-          70,
-          "Design line measure (ch): 65 becomes 70",
+          "40rem",
+          "70ch",
+          "Design line measure (ch): 40rem becomes 70ch",
         ],
         [
           "design",
