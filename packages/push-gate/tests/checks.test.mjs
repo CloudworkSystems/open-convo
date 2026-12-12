@@ -492,8 +492,20 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   assert.equal(secretLookalike(commaDbUrl), 'a credentialed web address');
   assert.equal(scrub(commaDbUrl).includes('sample,pass'), false);
 
-  // F3: Short HTTP Basic Authorization credentials (<12 chars, e.g. u:demo) are caught and scrubbed
+  // F3: Short HTTP Basic Authorization credentials (<12 chars, e.g. u:demo) are caught and scrubbed,
+  // while ordinary prose like "Authorization: Basic auth" passes cleanly.
   const shortBasic = 'Authorization: Basic ' + Buffer.from('u:demo', 'utf8').toString('base64');
   assert.equal(secretLookalike(shortBasic), 'an authorization header token');
   assert.equal(scrub(shortBasic).includes(Buffer.from('u:demo', 'utf8').toString('base64')), false);
+  assert.equal(secretLookalike('Authorization: Basic auth'), null);
+
+  // Codex Round-2 regressions: indented wrapped base64 PEM block + DB passwords with parens/apostrophes
+  const indentedB64 = wrappedLines.map((l) => `    ${l}`).join('\n');
+  const indentedScrubbed = scrub(`key: |\n${indentedB64}`);
+  for (const line of wrappedLines) {
+    assert.equal(indentedScrubbed.includes(line), false, 'indented wrapped base64 PEM line leaked');
+  }
+  const parenDbUrl = ['post', 'gres://', "tester:p(a)'ss@db.invalid"].join('');
+  assert.equal(secretLookalike(parenDbUrl), 'a credentialed web address');
+  assert.equal(scrub(parenDbUrl).includes("p(a)'ss"), false);
 });

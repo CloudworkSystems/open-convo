@@ -4,7 +4,8 @@
 // Attribution for permissive secret-detection patterns adapted here:
 // - Provider key shapes adapted from gitleaks (MIT License, Copyright (c) 2019 Zachary Rice).
 // - Encoded-secret decoding (base64, base64url, hex, percent) adapted from
-//   pipelock Apache-2.0 core (Copyright 2026 Joshua Waldrep; enterprise/ excluded).
+//   pipelock Apache-2.0 core (commit d24f8fcd9c58a16166058e66a54b4bb502a6a5fd,
+//   Copyright 2026 Joshua Waldrep; enterprise/ excluded).
 
 /** A check from the plan failed. The request is refused and never retried. */
 export class CheckFailed extends Error {}
@@ -93,19 +94,32 @@ const LOOKALIKES = [
 ];
 
 // Inline credentials inside a URL authority (scheme://[user]:secret@host). Permits RFC 3986
-// sub-delims (such as `,` and `;`) inside passwords while filtering `:port,email@` false positives.
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"'`<>()[\]{}\\]*):([^\s@/?#"'`<>()[\]{}\\]+)@/gi;
+// sub-delims (such as `,`, `;`, `(`, `)`, `'`) inside passwords while filtering `:port` boundary
+// false positives next to emails or @mentions.
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"<>[\]{}\\]*):([^\s@/?#"<>[\]{}\\]+)@/gi;
 
-// HTTP Authorization headers in plain, JSON-quoted, or JS-quoted forms (Basic >= 4 chars, Bearer/Token >= 8 chars).
+// HTTP Authorization headers in plain, JSON-quoted, or JS-quoted forms.
+// Basic values are verified as base64 decoding to `user:pass` so prose like "Authorization: Basic auth" passes.
 const AUTH_HEADER_CREDENTIALS =
-  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(?:(?:Basic)\s+|(?:Bearer|Token)\s+))((?<=Basic\s+)[A-Za-z0-9+/=-]{4,}|(?<=(?:Bearer|Token)\s+)[A-Za-z0-9._~+/=-]{8,})/gi;
+  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
 
-function isPortCommaFalsePositive(user, pass) {
-  return (
-    pass.includes(',') &&
-    (user.toLowerCase() === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user)) &&
-    /^\d{1,5},/.test(pass)
-  );
+function isPortBoundaryFalsePositive(user, pass) {
+  const isLocalHostOrIp = user.toLowerCase() === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user);
+  return isLocalHostOrIp && /^\d{1,5}(?:[,)'`]|$)/.test(pass);
+}
+
+function isRealAuthHeaderMatch(scheme, token) {
+  if (scheme.toLowerCase() === 'basic') {
+    if (!/^[A-Za-z0-9+/=-]{4,}$/.test(token)) return false;
+    try {
+      const padded = token.length % 4 === 0 ? token : token + '='.repeat(4 - (token.length % 4));
+      const decoded = Buffer.from(padded, 'base64').toString('utf8');
+      return decoded.includes(':') && isMostlyPrintableUtf8(decoded);
+    } catch {
+      return false;
+    }
+  }
+  return token.length >= 12;
 }
 
 function matchRawLookalike(text) {
@@ -118,12 +132,11 @@ function matchRawLookalike(text) {
   }
   URL_CREDENTIALS.lastIndex = 0;
   for (const m of text.matchAll(URL_CREDENTIALS)) {
-    if (!isPortCommaFalsePositive(m[2], m[3])) return 'a credentialed web address';
+    if (!isPortBoundaryFalsePositive(m[2], m[3])) return 'a credentialed web address';
   }
   AUTH_HEADER_CREDENTIALS.lastIndex = 0;
-  if (AUTH_HEADER_CREDENTIALS.test(text)) {
-    AUTH_HEADER_CREDENTIALS.lastIndex = 0;
-    return 'an authorization header token';
+  for (const m of text.matchAll(AUTH_HEADER_CREDENTIALS)) {
+    if (isRealAuthHeaderMatch(m[2], m[3])) return 'an authorization header token';
   }
   return null;
 }
@@ -205,10 +218,10 @@ function decodedContainsSecret(text, known, depth = 0) {
 function scrubEncodedChunk(chunk, known) {
   let s = chunk;
 
-  // 0. Multi-line MIME-wrapped Base64 blocks (e.g., 76-col `base64` CLI output of a PEM key):
+  // 0. Multi-line MIME-wrapped Base64 blocks (including YAML/Markdown indented lines):
   //    reassemble wrapped lines so middle lines never survive after the header line is redacted.
-  s = s.replace(/(^|\r?\n)([A-Za-z0-9+/]{40,}(?:\r?\n[A-Za-z0-9+/]{4,}={0,2})+)(?=$|\r?\n)/g, (full, lead, block) => {
-    const joined = block.replace(/\r?\n/g, '');
+  s = s.replace(/(^|\r?\n)([ \t]*[A-Za-z0-9+/]{40,}(?:\r?\n[ \t]*[A-Za-z0-9+/]{4,}={0,2})+)(?=$|\r?\n)/g, (full, lead, block) => {
+    const joined = block.replace(/\s+/g, '');
     if (joined.length > MAX_DECODE_TOKEN_CHARS) return full;
     const dec = decodeBase64Safe(joined);
     return dec && decodedContainsSecret(dec, known) ? `${lead}${HIDDEN}` : full;
@@ -337,9 +350,11 @@ export function scrub(text, secrets = []) {
 
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
   out = out.replace(URL_CREDENTIALS, (full, scheme, user, pass) =>
-    isPortCommaFalsePositive(user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
+    isPortBoundaryFalsePositive(user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
   );
-  out = out.replace(AUTH_HEADER_CREDENTIALS, `$1${HIDDEN}`);
+  out = out.replace(AUTH_HEADER_CREDENTIALS, (full, prefix, scheme, token) =>
+    isRealAuthHeaderMatch(scheme, token) ? `${prefix}${HIDDEN}` : full,
+  );
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();
 }
