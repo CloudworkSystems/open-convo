@@ -13,7 +13,7 @@ import Testing
 /// - Retry through real `FencedAgentLauncher` with fresh per-attempt `jobId`, isolated empty read-only dir, verified no-history CLI flags, scratch/toolHome wipe, `--rooms-dir` in `requiredProtectedStorePaths`, D5 host & metered spend gates, and 20,000-char reply cap.
 /// - Per-job `LoopbackRoomProxySidecar` (`strictAllowedTargets`) real loopback socket forwarding & 403 refusal.
 /// - Helper-restart (`activeDeliveryRequestIds`) vs app-crash reconciliation and `willSleep` / window-close teardown.
-@Suite("RoomTurnCoordinator & Contract v4 wiring (Requirements #4, #5, #6)")
+@Suite("RoomTurnCoordinator & Contract v4 wiring (Requirements #4, #5, #6)", .serialized)
 struct RoomTurnCoordinatorTests {
     // MARK: - Helpers & Fakes
 
