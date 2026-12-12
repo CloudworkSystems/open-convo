@@ -11528,8 +11528,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // approval screens, in True Convo Test only (nil in the real app).
             windowController = DeskWindowController(session: session, verifier: MacOwnerVerifier(), log: { RunLog.write($0, $1) },
                                                     engineStatus: engineJoin?.controls, engineRuns: engineJoin?.controls,
+                                                    engineRooms: engineJoin?.roomsManager,
                                                     paidUsage: claudeConversation?.paidUsage,
                                                     hostApproval: claudeConversation?.hostApproval(for: session))
+            engineJoin?.setRoomManagerOpener { [weak self] in
+                _ = self?.deskWindowController?.openEngineRooms()
+            }
             // Clicking into the Desk during an outside dictation is input
             // outside the target, like a click in another app.
             windowController.onBecameKey = { [weak self] in

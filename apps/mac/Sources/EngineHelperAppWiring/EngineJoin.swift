@@ -63,11 +63,15 @@ public final class EngineJoin {
     public let roomUploadGatekeeper: EngineHelperRoomUploadGatekeeper
     /// Per-room multi-seat turn coordinator (Test only).
     public let roomCoordinator: RoomTurnCoordinator
+    /// Native AppKit Meeting Rooms Manager provider (Test only; nil in real app).
+    public let roomsManager: any DeskEngineRoomsProviding
     /// Gated WebView lane admitting ONLY the 6 non-authority room operations (Test only; nil in real app).
     public let roomsWebViewLane: any DeskRoomsWebViewLane
     /// Invoked on the main actor when the Desk WebView sends zero-arg `rooms.manageOpen`
     /// so True Convo Test focuses `DeskRoomManageWindowController` (wired in PR 3 / PR 4).
-    public var onOpenRoomManager: (@MainActor () -> Void)?
+    public var onOpenRoomManager: (@MainActor () -> Void)? {
+        didSet { openManagerBox.set(onOpenRoomManager) }
+    }
     private let connection: EngineHelperConnection
     private let currentSettings: @Sendable () -> EngineHelperSettings
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
@@ -131,6 +135,12 @@ public final class EngineJoin {
             await nativeGateBroker.handleNativeApproval(decisionId: decisionId)
         }
         self.roomCoordinator = coordinator
+        self.roomsManager = EngineJoinRoomsManager(
+            connection: connection,
+            coordinator: coordinator,
+            controls: controls,
+            currentSettings: currentSettings
+        )
         let openManagerBox = OpenManagerBox()
         self.openManagerBox = openManagerBox
         self.roomsWebViewLane = EngineJoinRoomsWebViewLane(

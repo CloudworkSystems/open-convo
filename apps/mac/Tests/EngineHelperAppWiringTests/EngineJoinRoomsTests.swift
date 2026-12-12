@@ -1,5 +1,5 @@
 import DeskHost
-import DeskWindowKit
+@testable import DeskWindowKit
 import EngineHelperClient
 import Foundation
 import Testing
@@ -152,5 +152,99 @@ struct EngineJoinRoomsTests {
         #expect(NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: "PROVIDER_HOST", raw: "127.0.0.1") == "PROVIDER_HOST_127_0_0_1")
         #expect(NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: "PROVIDER_HOST", raw: "::1") == "PROVIDER_HOST___1")
         #expect(NativeRoomGateDecisionBroker.sanitizeEnvKeyName(prefix: "METERED_ROUTE", raw: "gemini-metered") == "METERED_ROUTE_GEMINI_METERED")
+    }
+
+    @Test("True Convo Test EngineJoin exposes roomsManager and reports notSet until EngineHelperRoomsDir is configured (PR 4)")
+    @MainActor
+    func testIdentityExposesRoomsManagerAndNotSetWhenUnconfigured() async throws {
+        let suite = "com.trueconvo.test.enginejoin-rooms-pr4-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("ej-test-pr4-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let paths = DeskPaths(applicationSupport: base)
+        let logFn: @Sendable (String, String) -> Void = { _, _ in }
+        let joined = try #require(EngineJoin.make(
+            for: .test,
+            paths: paths,
+            executable: URL(fileURLWithPath: "/usr/bin/true"),
+            defaults: defaults,
+            localRoomBridge: nil,
+            log: logFn
+        ))
+        let listed = await joined.roomsManager.listRooms(afterCursor: nil)
+        #expect(listed == .failure(.notSet))
+    }
+
+    @Test("DeskWindowController opens native Room Manager via button or rooms.manageOpen only while unlocked and closes on lock (PR 4)")
+    @MainActor
+    func deskWindowControllerOpensAndClosesRoomManagerWithLockState() async throws {
+        let suite = "com.trueconvo.test.enginejoin-rooms-win-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("ej-win-pr4-\(UUID().uuidString)", isDirectory: true)
+        let fakeBundleDir = base.appendingPathComponent("desk-bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBundleDir, withIntermediateDirectories: true)
+        try "<!doctype html><html><body>desk</body></html>".write(
+            to: fakeBundleDir.appendingPathComponent("index.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let paths = DeskPaths(applicationSupport: base)
+        let logFn: @Sendable (String, String) -> Void = { _, _ in }
+        let joined = try #require(EngineJoin.make(
+            for: .test,
+            paths: paths,
+            executable: URL(fileURLWithPath: "/usr/bin/true"),
+            defaults: defaults,
+            localRoomBridge: nil,
+            log: logFn
+        ))
+        let session = DeskSession(
+            paths: paths,
+            bundle: DeskBundleLocation(directory: fakeBundleDir, manifestURL: nil, source: .developmentFolder),
+            info: HostInfo(appVersion: "1.0.0-test", hostBuild: "test"),
+            roomsLane: joined.roomsWebViewLane
+        )
+        let controller = DeskWindowController(
+            session: session,
+            verifier: StubUnlockVerifier(.verified),
+            log: logFn,
+            engineStatus: joined.controls,
+            engineRuns: joined.controls,
+            engineRooms: joined.roomsManager
+        )
+        joined.setRoomManagerOpener { [weak controller] in
+            _ = controller?.openEngineRooms()
+        }
+        // Refused while locked.
+        #expect(controller.openEngineRooms() == nil)
+        #expect(controller.engineRoomsWindow == nil)
+
+        // Opens while unlocked via WebView zero-arg `rooms.manageOpen`, and closes on lock.
+        await session.unlock(verifier: StubUnlockVerifier(.verified))
+        #expect(session.state == DeskSession.State.open)
+        let manageRequest = DeskRoomsWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .manageOpen,
+            payload: [:]
+        )
+        let manageReply = await joined.roomsWebViewLane.handle(manageRequest)
+        #expect(manageReply.outcome == HostOutcome.ok)
+        #expect(manageReply.fields["opened"] == .bool(true))
+        #expect(controller.engineRoomsWindow != nil)
+
+        await session.lock(reason: .lockButton)
+        #expect(session.state == DeskSession.State.locked)
+        #expect(controller.engineRoomsWindow == nil)
+        #expect(controller.openEngineRooms() == nil)
+
+        await session.close()
     }
 }

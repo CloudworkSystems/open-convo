@@ -6,6 +6,7 @@ import { createWKHostTransport } from '../adapters/wk-host-transport';
 import { NativeParticipantConnection } from '../adapters/native-participant-port';
 import { NATIVE_PARTICIPANT_OPERATIONS } from '../adapters/native-participant-codec';
 import { NativeDictationLane } from '../adapters/native-dictation';
+import { createValidatedRoomsPort, type RawRoomDispatchReply, type RoomsHostPort } from '../adapters/native-rooms-port';
 import { createNativeProofRuntime, type DeskRuntime, type RuntimeLifecycle } from './runtime';
 
 const standardHostOperations = [
@@ -176,6 +177,66 @@ export async function initializeNativeProof(
         workspaceHandle: capabilities.workspaceHandle, events: environment.events, requestId,
         onRevoked: () => lifecycle.revoke() });
     }
+    let rooms: RoomsHostPort | undefined;
+    if (hasAnyRoomsOp) {
+      const ctx = selected.context;
+      const roomsTimeoutMs = options.timeoutMs ?? 15_000;
+      rooms = createValidatedRoomsPort(async (operation, payload): Promise<RawRoomDispatchReply> => {
+        if (!active) return { ok: false, reason: 'disconnected' };
+        const reqId = requestId();
+        const envelope: Record<string, unknown> = {
+          v: 1,
+          requestId: reqId,
+          connectionId: ctx.connectionId,
+          generation: ctx.documentGeneration,
+          operation,
+          payload,
+        };
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let unsubscribeRevoke: (() => void) | undefined;
+        let raw: unknown;
+        try {
+          raw = await Promise.race([
+            environment.postMessage(envelope),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('timeout')), roomsTimeoutMs);
+              unsubscribeRevoke = lifecycle.subscribeInvalidation(() => reject(new Error('revoked')));
+            }),
+          ]);
+        } catch (err: unknown) {
+          if (err instanceof Error && err.message === 'timeout') {
+            return { ok: false, reason: 'timeout' };
+          }
+          return { ok: false, reason: 'disconnected' };
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+          unsubscribeRevoke?.();
+        }
+        if (!active || !raw || typeof raw !== 'object') {
+          return { ok: false, reason: 'disconnected' };
+        }
+        const rec = raw as Record<string, unknown>;
+        if (rec.v !== 1 || rec.requestId !== reqId || rec.connectionId !== ctx.connectionId
+          || rec.generation !== ctx.documentGeneration || rec.operation !== operation) {
+          return { ok: false, reason: 'disconnected' };
+        }
+        if (rec.outcome === 'ok') {
+          const value: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(rec)) {
+            if (k !== 'v' && k !== 'requestId' && k !== 'connectionId' && k !== 'generation' && k !== 'operation' && k !== 'outcome') {
+              value[k] = v;
+            }
+          }
+          return { ok: true, value };
+        }
+        return {
+          ok: false,
+          reason: typeof rec.reason === 'string' ? rec.reason : 'refused',
+          detail: typeof rec.detail === 'string' ? rec.detail : undefined,
+          seenVersion: typeof rec.seenVersion === 'number' ? rec.seenVersion : undefined,
+        };
+      });
+    }
     repository = new NativeProofRepository(client, capabilities.workspaceHandle, requestId, () => lifecycle.revoke(),
       { participants: supportsParticipants });
     // The Claude Code adapter's PR 4b: an off-Mac Claude entry joins the
@@ -183,7 +244,7 @@ export async function initializeNativeProof(
     // passed). Only a host with a participant lane sends one, and only True
     // Convo Test has a lane; the real app's Desk has no participants at all.
     const runtime = createNativeProofRuntime(repository, lifecycle, { createId: requestId, nativeParticipants: participants,
-      dictation, offerClaude: true, keepSavedScreen: options.keepSavedScreen, viewCarry: options.viewCarry });
+      dictation, rooms, offerClaude: true, keepSavedScreen: options.keepSavedScreen, viewCarry: options.viewCarry });
     if (!active || !runtime.isActive()) { runtime.revoke(); return unavailable(); }
     // Availability must not delay opening saved work. Later checks are tied to
     // focus/visibility, Send, picker actions and explicit Start, never an idle page timer.

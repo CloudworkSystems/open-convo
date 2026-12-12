@@ -1890,6 +1890,17 @@ public actor RoomTurnCoordinator {
         return reply
     }
 
+    /// Schedules a helper-planned delivery returned outside `say`/`retryDelivery` (e.g. immediately
+    /// after native AppKit subthread `confirm`/`correct` returns `nextDeliveryPlan`).
+    @discardableResult
+    public func dispatchPlannedDelivery(_ plan: EngineHelperRoomDeliveryPlan) -> Bool {
+        guard activeDeliveries[plan.roomId] == nil else { return false }
+        let startStopEpoch = roomStopEpoch[plan.roomId] ?? 0
+        let startTeardownEpoch = teardownEpoch
+        schedulePlanLoop(plan, isRetry: false, startStopEpoch: startStopEpoch, startTeardownEpoch: startTeardownEpoch)
+        return true
+    }
+
     /// Requests an explicit owner retry of an interrupted delivery (`rooms.delivery.retry`).
     /// F4: Refuses BEFORE mutating helper state if another participant turn is already active in `roomId`.
     /// F5: Honors both teardown and Stop arriving while awaiting `helper.retryRoomDelivery`.

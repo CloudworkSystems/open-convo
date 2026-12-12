@@ -274,6 +274,12 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     let engineDecisions: DeskDecisionInboxProviding?
     let engineDecisionsButton = NSButton(title: DeskDecisionInboxWording.openButton, target: nil, action: nil)
     private(set) var engineDecisionsWindow: DeskDecisionInboxWindowController?
+    /// Native AppKit Meeting Rooms Manager (Join Slice 5, PR 4), only with
+    /// `engineRooms` in True Convo Test: opens while the Desk is unlocked
+    /// (`.open`) from either the status-line button or zero-arg `rooms.manageOpen`.
+    let engineRooms: DeskEngineRoomsProviding?
+    let engineRoomsButton = NSButton(title: "Rooms", target: nil, action: nil)
+    private(set) var engineRoomsWindow: DeskRoomManageWindowController?
     /// Formats a confirmation's time for the state line (local, short).
     var formatTime: (Date) -> String = { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
 
@@ -282,6 +288,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
                 engineStatus: DeskEngineStatusControlling? = nil, engineRuns: DeskEngineRunsProviding? = nil,
                 engineMemory: DeskEngineMemoryProviding? = nil,
                 engineDecisions: DeskDecisionInboxProviding? = nil,
+                engineRooms: DeskEngineRoomsProviding? = nil,
                 paidUsage: DeskPaidUsageControlling? = nil,
                 statement: DeskPaidUsageStatementPrompting? = nil, recoveryPrompt: DeskRecoveryKeyPrompting? = nil,
                 hostApproval: DeskHostApprovalControlling? = nil, approvalStatement: DeskHostApprovalStatementPrompting? = nil) {
@@ -290,6 +297,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         self.engineRuns = engineStatus == nil ? nil : engineRuns
         self.engineMemory = engineStatus == nil ? nil : (engineMemory ?? (engineStatus as? DeskEngineMemoryProviding))
         self.engineDecisions = engineStatus == nil ? nil : (engineDecisions ?? (engineStatus as? DeskDecisionInboxProviding))
+        self.engineRooms = engineStatus == nil ? nil : (engineRooms ?? (engineStatus as? DeskEngineRoomsProviding))
         self.session = session
         self.recoveryPrompt = recoveryPrompt ?? SheetRecoveryKeyPrompt()
         self.verifier = verifier
@@ -659,6 +667,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         closeEngineRuns()
         closeEngineMemory()
         closeEngineDecisions()
+        closeEngineRooms()
         await session.close()
         closingNow = true
         window?.close()
@@ -878,6 +887,13 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
             engineDecisionsButton.setContentHuggingPriority(.required, for: .horizontal)
             views.append(engineDecisionsButton)
         }
+        if engineRooms != nil {
+            engineRoomsButton.target = self
+            engineRoomsButton.action = #selector(engineRoomsPressed(_:))
+            engineRoomsButton.bezelStyle = .rounded
+            engineRoomsButton.setContentHuggingPriority(.required, for: .horizontal)
+            views.append(engineRoomsButton)
+        }
         let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -896,6 +912,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
         engineRetryButton.isHidden = !DeskEngineStatusWording.offersRetry(state)
         engineRetryButton.isEnabled = !engineStatus.isRetrying
         engineDecisionsButton.isEnabled = (session.state == .open)
+        engineRoomsButton.isEnabled = (session.state == .open)
     }
 
     @objc func engineRunsPressed(_ sender: Any?) {
@@ -958,6 +975,30 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     func closeEngineDecisions() {
         engineDecisionsWindow?.shutDown()
         engineDecisionsWindow = nil
+    }
+
+    @objc func engineRoomsPressed(_ sender: Any?) {
+        openEngineRooms()
+    }
+
+    /// Opens the native AppKit Meeting Rooms Manager window (one per Desk window),
+    /// or brings it forward. Only opens while the Desk is unlocked (`.open`).
+    @discardableResult
+    public func openEngineRooms() -> DeskRoomManageWindowController? {
+        guard let engineRooms, session.state == .open else { return nil }
+        let manager = engineRoomsWindow ?? DeskRoomManageWindowController(model: DeskRoomManagerModel(provider: engineRooms))
+        manager.onOpenApprovals = { [weak self] in
+            _ = self?.openEngineDecisions()
+        }
+        engineRoomsWindow = manager
+        manager.openAndFocus()
+        return manager
+    }
+
+    /// The Desk window locking, closing, or quitting: the Room Manager goes with it.
+    func closeEngineRooms() {
+        engineRoomsWindow?.close()
+        engineRoomsWindow = nil
     }
 
     @objc func engineRetryPressed(_ sender: Any?) {
@@ -1049,6 +1090,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
             approvalStatement?.dismiss()
             paidUsage?.abandonPendingConfirmation()
             closeEngineDecisions()
+            closeEngineRooms()
         }
         if let shownState, shownState != state {
             // A lock, close or other change ends any recovery dialog at once,
