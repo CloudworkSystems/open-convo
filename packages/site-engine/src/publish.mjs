@@ -36,6 +36,13 @@ export async function publishSite(outPath, files, factsPath, options = {}) {
   if (isInside(destination, factsReal)) {
     throw new SiteEngineError("Output folder cannot contain the facts file.");
   }
+  for (const item of options.protectedPaths ?? []) {
+    const protectedReal = await realpath(item.path).catch(() => null);
+    if (!protectedReal) throw new SiteEngineError(`${item.label} file was not found.`);
+    if (isInside(destination, protectedReal)) {
+      throw new SiteEngineError(`Output folder cannot contain the ${item.label.toLowerCase()} file.`);
+    }
+  }
 
   let existing = null;
   try {
