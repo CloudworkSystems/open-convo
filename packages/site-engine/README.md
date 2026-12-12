@@ -4,7 +4,7 @@ Turns one public-facts file into a one-page website. Nothing is published, and
 the command does not use the network.
 
 ```bash
-node packages/site-engine/src/build.mjs --facts <facts.json> --out <folder>
+node packages/site-engine/src/build.mjs --facts <facts.json> --out <folder> [--design <design.md>]
 ```
 
 From this folder:
@@ -20,6 +20,12 @@ business facts file stays outside the repo.
 
 `schema/facts.schema.json` is the only list of fields that may appear on a
 page. Any other field stops the build before the output folder is touched.
+An optional `--design <design.md>` file supplies visual presentation tokens
+(`schema/design.schema.json`: colors, local typography stack, spacing, card
+radius, layout variant `editorial-column` / `banded` / `cards`, elevation, and
+subtle motion with `prefers-reduced-motion`). Prose below the YAML frontmatter
+is never copied into built files, `facts.brand` overrides `design.md` primary
+colors, and omitting `--design` keeps the default Ember output byte-identical.
 Default colors are the Ember palette (near-black `#15110f`, cream `#f7f2ee`,
 coral `#f37a4a`). The page names Atkinson Hyperlegible Next when that font is
 already installed, then a system serif. It does not ship font files or request
@@ -43,12 +49,13 @@ This slice does not publish, host, take payment, or call a model.
 ## What will change
 
 ```bash
-node packages/site-engine/src/diff.mjs --old <old.facts.json> --new <new.facts.json>
+node packages/site-engine/src/diff.mjs --old <old.facts.json> --new <new.facts.json> [--old-design <old.md>] [--new-design <new.md>] [--json]
 ```
 
 Prints one plain sentence per change the published page would show, or
 "Nothing on the site changes." `--json` prints that same list as data
-(`schemaVersion` and `changes`). The command reads the two facts files and
+(`schemaVersion` and `changes`). Pass optional `--old-design` and/or
+`--new-design` files to include resolved primary color and design-token changes. The command reads the two facts files and
 the photos beside them. It does not write a site. A file the build would
 refuse is refused here too, and the message names that file as current or new.
 

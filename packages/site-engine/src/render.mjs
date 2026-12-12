@@ -1,4 +1,5 @@
 import { colorScheme } from "./contrast.mjs";
+import { FONT_STACKS } from "./design.mjs";
 import { escapeAttr, escapeText, jsonForScript } from "./escape.mjs";
 
 function paragraphs(value) {
@@ -85,15 +86,20 @@ export function buildJsonLd(facts) {
   return data;
 }
 
-function section(title, body) {
+function section(title, body, banded = false) {
+  if (banded) {
+    return `<section>\n<div class="band-inner">\n<h2>${escapeText(title)}</h2>\n${body}\n</div>\n</section>`;
+  }
   return `<section>\n<h2>${escapeText(title)}</h2>\n${body}\n</section>`;
 }
 
-export function renderPage(facts, images, colors) {
+export function renderPage(facts, images, colors, design = null) {
   const scheme = colorScheme(colors.background);
   const title = `${oneLine(facts.name)} — ${oneLine(facts.tagline)}`;
   const description = oneLine(facts.description);
   const jsonLd = buildJsonLd(facts);
+  const banded = design?.layout?.variant === "banded";
+  const bodyTag = design ? `<body data-layout="${escapeAttr(design.layout.variant)}">` : "<body>";
   const parts = [
     "<!DOCTYPE html>",
     '<html lang="en">',
@@ -116,14 +122,14 @@ export function renderPage(facts, images, colors) {
     jsonForScript(jsonLd),
     "</script>",
     "</head>",
-    "<body>",
+    bodyTag,
     '<a class="skip" href="#content">Skip to content</a>',
     "<header>",
     `<h1>${escapeText(facts.name)}</h1>`,
     `<p class="tagline">${escapeText(facts.tagline)}</p>`,
     "</header>",
     '<main id="content">',
-    section("About", paragraphs(facts.description)),
+    section("About", paragraphs(facts.description), banded),
   ];
 
   if (images.length > 0) {
@@ -133,7 +139,7 @@ export function renderPage(facts, images, colors) {
           `<figure>\n<img src="${escapeAttr(image.src)}" alt="${escapeAttr(image.alt)}">\n</figure>`,
       )
       .join("\n");
-    parts.push(section("Photos", figures));
+    parts.push(section("Photos", figures, banded));
   }
 
   if (Array.isArray(facts.services)) {
@@ -143,11 +149,11 @@ export function renderPage(facts, images, colors) {
         return `<li>\n<strong>${escapeText(service.name)}</strong>${price}\n${paragraphs(service.description)}\n</li>`;
       })
       .join("\n");
-    parts.push(section("Services", `<ul>\n${items}\n</ul>`));
+    parts.push(section("Services", `<ul>\n${items}\n</ul>`, banded));
   }
 
   if (facts.hours === "By appointment") {
-    parts.push(section("Hours", "<p>By appointment</p>"));
+    parts.push(section("Hours", "<p>By appointment</p>", banded));
   } else if (Array.isArray(facts.hours)) {
     const items = facts.hours
       .map(
@@ -155,11 +161,11 @@ export function renderPage(facts, images, colors) {
           `<li>${escapeText(slot.days)}: ${escapeText(slot.open)}–${escapeText(slot.close)}</li>`,
       )
       .join("\n");
-    parts.push(section("Hours", `<ul>\n${items}\n</ul>`));
+    parts.push(section("Hours", `<ul>\n${items}\n</ul>`, banded));
   }
 
   if (facts.location === "Online only") {
-    parts.push(section("Location", "<p>Online only</p>"));
+    parts.push(section("Location", "<p>Online only</p>", banded));
   } else if (facts.location && typeof facts.location === "object") {
     const place = facts.location;
     const body = [
@@ -167,7 +173,7 @@ export function renderPage(facts, images, colors) {
       `${escapeText(place.city)}, ${escapeText(place.region)} ${escapeText(place.postalCode)}<br>`,
       `${escapeText(place.country)}</p>`,
     ].join("\n");
-    parts.push(section("Location", body));
+    parts.push(section("Location", body, banded));
   }
 
   if (facts.contact && (facts.contact.phone || facts.contact.email || facts.contact.bookingUrl)) {
@@ -187,7 +193,7 @@ export function renderPage(facts, images, colors) {
         `<a href="${escapeAttr(facts.contact.bookingUrl)}" rel="noopener noreferrer">${escapeText("Book a visit")}</a>`,
       );
     }
-    parts.push(section("Contact", `<p class="contact">\n${links.join("\n")}\n</p>`));
+    parts.push(section("Contact", `<p class="contact">\n${links.join("\n")}\n</p>`, banded));
   }
 
   if (Array.isArray(facts.social) && facts.social.length > 0) {
@@ -197,20 +203,175 @@ export function renderPage(facts, images, colors) {
           `<li><a href="${escapeAttr(item.url)}" rel="noopener noreferrer">${escapeText(item.label)}</a></li>`,
       )
       .join("\n");
-    parts.push(section("Social", `<ul class="social">\n${items}\n</ul>`));
+    parts.push(section("Social", `<ul class="social">\n${items}\n</ul>`, banded));
   }
 
   parts.push("</main>", "<footer>", `<p>${escapeText(facts.name)}</p>`, "</footer>", "</body>", "</html>", "");
   return {
     html: parts.join("\n"),
-    css: renderCss(colors, scheme),
+    css: renderCss(colors, scheme, design),
     sitemap: renderSitemap(facts.siteUrl),
     robots: renderRobots(),
     jsonLd,
   };
 }
 
-export function renderCss(colors, scheme) {
+function renderDesignCss(colors, scheme, design) {
+  const stack = FONT_STACKS[design.typography.stack];
+  const { variant, headerAlign } = design.layout;
+  const elevationRule =
+    design.elevation.style === "hairline"
+      ? "  border: 1px solid var(--se-border);\n"
+      : design.elevation.style === "soft"
+        ? "  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);\n"
+        : "";
+
+  let layoutCss = "";
+  let mobileCss = "";
+  if (variant === "editorial-column") {
+    layoutCss = `header, main, footer {
+  width: min(var(--se-measure), calc(100% - 2rem));
+  margin-inline: auto;
+}
+main > section {
+  margin-block: var(--se-section-gap);
+}
+main > section h2 {
+  margin-top: 0;
+}`;
+    mobileCss = `  header, main, footer { width: min(var(--se-measure), calc(100% - 1.5rem)); }`;
+  } else if (variant === "banded") {
+    layoutCss = `header, footer, .band-inner {
+  width: min(var(--se-measure), calc(100% - 2rem));
+  margin-inline: auto;
+}
+main {
+  width: 100%;
+  margin: 0;
+  padding-bottom: 0;
+}
+main > section {
+  width: 100%;
+  padding-block: var(--se-section-gap);
+  background: var(--bg);
+}
+main > section:nth-of-type(even) {
+  background: var(--se-surface);
+}
+main > section h2 {
+  margin-top: 0;
+}`;
+    mobileCss = `  header, footer, .band-inner { width: min(var(--se-measure), calc(100% - 1.5rem)); }`;
+  } else {
+    layoutCss = `header, main, footer {
+  width: min(var(--se-measure), calc(100% - 2rem));
+  margin-inline: auto;
+}
+main > section {
+  background: var(--se-surface);
+  border-radius: var(--se-card-radius);
+  padding: 1.5rem;
+  margin-block: var(--se-section-gap);
+${elevationRule}}
+main > section h2 {
+  margin-top: 0;
+}`;
+    mobileCss = `  header, main, footer { width: min(var(--se-measure), calc(100% - 1.5rem)); }
+  main > section { padding: 1.15rem; }`;
+  }
+
+  const headerAlignCss = headerAlign === "center" ? "  text-align: center;\n" : "";
+  const motionCss =
+    design.motion.transitions === "subtle"
+      ? `a { transition: text-decoration-thickness 150ms ease, text-underline-offset 150ms ease; }
+a:hover { text-decoration-thickness: 0.14em; text-underline-offset: 0.22em; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+`
+      : "";
+
+  return `:root {
+  color-scheme: ${scheme};
+  --bg: ${colors.background};
+  --text: ${colors.text};
+  --accent: ${colors.accent};
+  --se-surface: ${colors.surface};
+  --se-muted: ${colors.muted};
+  --se-border: ${colors.border};
+  --se-font-body: ${stack.body};
+  --se-font-heading: ${stack.heading};
+  --se-base-size: ${design.typography.baseSizeRem}rem;
+  --se-line-height: ${design.typography.lineHeight};
+  --se-measure: ${design.typography.measureCh}ch;
+  --se-display-max: ${design.typography.displayMaxRem}rem;
+  --se-heading-tracking: ${design.typography.headingTrackingEm}em;
+  --se-section-gap: ${design.spacing.sectionGapRem}rem;
+  --se-card-radius: ${design.shapes.cardRadiusPx}px;
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--se-font-body);
+  font-size: var(--se-base-size);
+  line-height: var(--se-line-height);
+  overflow-wrap: anywhere;
+}
+.skip {
+  position: absolute;
+  left: 0.75rem;
+  top: 0.75rem;
+  transform: translateY(-200%);
+  background: var(--bg);
+  color: var(--accent);
+  padding: 0.4rem 0.6rem;
+}
+.skip:focus { transform: none; }
+header {
+  padding-top: 2.5rem;
+${headerAlignCss}}
+main { padding-bottom: 2rem; }
+footer { padding-bottom: 3rem; color: var(--se-muted); }
+h1, h2 {
+  font-family: var(--se-font-heading);
+  letter-spacing: var(--se-heading-tracking);
+}
+h1 {
+  margin: 0 0 0.35rem;
+  font-size: clamp(2rem, 6vw, var(--se-display-max));
+  line-height: 1.15;
+  font-weight: 600;
+}
+h2 {
+  margin: 2rem 0 0.6rem;
+  font-size: 1.35rem;
+  line-height: 1.25;
+  font-weight: 600;
+}
+${layoutCss}
+p, li { margin: 0.4rem 0; }
+.tagline { margin: 0; font-size: 1.25rem; color: var(--se-muted); }
+a { color: var(--accent); text-underline-offset: 0.15em; }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+img { max-width: 100%; height: auto; display: block; }
+figure { margin: 1rem 0; }
+ul { padding-left: 1.25rem; }
+.price { white-space: nowrap; }
+.contact a { display: inline-block; margin: 0.35rem 1rem 0.35rem 0; }
+${motionCss}@media (max-width: 30rem) {
+${mobileCss}
+}
+`;
+}
+
+export function renderCss(colors, scheme, design = null) {
+  if (design) return renderDesignCss(colors, scheme, design);
   return `:root {
   color-scheme: ${scheme};
   --bg: ${colors.background};

@@ -67,6 +67,41 @@ export function assertContrast(colors) {
   }
 }
 
+export function assertDesignContrast(colors) {
+  const pairs = [
+    ["text", colors.text, "background", colors.background],
+    ["accent", colors.accent, "background", colors.background],
+  ];
+  const hasDistinctSurface = Boolean(colors.surface && colors.surface !== colors.background);
+  const hasDistinctMuted = Boolean(colors.muted && colors.muted !== colors.text);
+
+  if (hasDistinctSurface) {
+    pairs.push(["text", colors.text, "surface", colors.surface]);
+    pairs.push(["accent", colors.accent, "surface", colors.surface]);
+  }
+  if (hasDistinctMuted) {
+    pairs.push(["muted", colors.muted, "background", colors.background]);
+  }
+  if (hasDistinctSurface && hasDistinctMuted) {
+    pairs.push(["muted", colors.muted, "surface", colors.surface]);
+  }
+
+  const failures = [];
+  for (const [fgRole, fgColor, bgRole, bgColor] of pairs) {
+    const ratio = contrastRatio(fgColor, bgColor);
+    if (ratio < TEXT_CONTRAST) {
+      failures.push(
+        `${fgRole} ${fgColor} on ${bgRole} ${bgColor} is ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+  if (failures.length > 0) {
+    throw new SiteEngineError(
+      `Design colors fail WCAG AA contrast (need ${TEXT_CONTRAST}:1): ${failures.join("; ")}.`,
+    );
+  }
+}
+
 export function colorScheme(background) {
   return relativeLuminance(background) > 0.4 ? "light" : "dark";
 }
