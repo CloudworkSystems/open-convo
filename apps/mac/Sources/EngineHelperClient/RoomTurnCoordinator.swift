@@ -1515,6 +1515,9 @@ public actor RoomTurnCoordinator {
     private var haltedAttempts: Set<String> = []
     private var supersededAttempts: Set<String> = []
     private var invalidatedRetryApprovals: Set<String> = []
+    /// Records whether a racing normal terminal write (`delivered` / non-halting `unknown`) that beat
+    /// `stopRoomWithStatus` on the helper durably halted any returned `nextDeliveryPlan` (Codex PR #379 P1).
+    private var terminalWriteStopHaltSaved: [String: Bool] = [:]
     private var sleepObserver: NSObjectProtocol?
     private var activeSidecars: [String: LoopbackRoomProxySidecar] = [:]
     /// In-flight native gate approval waits keyed by `jobId`, cancelled on Stop/teardown/supersede/timeout.
@@ -1679,9 +1682,19 @@ public actor RoomTurnCoordinator {
                latestPending?.attempt == commit.attempt {
                 pendingTerminalCommits.removeValue(forKey: roomId)
             }
+            if reply.recorded,
+               activeDeliveries[roomId]?.deliveryRequestId == commit.deliveryRequestId,
+               activeDeliveries[roomId]?.attempt == commit.attempt {
+                // Retire the committed seat even if Stop had pinned `pendingHaltSave = true` during
+                // dual `rooms-busy` contention, so the Stop-halt step below sees a clear room slot.
+                activeDeliveries.removeValue(forKey: roomId)
+            }
 
             let key = Self.attemptKey(deliveryRequestId: commit.deliveryRequestId, attempt: commit.attempt)
             guard !isHaltingUnknown, reply.recorded, let nextPlan = reply.nextDeliveryPlan else {
+                if stopRequested && reply.recorded {
+                    terminalWriteStopHaltSaved[key] = true
+                }
                 return PendingFlushOutcome(flushed: true, haltSaved: true)
             }
 
@@ -1693,8 +1706,10 @@ public actor RoomTurnCoordinator {
                    teardownEpoch == commit.startTeardownEpoch,
                    activeDeliveries[roomId] == nil {
                     let haltSaved = await persistDurableHaltForUnstartedPlan(nextPlan)
+                    terminalWriteStopHaltSaved[key] = haltSaved
                     return PendingFlushOutcome(flushed: true, haltSaved: haltSaved)
                 }
+                terminalWriteStopHaltSaved[key] = true
                 return PendingFlushOutcome(flushed: true, haltSaved: true)
             }
 
@@ -2037,6 +2052,7 @@ public actor RoomTurnCoordinator {
     }
 
     private func persistUnknownHalt(for active: ActiveDelivery, roomId: String) async -> RoomStopResult {
+        let key = Self.attemptKey(deliveryRequestId: active.deliveryRequestId, attempt: active.attempt)
         do {
             let reply = try await helper.recordRoomDeliveryUnknown(
                 roomId: active.roomId,
@@ -2051,13 +2067,45 @@ public actor RoomTurnCoordinator {
                activeDeliveries[roomId]?.attempt == active.attempt {
                 activeDeliveries.removeValue(forKey: roomId)
             }
-            return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: reply.recorded)
+            if reply.recorded {
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true)
+            }
+            // If `delivered`/`unknown` beat Stop on the helper and returned `recorded: false`, wait for
+            // any racing terminal write or background flush to finish durably halting `nextDeliveryPlan`.
+            if let task = roomTasks[roomId] {
+                await task.value
+            }
+            if let flushTask = inFlightFlushTasks[roomId] {
+                _ = await flushTask.value
+            }
+            let racingSaved = terminalWriteStopHaltSaved.removeValue(forKey: key) ?? false
+            return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: racingSaved)
         } catch {
-            var preserved = activeDeliveries[roomId] ?? active
-            preserved.pendingHaltSave = true
-            if preserved.deliveryRequestId == active.deliveryRequestId,
-               preserved.attempt == active.attempt {
-                activeDeliveries[roomId] = preserved
+            if !Self.isRetainableTransientCommitError(error) {
+                // Codex PR #379 P1: Permanent refusal (e.g. `invalid-transition` because `delivered` or
+                // non-halting `unknown` committed first on the helper). Retire the dead seat instead of
+                // pinning it for unrecoverable retries, and wait for any racing terminal write or
+                // background flush to finish durably halting any returned `nextDeliveryPlan`.
+                if activeDeliveries[roomId]?.deliveryRequestId == active.deliveryRequestId,
+                   activeDeliveries[roomId]?.attempt == active.attempt {
+                    activeDeliveries.removeValue(forKey: roomId)
+                }
+                if let task = roomTasks[roomId] {
+                    await task.value
+                }
+                if let flushTask = inFlightFlushTasks[roomId] {
+                    _ = await flushTask.value
+                }
+                let racingSaved = terminalWriteStopHaltSaved.removeValue(forKey: key) ?? false
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: racingSaved)
+            }
+            if terminalWriteStopHaltSaved[key] == nil {
+                var preserved = activeDeliveries[roomId] ?? active
+                preserved.pendingHaltSave = true
+                if preserved.deliveryRequestId == active.deliveryRequestId,
+                   preserved.attempt == active.attempt {
+                    activeDeliveries[roomId] = preserved
+                }
             }
             return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
         }
@@ -2395,6 +2443,13 @@ public actor RoomTurnCoordinator {
                 return false
             }
 
+            func retireCommittedActiveSeat() {
+                if activeDeliveries[plan.roomId]?.deliveryRequestId == plan.deliveryRequestId,
+                   activeDeliveries[plan.roomId]?.attempt == plan.attempt {
+                    activeDeliveries.removeValue(forKey: plan.roomId)
+                }
+            }
+
             func recordNonHaltingUnknown(errorCode: String) async -> EngineHelperRoomDeliveryPlan? {
                 let backoffs: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(160), .milliseconds(320)]
                 var attemptIdx = 0
@@ -2410,13 +2465,29 @@ public actor RoomTurnCoordinator {
                             haltTurn: false
                         )
                         pendingTerminalCommits.removeValue(forKey: plan.roomId)
-                        clearActiveIfMatching(plan)
+                        if reply.recorded {
+                            retireCommittedActiveSeat()
+                        } else {
+                            clearActiveIfMatching(plan)
+                        }
+                        let stoppedByOwner = (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                            || haltedAttempts.contains(key)
+                        if stoppedByOwner {
+                            if reply.recorded {
+                                if !supersededAttempts.contains(key),
+                                   teardownEpoch == startTeardownEpoch,
+                                   let nextPlan = reply.nextDeliveryPlan {
+                                    let haltSaved = await persistDurableHaltForUnstartedPlan(nextPlan)
+                                    terminalWriteStopHaltSaved[key] = haltSaved
+                                } else {
+                                    terminalWriteStopHaltSaved[key] = true
+                                }
+                            }
+                            return nil
+                        }
                         // F14: Honor the helper's `nextDeliveryPlan` after a non-halting failure (e.g. Seat 2
                         // in a two-seat room) using the exact same Stop/teardown/replacement guards!
-                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
-                            || teardownEpoch != startTeardownEpoch
-                            || haltedAttempts.contains(key)
-                            || supersededAttempts.contains(key) {
+                        if teardownEpoch != startTeardownEpoch || supersededAttempts.contains(key) {
                             return nil
                         }
                         return reply.recorded ? reply.nextDeliveryPlan : nil
@@ -2429,6 +2500,8 @@ public actor RoomTurnCoordinator {
                         // F7 + Proof Check Round 4 P2 #2: Retain uncommitted failure ONLY for transient
                         // busy/disconnected errors (never permanent contract refusals) and schedule bounded recovery.
                         if Self.isRetainableTransientCommitError(error) {
+                            let stoppedByOwner = (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                                || haltedAttempts.contains(key)
                             retainPendingTerminalCommit(PendingTerminalCommit(
                                 roomId: plan.roomId,
                                 deliveryRequestId: plan.deliveryRequestId,
@@ -2437,6 +2510,7 @@ public actor RoomTurnCoordinator {
                                 attempt: plan.attempt,
                                 startStopEpoch: startStopEpoch,
                                 startTeardownEpoch: startTeardownEpoch,
+                                stopRequested: stoppedByOwner,
                                 payload: .unknown(error: errorCode, haltTurn: false)
                             ))
                         }
@@ -2460,14 +2534,30 @@ public actor RoomTurnCoordinator {
                             attempt: plan.attempt
                         )
                         pendingTerminalCommits.removeValue(forKey: plan.roomId)
-                        clearActiveIfMatching(plan)
-                        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
-                            || teardownEpoch != startTeardownEpoch
+                        if delivered.recorded {
+                            retireCommittedActiveSeat()
+                        } else {
+                            clearActiveIfMatching(plan)
+                        }
+                        let stoppedByOwner = (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
                             || haltedAttempts.contains(key)
-                            || supersededAttempts.contains(key) {
+                        if stoppedByOwner {
+                            if delivered.recorded {
+                                if !supersededAttempts.contains(key),
+                                   teardownEpoch == startTeardownEpoch,
+                                   let nextPlan = delivered.nextDeliveryPlan {
+                                    let haltSaved = await persistDurableHaltForUnstartedPlan(nextPlan)
+                                    terminalWriteStopHaltSaved[key] = haltSaved
+                                } else {
+                                    terminalWriteStopHaltSaved[key] = true
+                                }
+                            }
                             return nil
                         }
-                        return delivered.nextDeliveryPlan
+                        if teardownEpoch != startTeardownEpoch || supersededAttempts.contains(key) {
+                            return nil
+                        }
+                        return delivered.recorded ? delivered.nextDeliveryPlan : nil
                     } catch let v4Err as EngineHelperV4Error {
                         if case .refused(let reason, _) = v4Err, reason == "reply-too-long" {
                             return await recordNonHaltingUnknown(errorCode: "reply-too-long")
@@ -2479,6 +2569,8 @@ public actor RoomTurnCoordinator {
                         }
                         // F7 + P2 #2: Retain completed reply ONLY for transient busy/disconnected errors and schedule bounded recovery.
                         if Self.isRetainableTransientCommitError(v4Err) {
+                            let stoppedByOwner = (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                                || haltedAttempts.contains(key)
                             retainPendingTerminalCommit(PendingTerminalCommit(
                                 roomId: plan.roomId,
                                 deliveryRequestId: plan.deliveryRequestId,
@@ -2487,6 +2579,7 @@ public actor RoomTurnCoordinator {
                                 attempt: plan.attempt,
                                 startStopEpoch: startStopEpoch,
                                 startTeardownEpoch: startTeardownEpoch,
+                                stopRequested: stoppedByOwner,
                                 payload: .delivered(body: body)
                             ))
                         }
@@ -2502,6 +2595,8 @@ public actor RoomTurnCoordinator {
                             continue
                         }
                         if Self.isRetainableTransientCommitError(helperErr) {
+                            let stoppedByOwner = (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch
+                                || haltedAttempts.contains(key)
                             retainPendingTerminalCommit(PendingTerminalCommit(
                                 roomId: plan.roomId,
                                 deliveryRequestId: plan.deliveryRequestId,
@@ -2510,6 +2605,7 @@ public actor RoomTurnCoordinator {
                                 attempt: plan.attempt,
                                 startStopEpoch: startStopEpoch,
                                 startTeardownEpoch: startTeardownEpoch,
+                                stopRequested: stoppedByOwner,
                                 payload: .delivered(body: body)
                             ))
                         }

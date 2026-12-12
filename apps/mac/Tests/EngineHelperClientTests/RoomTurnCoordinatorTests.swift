@@ -105,6 +105,7 @@ struct RoomTurnCoordinatorTests {
         var sentHandler: (@Sendable (String, String, Int, String, Int, Int) throws -> EngineHelperRoomDeliveryRecordReply)?
         var sentAsyncHandler: (@Sendable (String, String, Int, String, Int, Int) async throws -> EngineHelperRoomDeliveryRecordReply)?
         var deliveredHandler: (@Sendable (String, String, Int, String, String, Int) throws -> EngineHelperRoomDeliveryRecordReply)?
+        var deliveredAsyncHandler: (@Sendable (String, String, Int, String, String, Int) async throws -> EngineHelperRoomDeliveryRecordReply)?
         var unknownHandler: (@Sendable (String, String, Int, String, Int, String?, Bool?) throws -> EngineHelperRoomDeliveryRecordReply)?
         var deliveredNextPlan: EngineHelperRoomDeliveryPlan? = nil
 
@@ -135,6 +136,9 @@ struct RoomTurnCoordinatorTests {
         }
         func setDeliveredHandler(_ h: @escaping @Sendable (String, String, Int, String, String, Int) throws -> EngineHelperRoomDeliveryRecordReply) {
             deliveredHandler = h
+        }
+        func setDeliveredAsyncHandler(_ h: @escaping @Sendable (String, String, Int, String, String, Int) async throws -> EngineHelperRoomDeliveryRecordReply) {
+            deliveredAsyncHandler = h
         }
         func setUnknownHandler(_ h: @escaping @Sendable (String, String, Int, String, Int, String?, Bool?) throws -> EngineHelperRoomDeliveryRecordReply) {
             unknownHandler = h
@@ -229,6 +233,9 @@ struct RoomTurnCoordinatorTests {
                 error: nil,
                 haltTurn: nil
             ))
+            if let deliveredAsyncHandler {
+                return try await deliveredAsyncHandler(roomId, deliveryRequestId, messageSeq, seat, body, attempt)
+            }
             if let deliveredHandler {
                 return try deliveredHandler(roomId, deliveryRequestId, messageSeq, seat, body, attempt)
             }
@@ -2322,6 +2329,85 @@ struct RoomTurnCoordinatorTests {
         let stopCalls = await stopHelper.recordCalls
         #expect(stopCalls.contains { $0.seat == "seat1" && $0.status == "delivered" && $0.body == "Seat 1 saved before stop" })
         #expect(stopCalls.contains { $0.seat == "seat2" && $0.status == "unknown" && $0.deliveryRequestId == stopSeat2.deliveryRequestId && $0.haltTurn == true })
+
+        // 3. Codex PR #379 P1 (normal-path race): Stop arrives while Seat 1's normal `delivered` write is in flight.
+        //    `delivered(seat1)` commits first returning `seat2`; Stop's `unknown(seat1)` gets `invalid-transition`.
+        //    Seat 1 MUST be retired and Seat 2 MUST be durably halted (including retry if Seat 2's halt hits `rooms-busy`)!
+        actor DeliverGate {
+            private var entered = false
+            private var released = false
+            private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+            func markEnteredAndWait() async {
+                entered = true
+                let ew = enterWaiters
+                enterWaiters.removeAll()
+                for w in ew { w.resume() }
+                if !released {
+                    await withCheckedContinuation { releaseWaiters.append($0) }
+                }
+            }
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enterWaiters.append($0) }
+            }
+            func release() {
+                released = true
+                let rw = releaseWaiters
+                releaseWaiters.removeAll()
+                for w in rw { w.resume() }
+            }
+        }
+        let deliverGate = DeliverGate()
+        let raceHelper = FakeRoomsHelper()
+        let raceSeat1 = Self.makeDeliveryPlan(roomId: "room-race-stop", seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "f3333333-3333-4333-8333-333333333331", attempt: 1, transport: .localOllama, tool: .none)
+        let raceSeat2 = Self.makeDeliveryPlan(roomId: "room-race-stop", seat: "seat2", lane: "ollama", model: "m", deliveryRequestId: "f3333333-3333-4333-8333-333333333332", attempt: 1, transport: .localOllama, tool: .none)
+        await raceHelper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: raceSeat1) }
+        await raceHelper.setDeliveredAsyncHandler { _, _, _, _, _, _ in
+            await deliverGate.markEnteredAndWait()
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 4, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: raceSeat2, halted: nil)
+        }
+        let seat2UnknownAttempts = LockedCounter()
+        await raceHelper.setUnknownHandler { _, reqId, _, _, _, _, _ in
+            if reqId == raceSeat1.deliveryRequestId {
+                // Seat 1 already delivered -> helper refuses Stop's unknown(seat1) with invalid-transition!
+                throw EngineHelperV4Error.refused(reason: "invalid-transition", operation: "rooms.delivery.record")
+            }
+            // Fail Seat 2's first halt transiently to also prove repeat Stop recovers on Seat 2 (never stuck on Seat 1)!
+            if seat2UnknownAttempts.increment() == 1 {
+                throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+            }
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 6, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: ["seat2"])
+        }
+        let raceRuns = LockedCounter()
+        let raceRunner = ClosureRoomLocalModelDispatcher(
+            run: { _, _, _, _ in
+                _ = raceRuns.increment()
+                return .replied("Seat 1 delivered right as Stop arrived")
+            },
+            cancel: { _ in },
+            cancelAll: {}
+        )
+        let raceCoord = RoomTurnCoordinator(helper: raceHelper, localModelRunner: raceRunner, scratchParent: root)
+        _ = try await raceCoord.say(roomId: "room-race-stop", body: "@seat1 @seat2 go", expectedRevision: 1)
+        await deliverGate.waitUntilEntered()
+
+        let stopTask = Task { await raceCoord.stopRoomWithStatus("room-race-stop") }
+        try await Task.sleep(for: .milliseconds(25))
+        await deliverGate.release()
+        let firstRaceStop = await stopTask.value
+        await raceCoord.waitForRoomIdle("room-race-stop")
+        // First Stop saw Seat 2's halt fail transiently with `rooms-busy` -> saved == false, Seat 2 now tracked (NOT dead Seat 1)!
+        #expect(firstRaceStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false))
+        #expect(await raceCoord.activeDelivery(in: "room-race-stop")?.seat == "seat2")
+
+        // Second Stop persists Seat 2's durable halt cleanly and clears the room!
+        let secondRaceStop = await raceCoord.stopRoomWithStatus("room-race-stop")
+        #expect(secondRaceStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true))
+        #expect(await raceCoord.activeDelivery(in: "room-race-stop") == nil)
+        #expect(raceRuns.current == 1)
+        let raceCalls = await raceHelper.recordCalls
+        #expect(raceCalls.contains { $0.seat == "seat2" && $0.status == "unknown" && $0.deliveryRequestId == raceSeat2.deliveryRequestId && $0.haltTurn == true })
     }
 
     private final class LockedCounter: @unchecked Sendable {
