@@ -95,8 +95,10 @@ const LOOKALIKES = [
 
 // Inline credentials inside a URL authority (scheme://[user]:secret@host). Permits RFC 3986
 // sub-delims (such as `,`, `;`, `(`, `)`, `'`) inside passwords while filtering `:port` boundary
-// false positives next to emails or @mentions.
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"<>[\]{}\\]*):([^\s@/?#"<>[\]{}\\]+)@/gi;
+// false positives next to emails or @mentions. Also matches `[hidden]` as username so prior
+// redaction of a known username secret never prevents redacting its password.
+const URL_CREDENTIALS =
+  /\b([a-z][a-z0-9+.-]*:\/\/)((?:[^\s:@/?#"<>[\]{}\\]|\[hidden\])*):([^\s@/?#"<>[\]{}\\]+)@/gi;
 
 // HTTP Authorization headers in plain, JSON-quoted, JS-quoted, YAML list, array, or rawHeaders tuple forms.
 // Basic values are verified as base64 decoding to `user:pass` so prose like "Authorization: Basic auth" passes.
@@ -104,7 +106,7 @@ const AUTH_HEADER_CREDENTIALS =
   /(\b(?:Proxy-)?Authorization(?:['"]?\s*[:=]\s*(?:-\s+)?['"]?|['"]\s*,\s*['"])(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
 
 const AUTH_HEADER_ARRAY =
-  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[)([^\]]{1,4096})(\])/gi;
+  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[)([^\]]+)(\]|$)/gi;
 
 const AUTH_SCHEME_VALUE =
   /(\b(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
@@ -113,9 +115,9 @@ function isPortBoundaryFalsePositive(text, offset, fullLength, user, pass) {
   const isLoopbackOrIp =
     user.toLowerCase() === 'localhost' ||
     /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user);
-  const isDottedHost =
-    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(user);
-  if (!isLoopbackOrIp && !isDottedHost) return false;
+  const isHostLabel =
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(user);
+  if (!isLoopbackOrIp && !isHostLabel) return false;
 
   const portMatch = pass.match(/^(\d{1,5})(.*)$/);
   if (!portMatch) return false;
@@ -125,19 +127,20 @@ function isPortBoundaryFalsePositive(text, offset, fullLength, user, pass) {
   if (!rest) return false; // `scheme://user:12345@host` has no closing boundary before `@`
 
   const before = offset > 0 ? text[offset - 1] : '';
-  const afterToken = text.slice(offset + fullLength).match(/^[^\s"'`<>]*/)?.[0] ?? '';
+  const afterTail = text.slice(offset + fullLength).match(/^\S*/)?.[0] ?? '';
 
-  // Matched enclosing delimiter closed right after `:port` (works for http, https, postgres, redis, etc.).
+  // Matched enclosing delimiter closed right after `:port` (works for http, https, postgres, redis, etc.
+  // and single-label local service names like `db` or `redis`).
   if (before === '(') {
-    if (rest === ')' && !afterToken.includes(')')) return true;
+    if (rest === ')' && !afterTail.includes(')') && !afterTail.includes('/')) return true;
     if (/^\)[,;][A-Za-z0-9._+-]+$/.test(rest)) return true;
   }
   if (before === "'") {
-    if (rest === "'" && !afterToken.includes("'")) return true;
+    if (rest === "'" && !afterTail.includes("'") && !afterTail.includes('/')) return true;
     if (/^'[,;]'[A-Za-z0-9._+-]+$/.test(rest)) return true;
   }
   if (before === '`') {
-    if (rest === '`' && !afterToken.includes('`')) return true;
+    if (rest === '`' && !afterTail.includes('`') && !afterTail.includes('/')) return true;
     if (/^`[,;]`?[A-Za-z0-9._+-]+$/.test(rest)) return true;
   }
 
@@ -400,7 +403,8 @@ export function scrub(text, secrets = []) {
     }
   }
 
-  for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
+  // Scrub URL passwords and Authorization headers BEFORE provider-key lookalikes so replacing
+  // a key-shaped URL username (such as an AWS access-key ID) with `[hidden]` never hides its password.
   out = out.replace(URL_CREDENTIALS, (full, scheme, user, pass, offset, whole) =>
     isPortBoundaryFalsePositive(whole, offset, full.length, user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
   );
@@ -417,6 +421,7 @@ export function scrub(text, secrets = []) {
     });
     return `${open}${scrubbedInner}${close}`;
   });
+  for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();
 }

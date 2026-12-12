@@ -541,7 +541,27 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
     assert.equal(scrub(headerPayload).includes(bearerFixture), false);
   }
   assert.equal(secretLookalike(JSON.stringify({ Authorization: ['Basic auth'] })), null);
-  // F3: harmless local database Markdown links and compact JS arrays pass cleanly
+  // F3: harmless local database Markdown links and compact JS arrays pass cleanly (localhost and single-label service names)
   assert.equal(secretLookalike('[local database](post' + 'gres://localhost:5432)@codex'), null);
   assert.equal(secretLookalike("['post" + "gres://localhost:5432','agent@example.invalid']"), null);
+  assert.equal(secretLookalike('[local database](post' + 'gres://db:5432)@codex'), null);
+  assert.equal(secretLookalike("['post" + "gres://db:5432','agent@example.invalid']"), null);
+
+  // Codex Round-5 regressions:
+  // F1: single-quoted HTTPS URL with numeric password ending in apostrophe is caught and scrubbed
+  const quotedAposCred = ["'https", "://fixture.user:12345'@repo.invalid/project'"].join('');
+  assert.equal(secretLookalike(quotedAposCred), 'a credentialed web address');
+  assert.equal(scrub(quotedAposCred).includes('12345'), false);
+  // F2: long (>4096 char) opaque Bearer token inside a JSON Authorization array is caught and scrubbed
+  const longBearer = `tok_${'a'.repeat(5000)}`;
+  const longAuthArray = JSON.stringify({ Authorization: [`Bearer ${longBearer}`] });
+  assert.equal(secretLookalike(longAuthArray), 'an authorization header token');
+  assert.equal(scrub(longAuthArray).includes(longBearer.slice(0, 32)), false);
+  // F4: URL whose username is a provider key (or known secret) must scrub BOTH username and password
+  const awsKeyUser = ['AK', 'IA', 'IOSFODNN7EXAMPLE'].join('');
+  const awsUrl = ['https', `://${awsKeyUser}:superSecretPass99@s3.example.invalid/bucket`].join('');
+  assert.equal(scrub(awsUrl).includes(awsKeyUser), false);
+  assert.equal(scrub(awsUrl).includes('superSecretPass99'), false);
+  const knownUserUrl = ['https', '://knownUserToken123:separateSecretPass88@repo.invalid/app'].join('');
+  assert.equal(scrub(knownUserUrl, ['knownUserToken123']).includes('separateSecretPass88'), false);
 });
