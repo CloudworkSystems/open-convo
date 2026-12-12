@@ -1890,13 +1890,32 @@ public actor RoomTurnCoordinator {
         return reply
     }
 
+    /// Snapshots per-room stop and teardown epochs BEFORE a native authority call (such as
+    /// `decideRoomSubthread`) so a lock, window close, sleep, quit, or Stop arriving while that
+    /// call is in flight prevents dispatching a stale worker turn afterwards.
+    public func captureDispatchEpochs(for roomId: String) -> (stopEpoch: UInt64, teardownEpoch: UInt64) {
+        (roomStopEpoch[roomId] ?? 0, teardownEpoch)
+    }
+
     /// Schedules a helper-planned delivery returned outside `say`/`retryDelivery` (e.g. immediately
-    /// after native AppKit subthread `confirm`/`correct` returns `nextDeliveryPlan`).
+    /// after native AppKit subthread `confirm`/`correct` returns `nextDeliveryPlan`), honoring
+    /// pre-captured teardown/Stop epochs and active/flushing turn state.
     @discardableResult
-    public func dispatchPlannedDelivery(_ plan: EngineHelperRoomDeliveryPlan) -> Bool {
-        guard activeDeliveries[plan.roomId] == nil else { return false }
-        let startStopEpoch = roomStopEpoch[plan.roomId] ?? 0
-        let startTeardownEpoch = teardownEpoch
+    public func dispatchPlannedDelivery(_ plan: EngineHelperRoomDeliveryPlan,
+                                        startStopEpoch: UInt64,
+                                        startTeardownEpoch: UInt64) async -> Bool {
+        if teardownEpoch != startTeardownEpoch {
+            return false
+        }
+        if (roomStopEpoch[plan.roomId] ?? 0) != startStopEpoch {
+            _ = await persistDurableHaltForUnstartedPlan(plan)
+            return false
+        }
+        guard activeDeliveries[plan.roomId] == nil,
+              pendingTerminalCommits[plan.roomId] == nil,
+              inFlightFlushTasks[plan.roomId] == nil else {
+            return false
+        }
         schedulePlanLoop(plan, isRetry: false, startStopEpoch: startStopEpoch, startTeardownEpoch: startTeardownEpoch)
         return true
     }

@@ -35,7 +35,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             let reply = try await connection.runRooms {
                 try await $0.listRooms(cursor: afterCursor)
             }
-            let status: DeskRoomsStoreStatus = reply.rooms.isEmpty ? .missing : .ready
+            let status: DeskRoomsStoreStatus = (afterCursor == nil && reply.rooms.isEmpty) ? .missing : .ready
             return .success(DeskRoomsListPage(
                 status: status,
                 rooms: reply.rooms.map(Self.mapSummary),
@@ -43,7 +43,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
                 nextCursor: reply.nextCursor
             ))
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -57,7 +57,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return .success(Self.mapDetail(reply))
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -83,7 +83,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -111,7 +111,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -130,7 +130,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             )
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -150,7 +150,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -170,7 +170,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -190,7 +190,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -210,7 +210,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -230,7 +230,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             return await getRoom(roomId: roomId)
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
@@ -243,6 +243,7 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
         }
         do {
             let wireVerdict: EngineHelperRoomSubthreadVerdict = (verdict == .confirmed) ? .confirmed : .corrected
+            let epochs = await coordinator.captureDispatchEpochs(for: roomId)
             let reply = try await connection.runRooms {
                 try await $0.decideRoomSubthread(
                     roomId: roomId,
@@ -253,7 +254,11 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             }
             let startedFirstTurn: Bool
             if let nextPlan = reply.nextDeliveryPlan {
-                startedFirstTurn = await coordinator.dispatchPlannedDelivery(nextPlan)
+                startedFirstTurn = await coordinator.dispatchPlannedDelivery(
+                    nextPlan,
+                    startStopEpoch: epochs.stopEpoch,
+                    startTeardownEpoch: epochs.teardownEpoch
+                )
             } else {
                 startedFirstTurn = false
             }
@@ -264,11 +269,18 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
                 startedFirstTurn: startedFirstTurn
             ))
         } catch {
-            return .failure(Self.mapError(error))
+            return .failure(await mappedError(error))
         }
     }
 
     public func retryConnection() async {
+        // If Rooms settings were configured after launch while the helper is still running on
+        // Contract v1–v3, stop it cleanly first so `controls.retry()` restarts in Contract v4.
+        if roomsSetupErrorIfAny() == nil,
+           await connection.activeContractVersion != EngineHelperContractV4.version,
+           case .running = await connection.status {
+            await controls.shutDown()
+        }
         await controls.retry()
     }
 
@@ -359,40 +371,74 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
         )
     }
 
-    private static func mapError(_ error: Error) -> DeskRoomManagerError {
+    private func mappedError(_ error: Error) async -> DeskRoomManagerError {
+        let status = await connection.status
+        let setupErr = roomsSetupErrorIfAny()
+        return Self.mapError(error, status: status, setupError: setupErr)
+    }
+
+    static func mapError(_ error: Error,
+                         status: EngineHelperStatus = .notStarted,
+                         setupError: DeskRoomManagerError? = nil) -> DeskRoomManagerError {
         if let v4Err = error as? EngineHelperV4Error {
             switch v4Err {
             case .refused(let reason, _):
-                return mapRefusalReason(reason, fallback: v4Err.plainWords)
+                return mapRefusalReason(reason, fallback: v4Err.plainWords, status: status, setupError: setupError)
             case .helper(let helperErr):
-                return mapHelperError(helperErr)
+                return mapHelperError(helperErr, status: status, setupError: setupError)
             case .undoConflict:
                 return .refused(v4Err.plainWords)
             }
         }
         if let helperErr = error as? EngineHelperError {
-            return mapHelperError(helperErr)
+            return mapHelperError(helperErr, status: status, setupError: setupError)
         }
-        return .disconnected
+        return mapStatusFallback(status)
     }
 
-    private static func mapHelperError(_ error: EngineHelperError) -> DeskRoomManagerError {
+    private static func mapStatusFallback(_ status: EngineHelperStatus) -> DeskRoomManagerError {
+        switch status {
+        case .stopped:
+            return .stopped
+        case .versionMismatch(let seen):
+            return .versionMismatch(seen: seen)
+        case .roomsRefused(let refusal):
+            return refusal == .notSet ? .notSet : .halfConfigured(refusal.plainWords)
+        case .fenceRefused(let refusal):
+            return .halfConfigured(refusal.plainWords)
+        case .memoryRefused(let refusal):
+            return .halfConfigured(refusal.plainWords)
+        case .notSet:
+            return .notSet
+        case .notStarted, .notFound, .starting, .running:
+            return .disconnected
+        }
+    }
+
+    private static func mapHelperError(_ error: EngineHelperError,
+                                       status: EngineHelperStatus,
+                                       setupError: DeskRoomManagerError?) -> DeskRoomManagerError {
         switch error {
         case .notRunning:
-            return .disconnected
+            return mapStatusFallback(status)
         case .stopped:
             return .stopped
         case .stuck:
             return .timedOut
         case .badReply:
-            return .refused("The engine helper sent an unexpected reply.")
+            return .disconnected
         case .refused(let reason):
-            return mapRefusalReason(reason, fallback: EngineHelperRefusalReasonV4.plainWords(for: reason))
+            return mapRefusalReason(reason, fallback: EngineHelperRefusalReasonV4.plainWords(for: reason), status: status, setupError: setupError)
         }
     }
 
-    private static func mapRefusalReason(_ reason: String, fallback: String) -> DeskRoomManagerError {
+    private static func mapRefusalReason(_ reason: String,
+                                         fallback: String,
+                                         status: EngineHelperStatus,
+                                         setupError: DeskRoomManagerError?) -> DeskRoomManagerError {
         switch reason {
+        case "rooms-not-set":
+            return setupError ?? .disconnected
         case "rooms-locked": return .roomsLocked
         case "rooms-unreadable": return .roomsUnreadable
         case "rooms-busy": return .roomsBusy
@@ -405,6 +451,9 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
         case "invalid-payload", "unknown-field", "reply-too-long":
             return .invalidInput(fallback)
         case "unsupported-version":
+            if case .versionMismatch(let seen) = status {
+                return .versionMismatch(seen: seen)
+            }
             return .versionMismatch(seen: 3)
         default:
             return .refused(fallback)

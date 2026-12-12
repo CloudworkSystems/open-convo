@@ -229,9 +229,22 @@ export async function initializeNativeProof(
           }
           return { ok: true, value };
         }
+        if (rec.outcome !== 'refused') {
+          return { ok: false, reason: 'disconnected' };
+        }
+        const rawReason = typeof rec.reason === 'string' ? rec.reason : 'refused';
+        const normalizedReason =
+          rawReason === 'engine-not-running' || rawReason === 'locked'
+            || rawReason === 'unknown-connection' || rawReason === 'stale-generation'
+            ? 'disconnected'
+            : rawReason === 'engine-stopped'
+              ? 'stopped'
+              : rawReason === 'rooms-not-set'
+                ? 'not-set'
+                : rawReason;
         return {
           ok: false,
-          reason: typeof rec.reason === 'string' ? rec.reason : 'refused',
+          reason: normalizedReason,
           detail: typeof rec.detail === 'string' ? rec.detail : undefined,
           seenVersion: typeof rec.seenVersion === 'number' ? rec.seenVersion : undefined,
         };

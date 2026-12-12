@@ -427,6 +427,22 @@ test('PR 4 native bootstrap wires runtime.rooms only when rooms ops are advertis
     assert.equal(busy.ok, false);
     if (!busy.ok) assert.equal(busy.error.code, 'rooms-busy');
 
+    nextRefusal = { reason: 'not-set', detail: '' };
+    const notSet = await initialized.runtime.rooms!.listRooms();
+    assert.equal(notSet.ok, false);
+    if (!notSet.ok) {
+      assert.equal(notSet.error.code, 'not-set');
+      assert.equal(notSet.error.disablesWrites, true);
+    }
+
+    nextRefusal = { reason: 'locked', detail: '' };
+    const locked = await initialized.runtime.rooms!.listRooms();
+    assert.equal(locked.ok, false);
+    if (!locked.ok) {
+      assert.equal(locked.error.code, 'disconnected');
+      assert.equal(locked.error.offersRetry, true);
+    }
+
     tamperNextReply = true;
     const tampered = await initialized.runtime.rooms!.listRooms();
     assert.equal(tampered.ok, false);

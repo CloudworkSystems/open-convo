@@ -528,7 +528,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
             {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'atlas' && <Atlas state={state} onDomain={openDomain} onSession={props.onSessionSelect} />}
             {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'railmap' && <RailMap />}
             <div className="work-module-mount" hidden={!roadmapActive || roomsViewOpen}>
-              <Work state={state} active={roadmapActive} onWorkCreate={props.onWorkCreate} onDraftChange={(goalId, value) => props.onGoalDraftChange(goalId, 'workTitle', value)} readOnly={readOnly} />
+              <Work state={state} active={roadmapActive && !roomsViewOpen} onWorkCreate={props.onWorkCreate} onDraftChange={(goalId, value) => props.onGoalDraftChange(goalId, 'workTitle', value)} readOnly={readOnly} />
             </div>
             {state.selection.route === 'memory' && <div className="continuity-view">
               <div className="continuity-tabs" role="tablist" aria-label="Continuity views">

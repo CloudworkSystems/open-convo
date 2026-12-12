@@ -987,7 +987,7 @@ public final class DeskWindowController: NSWindowController, NSWindowDelegate {
     public func openEngineRooms() -> DeskRoomManageWindowController? {
         guard let engineRooms, session.state == .open else { return nil }
         let manager = engineRoomsWindow ?? DeskRoomManageWindowController(model: DeskRoomManagerModel(provider: engineRooms))
-        manager.onOpenApprovals = { [weak self] in
+        manager.onOpenApprovals = engineDecisions == nil ? nil : { [weak self] in
             _ = self?.openEngineDecisions()
         }
         engineRoomsWindow = manager

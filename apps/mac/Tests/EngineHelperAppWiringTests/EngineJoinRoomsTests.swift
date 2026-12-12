@@ -175,6 +175,26 @@ struct EngineJoinRoomsTests {
         ))
         let listed = await joined.roomsManager.listRooms(afterCursor: nil)
         #expect(listed == .failure(.notSet))
+
+        // P1 #2: WebView rooms.list also returns "not-set" when EngineHelperRoomsDir is unset.
+        let webListReq = DeskRoomsWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .list,
+            payload: [:]
+        )
+        let webListReply = await joined.roomsWebViewLane.handle(webListReq)
+        #expect(webListReply.outcome == HostOutcome.refused)
+        #expect(webListReply.fields["reason"] == .string("not-set"))
+
+        // P1 #1: Error mapper preserves connection.status (.stopped, .versionMismatch, .roomsRefused)
+        // and maps rooms-not-set on a v1-v3 running helper to .disconnected (Retry-capable) once v4 is configured.
+        #expect(EngineJoinRoomsManager.mapError(EngineHelperV4Error.helper(.notRunning), status: .stopped) == .stopped)
+        #expect(EngineJoinRoomsManager.mapError(EngineHelperV4Error.helper(.notRunning), status: .versionMismatch(seen: 2)) == .versionMismatch(seen: 2))
+        #expect(EngineJoinRoomsManager.mapError(EngineHelperV4Error.refused(reason: "unsupported-version", operation: "rooms"), status: .versionMismatch(seen: 2)) == .versionMismatch(seen: 2))
+        #expect(EngineJoinRoomsManager.mapError(EngineHelperV4Error.refused(reason: "rooms-not-set", operation: "rooms"), status: .running(version: "0.1"), setupError: nil) == .disconnected)
+        #expect(EngineJoinRoomsManager.mapError(EngineHelperV4Error.refused(reason: "rooms-not-set", operation: "rooms"), status: .running(version: "0.1"), setupError: .notSet) == .notSet)
     }
 
     @Test("DeskWindowController opens native Room Manager via button or rooms.manageOpen only while unlocked and closes on lock (PR 4)")
