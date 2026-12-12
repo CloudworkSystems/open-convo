@@ -961,7 +961,7 @@ public final class LoopbackRoomProxySidecar: @unchecked Sendable {
         }
         stateLock.withLock { _forwardedCount += 1 }
 
-        // Rewrite absolute-form request target (`http://host:port/path`) to origin-form (`/path`),
+        // Rewrite absolute-form request target (`http://127.0.0.1:8080/path`) to origin-form (`/path`),
         // pin `Host:` to the strictly verified numeric loopback target, and force `Connection: close`.
         let rewritten = Self.rewriteProxyRequest(
             headerData: readReq.headerData,

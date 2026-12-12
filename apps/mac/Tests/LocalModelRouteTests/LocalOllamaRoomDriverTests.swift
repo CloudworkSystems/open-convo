@@ -325,7 +325,7 @@ struct LocalOllamaRoomDriverTests {
                     "name": "remote-mirror:latest",
                     "digest": Self.goodDigest,
                     "capabilities": ["completion"],
-                    "remote_host": "https://ollama.com",
+                    "remote_host": "https://remote.example.com",
                 ],
             ]
         ))
