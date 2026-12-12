@@ -62,7 +62,7 @@ const ENCODED_SPLIT_SCAN = 10_000;
 // so tokens ending in `-` are never missed.
 const LOOKALIKES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:[ \t]*[^\r\n]*))+/g, 'a private key'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\\r?\\n|\r?\n)(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, 'a GitHub token'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g, 'a GitHub token'],
@@ -74,7 +74,7 @@ const LOOKALIKES = [
   [/\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g, 'an AWS access key'],
   [/\bglpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, 'a GitLab token'],
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])/g, 'a Slack token'],
-  [/\bhooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g, 'a Slack webhook'],
+  [/\bhooks\.slack\.com\\?\/services\\?\/T[A-Z0-9]+\\?\/B[A-Z0-9]+\\?\/[A-Za-z0-9]+/g, 'a Slack webhook'],
   [/\bAIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, 'a Google API key'],
   [/\bya29\.[A-Za-z0-9._-]{20,}(?![A-Za-z0-9._-])/g, 'a Google OAuth token'],
   [/\bxai-[A-Za-z0-9]{20,}\b/g, 'an xAI API key'],
@@ -93,23 +93,71 @@ const LOOKALIKES = [
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g, 'a JSON Web Token'],
 ];
 
-// Inline credentials inside a URL authority (scheme://[user]:secret@host). Permits RFC 3986
-// sub-delims (such as `,`, `;`, `(`, `)`, `'`) inside passwords while filtering `:port` boundary
-// false positives next to emails or @mentions. Also matches `[hidden]` as username so prior
-// redaction of a known username secret never prevents redacting its password.
+// Inline credentials inside a URL authority (scheme://[user]:secret@host, including JSON-escaped
+// `scheme:\/\/`). Permits RFC 3986 sub-delims (`,`, `;`, `(`, `)`, `'`) inside passwords while
+// filtering `:port` boundary false positives next to emails or @mentions. Also matches `[hidden]`
+// as username so prior redaction of a known username secret never prevents redacting its password.
 const URL_CREDENTIALS =
-  /\b([a-z][a-z0-9+.-]*:\/\/)((?:[^\s:@/?#"<>[\]{}\\]|\[hidden\])*):([^\s@/?#"<>[\]{}\\]+)@/gi;
+  /\b([a-z][a-z0-9+.-]*:(?:\\\/\\\/|\/\/))((?:[^\s:@/?#"<>[\]{}\\]|\[hidden\])*):([^\s@/?#"<>[\]{}\\]+)@/gi;
 
 // HTTP Authorization headers in plain, JSON-quoted, JS-quoted, YAML list, array, or rawHeaders tuple forms.
 // Basic values are verified as base64 decoding to `user:pass` so prose like "Authorization: Basic auth" passes.
 const AUTH_HEADER_CREDENTIALS =
   /(\b(?:Proxy-)?Authorization(?:['"]?\s*[:=]\s*(?:-\s+)?['"]?|['"]\s*,\s*['"])(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
 
-const AUTH_HEADER_ARRAY =
-  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[)([^\]]+)(\]|$)/gi;
+const AUTH_HEADER_ARRAY_OPEN =
+  /\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[/gi;
 
 const AUTH_SCHEME_VALUE =
   /(\b(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
+
+function findArrayEnd(text, openIdx) {
+  let depth = 1;
+  let quote = '';
+  for (let i = openIdx + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    const prev = i > 0 ? text[i - 1] : '';
+    if (ch === '"' || (ch === "'" && /[\s[:,]/.test(prev))) {
+      quote = ch;
+    } else if (ch === '[') {
+      depth++;
+    } else if (ch === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length;
+}
+
+function scrubAuthHeaderArrays(text) {
+  AUTH_HEADER_ARRAY_OPEN.lastIndex = 0;
+  let out = '';
+  let cursor = 0;
+  let match;
+  while ((match = AUTH_HEADER_ARRAY_OPEN.exec(text)) !== null) {
+    const openIdx = match.index + match[0].length - 1;
+    if (openIdx < cursor) continue;
+    const closeIdx = findArrayEnd(text, openIdx);
+    const inner = text.slice(openIdx + 1, closeIdx);
+    const scrubbedInner = inner.replace(AUTH_SCHEME_VALUE, (itemFull, prefix, scheme, token) => {
+      if (!isRealAuthHeaderMatch(scheme, token)) return itemFull;
+      const { trail } = splitTrailingSentencePunct(token);
+      return `${prefix}${HIDDEN}${trail}`;
+    });
+    out += text.slice(cursor, openIdx + 1) + scrubbedInner;
+    cursor = closeIdx;
+    AUTH_HEADER_ARRAY_OPEN.lastIndex = closeIdx;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 function isPortBoundaryFalsePositive(text, offset, fullLength, user, pass) {
   const isLoopbackOrIp =
@@ -186,12 +234,17 @@ function matchRawLookalike(text) {
   for (const m of text.matchAll(AUTH_HEADER_CREDENTIALS)) {
     if (isRealAuthHeaderMatch(m[2], m[3])) return 'an authorization header token';
   }
-  AUTH_HEADER_ARRAY.lastIndex = 0;
-  for (const m of text.matchAll(AUTH_HEADER_ARRAY)) {
+  AUTH_HEADER_ARRAY_OPEN.lastIndex = 0;
+  let arrMatch;
+  while ((arrMatch = AUTH_HEADER_ARRAY_OPEN.exec(text)) !== null) {
+    const openIdx = arrMatch.index + arrMatch[0].length - 1;
+    const closeIdx = findArrayEnd(text, openIdx);
+    const inner = text.slice(openIdx + 1, closeIdx);
     AUTH_SCHEME_VALUE.lastIndex = 0;
-    for (const item of m[2].matchAll(AUTH_SCHEME_VALUE)) {
+    for (const item of inner.matchAll(AUTH_SCHEME_VALUE)) {
       if (isRealAuthHeaderMatch(item[2], item[3])) return 'an authorization header token';
     }
+    AUTH_HEADER_ARRAY_OPEN.lastIndex = closeIdx;
   }
   return null;
 }
@@ -413,14 +466,7 @@ export function scrub(text, secrets = []) {
     const { trail } = splitTrailingSentencePunct(token);
     return `${prefix}${HIDDEN}${trail}`;
   });
-  out = out.replace(AUTH_HEADER_ARRAY, (full, open, inner, close) => {
-    const scrubbedInner = inner.replace(AUTH_SCHEME_VALUE, (itemFull, prefix, scheme, token) => {
-      if (!isRealAuthHeaderMatch(scheme, token)) return itemFull;
-      const { trail } = splitTrailingSentencePunct(token);
-      return `${prefix}${HIDDEN}${trail}`;
-    });
-    return `${open}${scrubbedInner}${close}`;
-  });
+  out = scrubAuthHeaderArrays(out);
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();

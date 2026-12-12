@@ -564,4 +564,19 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   assert.equal(scrub(awsUrl).includes('superSecretPass99'), false);
   const knownUserUrl = ['https', '://knownUserToken123:separateSecretPass88@repo.invalid/app'].join('');
   assert.equal(scrub(knownUserUrl, ['knownUserToken123']).includes('separateSecretPass88'), false);
+
+  // Codex Round-6 regressions:
+  // 1. Partially redacted Authorization array (`["[redacted]","Bearer ..."]`) must not terminate at inner `]`
+  const partlyRedactedAuth = JSON.stringify({ Authorization: ['[redacted]', `Bearer ${bearerFixture}`] });
+  assert.equal(secretLookalike(partlyRedactedAuth), 'an authorization header token');
+  assert.equal(scrub(partlyRedactedAuth).includes(bearerFixture), false);
+  // 2. JSON slash-escaped credentialed URL and Slack webhook are caught & scrubbed
+  const slashEscapedUrl = JSON.stringify({
+    url: ['https', '://reader:invented-fixture-only@repo.invalid/path'].join(''),
+  }).replaceAll('/', '\\/');
+  assert.equal(secretLookalike(slashEscapedUrl), 'a credentialed web address');
+  assert.equal(scrub(slashEscapedUrl).includes('invented-fixture-only'), false);
+  const slashEscapedSlack = ['hooks.slack.com', 'services', 'T00000001', 'B00000001', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('\\/');
+  assert.equal(secretLookalike(slashEscapedSlack), 'a Slack webhook');
+  assert.equal(scrub(slashEscapedSlack).includes('AbCdEfGhIjKlMnOpQrStUvWx'), false);
 });
