@@ -1,6 +1,6 @@
 # Engine Join, Slice 5: One Set of Meeting Rooms (Desk Sessions & Engine Rooms Become One)
 
-Status: Approved (Dec 10, 2026): approved by the owner; not started.
+Status: In progress (Dec 13, 2026): PRs 1, 2a, 2b, and 3 merged (#375, #378, #379, #381); PR 4 switches on Rooms in True Convo Test only with all 8 automated live-helper trial checks passing and awaits owner interactive trial sign-off.
 
 Builder: an Antigravity building session from the owner's CONVO-CORE project
 (`cloudwork-agents[bot]` through `packages/push-gate`), starting code pull
