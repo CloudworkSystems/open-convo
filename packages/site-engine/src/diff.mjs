@@ -3,14 +3,33 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { assertContrast, colorScheme, resolveBrand } from "./contrast.mjs";
+import { assertContrast, assertDesignContrast, colorScheme, resolveBrand } from "./contrast.mjs";
+import { readDesignFile, resolveDesign, validateDesign } from "./design.mjs";
 import { SiteEngineError } from "./errors.mjs";
 import { prepareImages } from "./images.mjs";
 import { readFactsFile } from "./read-facts.mjs";
 import { validateFacts } from "./schema.mjs";
 
 const USAGE =
-  "Usage: node packages/site-engine/src/diff.mjs --old <old.facts.json> --new <new.facts.json> [--json]";
+  "Usage: node packages/site-engine/src/diff.mjs --old <old.facts.json> --new <new.facts.json> [--old-design <old.md>] [--new-design <new.md>] [--json]";
+
+const DESIGN_DIFF_FIELDS = [
+  ["colors.surface", "surface color", (d) => d.colors.surface],
+  ["colors.muted", "muted color", (d) => d.colors.muted],
+  ["colors.border", "border color", (d) => d.colors.border],
+  ["typography.stack", "typography stack", (d) => d.typography.stack],
+  ["typography.baseSizeRem", "base font size (rem)", (d) => d.typography.baseSizeRem],
+  ["typography.lineHeight", "line height", (d) => d.typography.lineHeight],
+  ["typography.measureCh", "line measure (ch)", (d) => d.typography.measureCh],
+  ["typography.displayMaxRem", "display heading max size (rem)", (d) => d.typography.displayMaxRem],
+  ["typography.headingTrackingEm", "heading tracking (em)", (d) => d.typography.headingTrackingEm],
+  ["spacing.sectionGapRem", "section gap (rem)", (d) => d.spacing.sectionGapRem],
+  ["shapes.cardRadiusPx", "card radius (px)", (d) => d.shapes.cardRadiusPx],
+  ["layout.variant", "layout variant", (d) => d.layout.variant],
+  ["layout.headerAlign", "header alignment", (d) => d.layout.headerAlign],
+  ["elevation.style", "elevation style", (d) => d.elevation.style],
+  ["motion.transitions", "motion transitions", (d) => d.motion.transitions],
+];
 
 const SEARCH_ONLINE = "Search engines will see an online business, with no address";
 const SEARCH_LOCAL = "Search engines will see a local business at this address";
@@ -892,6 +911,28 @@ function diffSiteUrl(before, after) {
   ];
 }
 
+function diffDesign(oldDesign, newDesign) {
+  if (!oldDesign || !newDesign) return [];
+  const changes = [];
+  for (const [field, label, read] of DESIGN_DIFF_FIELDS) {
+    const before = read(oldDesign);
+    const after = read(newDesign);
+    if (before !== after) {
+      changes.push(
+        change(
+          "design",
+          "changed",
+          `design.${field}`,
+          before,
+          after,
+          `Design ${label}: ${escapeValue(String(before))} becomes ${escapeValue(String(after))}`,
+        ),
+      );
+    }
+  }
+  return changes;
+}
+
 function diffChecked(current, next) {
   return [
     ...diffText("name", "Name", current.facts.name, next.facts.name),
@@ -905,21 +946,35 @@ function diffChecked(current, next) {
     ...diffSocial(current.facts, next.facts),
     ...diffColors(current.colors, next.colors),
     ...diffSiteUrl(current.facts.siteUrl, next.facts.siteUrl),
+    ...diffDesign(current.design, next.design),
   ];
 }
 
-async function loadChecked(factsPath) {
+async function loadChecked(factsPath, designPath = null, includeDesign = false) {
   const { factsPath: resolved, facts: parsed } = await readFactsFile(factsPath);
   const facts = validateFacts(parsed);
-  const colors = resolveBrand(facts.brand);
-  assertContrast(colors);
+  let colors;
+  let design = null;
+  if (includeDesign) {
+    let validDesign = null;
+    if (designPath !== null && designPath !== undefined) {
+      const { design: parsedDesign } = await readDesignFile(designPath);
+      validDesign = validateDesign(parsedDesign);
+    }
+    design = resolveDesign(validDesign, facts.brand);
+    colors = design.colors;
+    assertDesignContrast(colors);
+  } else {
+    colors = resolveBrand(facts.brand);
+    assertContrast(colors);
+  }
   const images = await prepareImages(path.dirname(resolved), facts.images ?? []);
-  return { facts, colors, images };
+  return { facts, colors, design, images };
 }
 
-async function loadSide(factsPath, which) {
+async function loadSide(factsPath, which, designPath = null, includeDesign = false) {
   try {
-    return await loadChecked(factsPath);
+    return await loadChecked(factsPath, designPath, includeDesign);
   } catch (error) {
     if (error instanceof SiteEngineError) {
       throw new SiteEngineError(`${error.message}\nRefused the ${which} file.`);
@@ -928,15 +983,20 @@ async function loadSide(factsPath, which) {
   }
 }
 
-export async function diffFacts(oldPath, newPath) {
-  const current = await loadSide(oldPath, "current");
-  const next = await loadSide(newPath, "new");
+export async function diffFacts(oldPath, newPath, options = {}) {
+  const oldDesignPath = options?.oldDesignPath ?? null;
+  const newDesignPath = options?.newDesignPath ?? null;
+  const includeDesign = oldDesignPath !== null || newDesignPath !== null;
+  const current = await loadSide(oldPath, "current", oldDesignPath, includeDesign);
+  const next = await loadSide(newPath, "new", newDesignPath, includeDesign);
   return { schemaVersion: 1, changes: diffChecked(current, next) };
 }
 
 function parseArgs(argv) {
   let oldPath = null;
   let newPath = null;
+  let oldDesignPath = null;
+  let newDesignPath = null;
   let json = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -944,15 +1004,33 @@ function parseArgs(argv) {
       json = true;
       continue;
     }
-    if (arg !== "--old" && arg !== "--new") throw new SiteEngineError(USAGE);
+    if (
+      arg !== "--old" &&
+      arg !== "--new" &&
+      arg !== "--old-design" &&
+      arg !== "--new-design"
+    ) {
+      throw new SiteEngineError(USAGE);
+    }
     const value = argv[index + 1];
     if (!value || value.startsWith("--")) throw new SiteEngineError(USAGE);
-    if (arg === "--old") oldPath = value;
-    else newPath = value;
+    if (arg === "--old") {
+      if (oldPath !== null) throw new SiteEngineError(USAGE);
+      oldPath = value;
+    } else if (arg === "--new") {
+      if (newPath !== null) throw new SiteEngineError(USAGE);
+      newPath = value;
+    } else if (arg === "--old-design") {
+      if (oldDesignPath !== null) throw new SiteEngineError(USAGE);
+      oldDesignPath = value;
+    } else {
+      if (newDesignPath !== null) throw new SiteEngineError(USAGE);
+      newDesignPath = value;
+    }
     index += 1;
   }
   if (!oldPath || !newPath) throw new SiteEngineError(USAGE);
-  return { oldPath, newPath, json };
+  return { oldPath, newPath, oldDesignPath, newDesignPath, json };
 }
 
 function printResult(result, json) {
@@ -968,8 +1046,8 @@ function printResult(result, json) {
 }
 
 async function main() {
-  const { oldPath, newPath, json } = parseArgs(process.argv.slice(2));
-  const result = await diffFacts(oldPath, newPath);
+  const { oldPath, newPath, oldDesignPath, newDesignPath, json } = parseArgs(process.argv.slice(2));
+  const result = await diffFacts(oldPath, newPath, { oldDesignPath, newDesignPath });
   printResult(result, json);
 }
 

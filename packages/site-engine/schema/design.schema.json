@@ -1,0 +1,87 @@
+{
+  "$comment": "Closed presentation-only schema for Site Engine design.md frontmatter. Rejects unknown fields at every level and accepts no raw CSS, HTML, or URLs. This file is never copied into a built site.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "background": { "type": "string", "x-kind": "hex-color" },
+        "surface": { "type": "string", "x-kind": "hex-color" },
+        "text": { "type": "string", "x-kind": "hex-color" },
+        "muted": { "type": "string", "x-kind": "hex-color" },
+        "accent": { "type": "string", "x-kind": "hex-color" },
+        "border": { "type": "string", "x-kind": "hex-color" }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stack": {
+          "type": "string",
+          "enum": ["atkinson-serif", "system-sans", "system-serif", "editorial-mixed"]
+        },
+        "baseSizeRem": { "type": "number", "minimum": 1.0, "maximum": 1.375 },
+        "lineHeight": { "type": "number", "minimum": 1.4, "maximum": 1.85 },
+        "measureCh": { "type": "integer", "minimum": 55, "maximum": 75 },
+        "displayMaxRem": { "type": "number", "minimum": 2.25, "maximum": 4.5 },
+        "headingTrackingEm": { "type": "number", "minimum": -0.04, "maximum": 0.04 }
+      }
+    },
+    "spacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sectionGapRem": { "type": "number", "minimum": 1.5, "maximum": 4.5 }
+      }
+    },
+    "shapes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cardRadiusPx": { "type": "integer", "minimum": 0, "maximum": 16 }
+      }
+    },
+    "layout": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "variant": {
+          "type": "string",
+          "enum": ["editorial-column", "banded", "cards"]
+        },
+        "headerAlign": {
+          "type": "string",
+          "enum": ["left", "center"]
+        }
+      }
+    },
+    "elevation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["flat", "hairline", "soft"]
+        }
+      }
+    },
+    "motion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "transitions": {
+          "type": "string",
+          "enum": ["none", "subtle"]
+        }
+      }
+    }
+  }
+}

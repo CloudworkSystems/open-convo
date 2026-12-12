@@ -67,6 +67,39 @@ export function assertContrast(colors) {
   }
 }
 
+export function assertDesignContrast(colors) {
+  assertContrast(colors);
+  const extraPairs = [];
+  const hasDistinctSurface = Boolean(colors.surface && colors.surface !== colors.background);
+  const hasDistinctMuted = Boolean(colors.muted && colors.muted !== colors.text);
+
+  if (hasDistinctSurface) {
+    extraPairs.push(["text", colors.text, "surface", colors.surface]);
+    extraPairs.push(["accent", colors.accent, "surface", colors.surface]);
+  }
+  if (hasDistinctMuted) {
+    extraPairs.push(["muted", colors.muted, "background", colors.background]);
+  }
+  if (hasDistinctSurface && hasDistinctMuted) {
+    extraPairs.push(["muted", colors.muted, "surface", colors.surface]);
+  }
+
+  const failures = [];
+  for (const [fgRole, fgColor, bgRole, bgColor] of extraPairs) {
+    const ratio = contrastRatio(fgColor, bgColor);
+    if (ratio < TEXT_CONTRAST) {
+      failures.push(
+        `${fgRole} ${fgColor} on ${bgRole} ${bgColor} is ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+  if (failures.length > 0) {
+    throw new SiteEngineError(
+      `Design colors fail WCAG AA contrast (need ${TEXT_CONTRAST}:1): ${failures.join("; ")}.`,
+    );
+  }
+}
+
 export function colorScheme(background) {
   return relativeLuminance(background) > 0.4 ? "light" : "dark";
 }
