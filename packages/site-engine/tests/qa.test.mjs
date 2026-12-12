@@ -935,3 +935,184 @@ test("7d. edge-case security, parser, CSS cascade, sitemap, WebP VP8X, and craft
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("7e. strict HTML/JSON-LD/CSS allowlists block parser smuggling and accept typographic punctuation", async () => {
+  const root = await tempDir();
+  try {
+    const baseFacts = await loadFixture("marrow-lane-bakery.facts.json");
+    const factsPath = path.join(root, "facts.json");
+    await writeFile(factsPath, `${JSON.stringify(baseFacts, null, 2)}\n`);
+
+    const makeFreshOut = async (name) => {
+      const dir = path.join(root, name);
+      await buildSite(factsPath, dir);
+      return dir;
+    };
+
+    // F1: self-closed <script /> is still counted as a script block
+    {
+      const dir = await makeFreshOut("f1-self-closed-script");
+      const f = path.join(dir, "index.html");
+      await writeFile(f, (await readFile(f, "utf8")).replace("</body>", "<script />alert(1)</script>\n</body>"));
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "script-count" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F2: </script x> early close inside JSON-LD exposes injected tag and fails P0
+    {
+      const dir = await makeFreshOut("f2-jsonld-early-close");
+      const f = path.join(dir, "index.html");
+      await writeFile(
+        f,
+        (await readFile(f, "utf8")).replace(
+          '"@context": "https://schema.org",',
+          '"@context": "https://schema.org",\n  "x": "</script x><img src=x onerror=alert(1)>",',
+        ),
+      );
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "malformed-html" && x.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((x) => x.id === "inline-event-handler" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F3: unknown tag <x_ ...>, RCDATA <title> smuggling, and malformed end tag all fail P0
+    {
+      const dir = await makeFreshOut("f3-custom-tag");
+      const f = path.join(dir, "index.html");
+      await writeFile(
+        f,
+        (await readFile(f, "utf8")).replace("</main>", '<x_ onclick="alert(1)" style="background:url(//evil.example/p)">x</x_>\n</main>'),
+      );
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "forbidden-html-tag" && x.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((x) => x.id === "inline-event-handler" && x.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((x) => x.id === "inline-style-attr" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f3-title-rcdata");
+      const f = path.join(dir, "index.html");
+      await writeFile(
+        f,
+        (await readFile(f, "utf8")).replace(
+          /<title>[\s\S]*?<\/title>/,
+          '<title><a x="</title><img src=//evil.example/x onerror=alert(1)>">',
+        ),
+      );
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "malformed-html" && x.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((x) => x.id === "inline-event-handler" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f3-malformed-end-tag");
+      const f = path.join(dir, "index.html");
+      await writeFile(f, (await readFile(f, "utf8")).replace("</main>", '</a x=">">\n</main>'));
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "malformed-html" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F4: semicolon-free numeric entities, &bsol;, &Tab;, and javascript&#58 all fail P0
+    for (const [label, snippet, expectedSecondary] of [
+      ["f4-nosemi-proto", '<a href="&#47&#47evil.example">x</a>', "protocol-relative-url"],
+      ["f4-bsol", '<a href="&bsol;&bsol;evil.example">x</a>', "protocol-relative-url"],
+      ["f4-tab", '<a href="/&Tab;/evil.example">x</a>', "protocol-relative-url"],
+      ["f4-js-nosemi", '<a href="javascript&#58alert(1)">x</a>', "unsafe-uri-scheme"],
+    ]) {
+      const dir = await makeFreshOut(label);
+      const f = path.join(dir, "index.html");
+      await writeFile(f, (await readFile(f, "utf8")).replace("</main>", `${snippet}\n</main>`));
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false, label);
+      assert.ok(res.findings.some((x) => x.id === "disallowed-html-entity" && x.severity === "P0"), `${label}: ${JSON.stringify(res.findings)}`);
+      assert.ok(res.findings.some((x) => x.id === expectedSecondary && x.severity === "P0"), `${label}: ${JSON.stringify(res.findings)}`);
+    }
+
+    // F5: embedded newline in allowed host prefix and https:\\evil.example fail P0
+    {
+      const dir = await makeFreshOut("f5-newline-host");
+      const f = path.join(dir, "index.html");
+      await writeFile(
+        f,
+        (await readFile(f, "utf8")).replace("</main>", '<a href="https://marrow-lane.example&#10;.evil.example" rel="noopener noreferrer">x</a>\n</main>'),
+      );
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "unallowlisted-url" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f5-https-backslash");
+      const f = path.join(dir, "index.html");
+      await writeFile(
+        f,
+        (await readFile(f, "utf8")).replace("</main>", '<a href="https:\\\\evil.example" rel="noopener noreferrer">x</a>\n</main>'),
+      );
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "unallowlisted-url" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F6: <!x ...>, <?...>, and duplicate JSON-LD keys fail P0
+    {
+      const dir = await makeFreshOut("f6-bogus-decl");
+      const f = path.join(dir, "index.html");
+      await writeFile(f, (await readFile(f, "utf8")).replace("</main>", "<!x https://evil.example/?data>\n</main>"));
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "malformed-html" && x.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((x) => x.id === "unallowlisted-url" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f6-dup-jsonld-key");
+      const f = path.join(dir, "index.html");
+      await writeFile(
+        f,
+        (await readFile(f, "utf8")).replace(
+          `"url": "${baseFacts.siteUrl}",`,
+          `"url": "https://evil.example/",\n  "url": "${baseFacts.siteUrl}",`,
+        ),
+      );
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "unallowlisted-url" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F7: string-hidden CSS comment smuggling and CSS backslash escapes fail P0
+    {
+      const dir = await makeFreshOut("f7-css-string-comment");
+      const f = path.join(dir, "site.css");
+      await writeFile(f, `${await readFile(f, "utf8")}\na{content:"/*"} @import "//evil.example/x.css"; b{content:"*/"}\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "css-import" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f7-css-escape");
+      const f = path.join(dir, "site.css");
+      await writeFile(f, `${await readFile(f, "utf8")}\n@\\69mport "\\2f\\2f evil.example/x.css";\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((x) => x.id === "css-escape" && x.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F9: typographic punctuation after allowed URL in prose still scores 20/20
+    {
+      const typoFacts = {
+        ...baseFacts,
+        description: `Read “${baseFacts.siteUrl}” or ‘${baseFacts.siteUrl}’ — fresh daily at ${baseFacts.siteUrl}…`,
+      };
+      const typoFactsPath = path.join(root, "typo-facts.json");
+      await writeFile(typoFactsPath, `${JSON.stringify(typoFacts, null, 2)}\n`);
+      const dir = path.join(root, "f9-typographic-punct");
+      await buildSite(typoFactsPath, dir);
+      const res = await auditSite(dir, typoFactsPath);
+      assert.equal(res.passed, true, JSON.stringify(res.findings));
+      assert.equal(res.score, 20);
+      assert.deepEqual(res.findings, []);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

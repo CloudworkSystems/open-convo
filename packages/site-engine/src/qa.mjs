@@ -32,15 +32,18 @@ const DIMENSIONS = [
 ];
 const SEVERITY_PENALTY = { P0: 4, P1: 2, P2: 1, P3: 0 };
 
-const FORBIDDEN_HTML_TAGS = new Set([
-  "base",
-  "iframe",
-  "object",
-  "embed",
-  "form",
-  "style",
-  "svg",
+const ALLOWED_HTML_TAGS = new Set([
+  "html", "head", "meta", "title", "link", "script", "body",
+  "header", "main", "footer", "section", "article", "nav", "aside",
+  "div", "span", "p", "br", "hr",
+  "h1", "h2", "h3", "h4", "h5", "h6",
+  "a", "figure", "figcaption", "img",
+  "ul", "ol", "li", "dl", "dt", "dd",
+  "strong", "em", "b", "i", "small", "blockquote", "time", "address", "code", "pre",
+  "table", "thead", "tbody", "tr", "th", "td",
 ]);
+
+const ALLOWED_URL_ENTITIES = new Set(["&amp;", "&lt;", "&gt;", "&quot;", "&#39;"]);
 
 const URL_ATTRS = new Set([
   "href",
@@ -97,7 +100,12 @@ const NAMED_HTML_ENTITIES = {
   quot: '"',
   apos: "'",
   sol: "/",
+  bsol: "\\",
   colon: ":",
+  tab: "\t",
+  newline: "\n",
+  lpar: "(",
+  rpar: ")",
   nbsp: "\u00a0",
 };
 
@@ -107,7 +115,7 @@ function isInside(root, candidate) {
 }
 
 function decodeHtmlEntities(str) {
-  return String(str).replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/g, (full, dec, hex, named) => {
+  return String(str).replace(/&(?:#(\d+);?|#x([0-9a-fA-F]+);?|([a-zA-Z]+);)/g, (full, dec, hex, named) => {
     if (dec !== undefined) {
       const cp = Number.parseInt(dec, 10);
       return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
@@ -119,6 +127,25 @@ function decodeHtmlEntities(str) {
     const lower = named.toLowerCase();
     return Object.hasOwn(NAMED_HTML_ENTITIES, lower) ? NAMED_HTML_ENTITIES[lower] : full;
   });
+}
+
+function hasDisallowedHtmlEntity(raw) {
+  const re = /&(?:#\d+;?|#x[0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]*;)/g;
+  let match;
+  while ((match = re.exec(raw)) !== null) {
+    if (!ALLOWED_URL_ENTITIES.has(match[0])) return true;
+  }
+  return false;
+}
+
+function normalizeBrowserUrl(raw) {
+  const stripped = String(raw)
+    .replace(/[\t\r\n]+/g, "")
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
+  if (/^https?:[\\/]/i.test(stripped)) {
+    return stripped.replace(/^(https?:)([\\/]{1,2})/i, (_, scheme) => `${scheme}//`).replaceAll("\\", "/");
+  }
+  return stripped;
 }
 
 function decodeJsonEscapes(str) {
@@ -239,18 +266,21 @@ function allowedUrlSet(facts) {
 function findUnallowlistedUrlsInString(text, allowed, { isCss = false } = {}) {
   const sortedAllowed = [...allowed].sort((a, b) => b.length - a.length);
   const bad = new Set();
-  const schemeRe = /https?:\/\//gi;
-  const boundaryRe = /^[.,;!?:'")\]]*(?:$|[\s<>"])/;
+  const schemeRe = /https?:[\\/]{2}/gi;
+  const boundaryRe = /^[.,;!?:'")\]”’—–…]*(?:$|[\s<>"])/;
 
   let match;
   while ((match = schemeRe.exec(text)) !== null) {
     const idx = match.index;
+    const isStandardSlashes = text.slice(idx, idx + match[0].length).endsWith("//");
     let matchedAllowed = null;
-    for (const candidate of sortedAllowed) {
-      if (!text.startsWith(candidate, idx)) continue;
-      if (boundaryRe.test(text.slice(idx + candidate.length))) {
-        matchedAllowed = candidate;
-        break;
+    if (isStandardSlashes) {
+      for (const candidate of sortedAllowed) {
+        if (!text.startsWith(candidate, idx)) continue;
+        if (boundaryRe.test(text.slice(idx + candidate.length))) {
+          matchedAllowed = candidate;
+          break;
+        }
       }
     }
     if (matchedAllowed !== null) {
@@ -258,13 +288,17 @@ function findUnallowlistedUrlsInString(text, allowed, { isCss = false } = {}) {
       continue;
     }
     const tail = text.slice(idx);
-    const tokenRe = isCss ? /^https?:\/\/[^\s"'<>)]+/i : /^https?:\/\/[^\s"<>]+/i;
+    const tokenRe = isCss ? /^https?:[\\/]{2}[^\s"'<>)]+/i : /^https?:[\\/]{2}[^\s"<>]+/i;
     const tokMatch = tail.match(tokenRe);
     const raw = tokMatch ? tokMatch[0] : match[0];
     bad.add(raw);
     schemeRe.lastIndex = idx + raw.length;
   }
   return [...bad];
+}
+
+function isHtmlSpace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
 }
 
 function scanHtml(html) {
@@ -299,18 +333,22 @@ function scanHtml(html) {
     }
 
     if (html[i] === "<") {
-      // Closing tag
-      if (html[i + 1] === "/" && /[A-Za-z]/.test(html[i + 2] ?? "")) {
+      // Closing tag: only </tagName> with optional ASCII whitespace is well-formed.
+      if (html[i + 1] === "/") {
         const gt = html.indexOf(">", i + 2);
         const end = gt === -1 ? len : gt + 1;
-        const inner = html.slice(i + 2, gt === -1 ? len : gt).trim();
-        const name = inner.split(/[\s/>]/, 1)[0].toLowerCase();
-        tokens.push({ type: "close", name });
+        const raw = html.slice(i, end);
+        const strictClose = raw.match(/^<\/([A-Za-z][A-Za-z0-9:-]*)[ \t\n\f\r]*>$/);
+        if (strictClose) {
+          tokens.push({ type: "close", name: strictClose[1].toLowerCase(), raw, malformed: false });
+        } else {
+          tokens.push({ type: "close", name: "", raw, malformed: true });
+        }
         i = end;
         continue;
       }
 
-      // Declaration or processing instruction (<!DOCTYPE ...>, <?...>)
+      // Declaration or processing instruction (<!DOCTYPE html>, <?...>, <!x...>)
       if (html[i + 1] === "!" || html[i + 1] === "?") {
         const gt = html.indexOf(">", i + 2);
         const end = gt === -1 ? len : gt + 1;
@@ -319,77 +357,142 @@ function scanHtml(html) {
         continue;
       }
 
-      // Opening tag
+      // Opening tag (HTML5: starts with ASCII letter, name ends at ASCII space, '/', or '>')
       if (/[A-Za-z]/.test(html[i + 1] ?? "")) {
         let j = i + 1;
-        while (j < len && /[A-Za-z0-9:-]/.test(html[j])) j += 1;
+        while (j < len && !isHtmlSpace(html[j]) && html[j] !== "/" && html[j] !== ">") j += 1;
         const name = html.slice(i + 1, j).toLowerCase();
-        const nextChar = html[j];
-        if (nextChar === undefined || /[\s/>]/.test(nextChar)) {
-          const attrs = new Map();
-          const allAttrs = [];
-          let selfClosing = false;
+        const attrs = new Map();
+        const allAttrs = [];
+        let selfClosing = false;
+        let closedTag = false;
 
-          while (j < len) {
-            while (j < len && /[\s/]/.test(html[j])) {
-              if (html[j] === "/" && html[j + 1] === ">") selfClosing = true;
-              j += 1;
-            }
-            if (j >= len || html[j] === ">") {
-              if (html[j] === ">") j += 1;
-              break;
-            }
-            const attrStart = j;
-            while (j < len && !/[\s=/>]/.test(html[j])) j += 1;
-            if (j === attrStart) {
-              j += 1;
-              continue;
-            }
-            const attrName = html.slice(attrStart, j).toLowerCase();
-            while (j < len && /\s/.test(html[j])) j += 1;
-            let rawValue = "";
-            if (html[j] === "=") {
-              j += 1;
-              while (j < len && /\s/.test(html[j])) j += 1;
-              if (html[j] === '"' || html[j] === "'") {
-                const quote = html[j];
-                j += 1;
-                const valStart = j;
-                while (j < len && html[j] !== quote) j += 1;
-                rawValue = html.slice(valStart, j);
-                if (html[j] === quote) j += 1;
-              } else {
-                const valStart = j;
-                while (j < len && !/[\s>]/.test(html[j])) j += 1;
-                rawValue = html.slice(valStart, j);
-              }
-            }
-            const value = decodeHtmlEntities(rawValue);
-            allAttrs.push({ name: attrName, value, rawValue });
-            // HTML5 spec: duplicate attributes keep the first value.
-            if (!attrs.has(attrName)) attrs.set(attrName, value);
+        while (j < len) {
+          while (j < len && (isHtmlSpace(html[j]) || html[j] === "/")) {
+            if (html[j] === "/" && html[j + 1] === ">") selfClosing = true;
+            j += 1;
           }
-
-          if (name === "script" && !selfClosing) {
-            const closeRe = /<\/script\s*>/gi;
-            closeRe.lastIndex = j;
-            const closeMatch = closeRe.exec(html);
-            if (closeMatch) {
-              const body = html.slice(j, closeMatch.index);
-              tokens.push({ type: "script", name, attrs, allAttrs, body, closed: true });
-              i = closeMatch.index + closeMatch[0].length;
-            } else {
-              tokens.push({ type: "script", name, attrs, allAttrs, body: html.slice(j), closed: false });
-              i = len;
-            }
+          if (j >= len) break;
+          if (html[j] === ">") {
+            closedTag = true;
+            j += 1;
+            break;
+          }
+          const attrStart = j;
+          while (j < len && !isHtmlSpace(html[j]) && html[j] !== "=" && html[j] !== "/" && html[j] !== ">") {
+            j += 1;
+          }
+          if (j === attrStart) {
+            j += 1;
             continue;
           }
+          const attrName = html.slice(attrStart, j).toLowerCase();
+          while (j < len && isHtmlSpace(html[j])) j += 1;
+          let rawValue = "";
+          if (html[j] === "=") {
+            j += 1;
+            while (j < len && isHtmlSpace(html[j])) j += 1;
+            if (html[j] === '"' || html[j] === "'") {
+              const quote = html[j];
+              j += 1;
+              const valStart = j;
+              while (j < len && html[j] !== quote) j += 1;
+              rawValue = html.slice(valStart, j);
+              if (html[j] === quote) j += 1;
+            } else {
+              const valStart = j;
+              while (j < len && !isHtmlSpace(html[j]) && html[j] !== ">") j += 1;
+              rawValue = html.slice(valStart, j);
+            }
+          }
+          const value = decodeHtmlEntities(rawValue);
+          allAttrs.push({ name: attrName, value, rawValue });
+          // HTML5 spec: duplicate attributes keep the first value.
+          if (!attrs.has(attrName)) attrs.set(attrName, value);
+        }
 
-          tokens.push({ type: "open", name, attrs, allAttrs, selfClosing });
-          i = j;
+        // HTML5: <script> is NEVER self-closing (<script /> still opens script data state)
+        if (name === "script") {
+          const closeRe = /<\/script[ \t\n\f\r/>]/gi;
+          closeRe.lastIndex = j;
+          const closeMatch = closeRe.exec(html);
+          if (closeMatch) {
+            const body = html.slice(j, closeMatch.index);
+            const gt = html.indexOf(">", closeMatch.index);
+            const end = gt === -1 ? len : gt + 1;
+            const closeRaw = html.slice(closeMatch.index, end);
+            const strictEnd = /^<\/script[ \t\n\f\r]*>$/i.test(closeRaw);
+            tokens.push({
+              type: "script",
+              name,
+              attrs,
+              allAttrs,
+              body,
+              closed: gt !== -1 && strictEnd,
+              malformed: !closedTag || !strictEnd,
+            });
+            i = end;
+          } else {
+            tokens.push({
+              type: "script",
+              name,
+              attrs,
+              allAttrs,
+              body: html.slice(j),
+              closed: false,
+              malformed: true,
+            });
+            i = len;
+          }
           continue;
         }
+
+        // HTML5 RCDATA: <title> reads raw text until </title>
+        if (name === "title") {
+          const closeRe = /<\/title[ \t\n\f\r/>]/gi;
+          closeRe.lastIndex = j;
+          const closeMatch = closeRe.exec(html);
+          if (closeMatch) {
+            const body = html.slice(j, closeMatch.index);
+            const gt = html.indexOf(">", closeMatch.index);
+            const end = gt === -1 ? len : gt + 1;
+            const closeRaw = html.slice(closeMatch.index, end);
+            const strictEnd = /^<\/title[ \t\n\f\r]*>$/i.test(closeRaw);
+            tokens.push({
+              type: "open",
+              name,
+              attrs,
+              allAttrs,
+              selfClosing: false,
+              malformed: !closedTag || !strictEnd || body.includes("<"),
+            });
+            tokens.push({ type: "text", text: body });
+            tokens.push({ type: "close", name: "title", raw: closeRaw, malformed: !strictEnd });
+            i = end;
+          } else {
+            tokens.push({
+              type: "open",
+              name,
+              attrs,
+              allAttrs,
+              selfClosing: false,
+              malformed: true,
+            });
+            tokens.push({ type: "text", text: html.slice(j) });
+            i = len;
+          }
+          continue;
+        }
+
+        tokens.push({ type: "open", name, attrs, allAttrs, selfClosing, malformed: !closedTag });
+        i = j;
+        continue;
       }
+
+      // Stray '<' that does not start any valid HTML token
+      tokens.push({ type: "malformed", raw: html.slice(i, Math.min(len, i + 20)) });
+      i += 1;
+      continue;
     }
 
     // Text until next '<'
@@ -419,6 +522,20 @@ function collectJsonStrings(node, out) {
   }
 }
 
+function collectAllJsonStringLiterals(rawJson) {
+  const out = [];
+  const litRe = /"(?:\\.|[^"\\])*"/g;
+  let match;
+  while ((match = litRe.exec(rawJson)) !== null) {
+    try {
+      out.push(JSON.parse(match[0]));
+    } catch {
+      out.push(decodeJsonEscapes(match[0].slice(1, -1)));
+    }
+  }
+  return out;
+}
+
 function findUnallowlistedUrlsInHtml(tokens, allowed) {
   const bad = new Set();
   const checkStr = (str) => {
@@ -432,13 +549,23 @@ function findUnallowlistedUrlsInHtml(tokens, allowed) {
       for (const { name, value } of tok.allAttrs) {
         if (name === "srcset" || name === "imagesrcset") {
           for (const part of value.split(",")) {
+            const candidate = part.trim().split(/[ \t\n\f\r]+/, 1)[0] ?? "";
+            checkStr(normalizeBrowserUrl(candidate));
             checkStr(part);
           }
+        } else if (URL_ATTRS.has(name)) {
+          checkStr(normalizeBrowserUrl(value));
+          checkStr(value);
         } else {
           checkStr(value);
         }
       }
       if (tok.type === "script") {
+        // Check every JSON string literal (catches duplicate keys) plus parsed values.
+        const literals = collectAllJsonStringLiterals(tok.body);
+        if (literals.length > 0) {
+          for (const lit of literals) checkStr(lit);
+        }
         try {
           const parsed = JSON.parse(tok.body);
           const strings = [];
@@ -450,7 +577,7 @@ function findUnallowlistedUrlsInHtml(tokens, allowed) {
       }
     } else if (tok.type === "text") {
       checkStr(decodeHtmlEntities(tok.text));
-    } else if (tok.type === "comment") {
+    } else if (tok.type === "comment" || tok.type === "other" || tok.type === "close" || tok.type === "malformed") {
       checkStr(decodeHtmlEntities(tok.raw));
     }
   }
@@ -463,7 +590,41 @@ function findUnallowlistedUrlsInPlain(text, allowed, { isCss = false, decodeXml 
 }
 
 function stripCssComments(css) {
-  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+  // String-aware CSS comment stripping so "/*" inside a string never hides real CSS.
+  let out = "";
+  const len = css.length;
+  let i = 0;
+  let quote = null;
+  while (i < len) {
+    const ch = css[i];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < len) {
+        out += css[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      if (end === -1) break;
+      out += " ";
+      i = end + 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 function parseDeclarations(body) {
@@ -1091,15 +1252,26 @@ export async function auditSite(outPath, factsPath, options = {}) {
       add("html-comment", "privacyExport", "P0", "index.html", "HTML comments are not allowed in built output.", "Remove HTML comments from index.html.");
     }
 
+    const hasMalformedHtml = htmlTokens.some(
+      (tok) =>
+        tok.type === "malformed" ||
+        tok.malformed === true ||
+        (tok.type === "other" && !/^<!DOCTYPE html>$/i.test(tok.raw.trim())),
+    );
+    if (hasMalformedHtml) {
+      add("malformed-html", "privacyExport", "P0", "index.html", "Malformed HTML markup or disallowed declaration found in index.html.", "Rebuild index.html cleanly with build.mjs.");
+    }
+
     let flaggedProtoRel = false;
     let flaggedUnsafeScheme = false;
     let flaggedInlineStyle = false;
+    let flaggedDisallowedEntity = false;
     const foundForbidden = new Set();
 
     const inspectUrlValue = (attrName, rawVal) => {
       const candidates =
         attrName === "srcset" || attrName === "imagesrcset"
-          ? rawVal.split(",").map((part) => part.trim().split(/\s+/, 1)[0] ?? "")
+          ? rawVal.split(",").map((part) => part.trim().split(/[ \t\n\f\r]+/, 1)[0] ?? "")
           : [rawVal];
       for (const candidate of candidates) {
         const stripped = candidate.replace(/[\t\r\n]+/g, "").replace(/^[\u0000-\u0020]+/, "");
@@ -1117,22 +1289,26 @@ export async function auditSite(outPath, factsPath, options = {}) {
     };
 
     for (const tok of [...openTokens, ...scriptTokens]) {
-      if (tok.type === "open" && FORBIDDEN_HTML_TAGS.has(tok.name)) {
+      if (tok.type === "open" && !ALLOWED_HTML_TAGS.has(tok.name)) {
         foundForbidden.add(`<${tok.name}>`);
       }
 
       // Inline event handlers (on*=), inline style attributes, and URL-bearing attributes on any tag
       let flaggedHandlerOnTag = false;
-      for (const { name: attrName, value } of tok.allAttrs) {
+      for (const { name: attrName, value, rawValue } of tok.allAttrs) {
         if (!flaggedHandlerOnTag && /^on[a-z]+$/.test(attrName)) {
           flaggedHandlerOnTag = true;
           add("inline-event-handler", "privacyExport", "P0", "index.html", `Inline event handler attribute "${attrName}" is not allowed.`, "Remove inline JavaScript event handlers.");
         }
         if (!flaggedInlineStyle && attrName === "style") {
           flaggedInlineStyle = true;
-          add("inline-style-attr", "privacyExport", "P0", "index.html", 'Inline style attribute is not allowed in index.html.', "Move all styles into site.css.");
+          add("inline-style-attr", "privacyExport", "P0", "index.html", "Inline style attribute is not allowed in index.html.", "Move all styles into site.css.");
         }
         if (URL_ATTRS.has(attrName)) {
+          if (!flaggedDisallowedEntity && hasDisallowedHtmlEntity(rawValue)) {
+            flaggedDisallowedEntity = true;
+            add("disallowed-html-entity", "privacyExport", "P0", "index.html", `Disallowed HTML character reference found in ${attrName} attribute.`, "Use plain URLs escaped only with standard &amp;, &lt;, &gt;, &quot;, or &#39;.");
+          }
           inspectUrlValue(attrName, value);
         }
       }
@@ -1146,8 +1322,12 @@ export async function auditSite(outPath, factsPath, options = {}) {
         if (hasRefresh) {
           add("meta-refresh", "privacyExport", "P0", "index.html", '<meta http-equiv="refresh"> redirects are not allowed.', "Remove meta refresh tags from index.html.");
         } else if (hasHttpEquiv) {
-          for (const { name: attrName, value } of tok.allAttrs) {
+          for (const { name: attrName, value, rawValue } of tok.allAttrs) {
             if (attrName !== "content") continue;
+            if (!flaggedDisallowedEntity && hasDisallowedHtmlEntity(rawValue)) {
+              flaggedDisallowedEntity = true;
+              add("disallowed-html-entity", "privacyExport", "P0", "index.html", "Disallowed HTML character reference found in meta content attribute.", "Use standard HTML escaping only.");
+            }
             const urlParam = value.match(/\burl\s*=\s*['"]?([^'";\s]+)/i);
             if (urlParam) inspectUrlValue("content", urlParam[1]);
           }
@@ -1156,7 +1336,7 @@ export async function auditSite(outPath, factsPath, options = {}) {
     }
 
     if (foundForbidden.size > 0) {
-      add("forbidden-html-tag", "privacyExport", "P0", "index.html", `Forbidden HTML element found: ${[...foundForbidden].join(", ")}`, "Remove base tags, embedded frames, forms, inline styles, and inline SVGs.");
+      add("forbidden-html-tag", "privacyExport", "P0", "index.html", `Forbidden HTML element found: ${[...foundForbidden].join(", ")}`, "Remove disallowed HTML elements and keep only static semantic tags emitted by build.mjs.");
     }
 
     // <link> allowlist
@@ -1190,6 +1370,8 @@ export async function auditSite(outPath, factsPath, options = {}) {
       const hasSrc = scriptTok.allAttrs.some((a) => a.name === "src");
       if ((scriptTok.attrs.get("type") ?? "").trim().toLowerCase() !== "application/ld+json" || hasSrc) {
         add("invalid-script-tag", "privacyExport", "P0", "index.html", "The single <script> block must be an inline application/ld+json block.", "Remove external script sources or non-JSON-LD script types.");
+      } else if (scriptTok.body.includes("<")) {
+        add("unsafe-script-content", "privacyExport", "P0", "index.html", 'JSON-LD script block contains a raw "<" character.', "Escape < as \\u003c in JSON-LD by rebuilding with build.mjs.");
       } else {
         try {
           const ld = JSON.parse(scriptTok.body);
@@ -1211,6 +1393,9 @@ export async function auditSite(outPath, factsPath, options = {}) {
 
   if (css) {
     const cleanCss = stripCssComments(css);
+    if (cleanCss.includes("\\")) {
+      add("css-escape", "privacyExport", "P0", "site.css", "CSS backslash escapes are not allowed in site.css.", "Remove backslash escape sequences from site.css.");
+    }
     if (/url\s*\(/i.test(cleanCss)) {
       add("css-url-directive", "privacyExport", "P0", "site.css", "CSS url(...) directive is not allowed.", "Remove url(...) references from site.css.");
     }
