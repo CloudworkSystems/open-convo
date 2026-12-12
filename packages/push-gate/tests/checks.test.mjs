@@ -579,4 +579,22 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   const slashEscapedSlack = ['hooks.slack.com', 'services', 'T00000001', 'B00000001', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('\\/');
   assert.equal(secretLookalike(slashEscapedSlack), 'a Slack webhook');
   assert.equal(scrub(slashEscapedSlack).includes('AbCdEfGhIjKlMnOpQrStUvWx'), false);
+
+  // Codex Round-7 regressions:
+  // 1. JSON slash-escaped Basic credential (`\/` inside base64) is caught and scrubbed
+  const slashBasicRaw = Buffer.from('a:?', 'utf8').toString('base64'); // contains '/'
+  assert.ok(slashBasicRaw.includes('/'));
+  const slashBasicJson = JSON.stringify({ Authorization: `Basic ${slashBasicRaw}` }).replaceAll('/', '\\/');
+  assert.equal(secretLookalike(slashBasicJson), 'an authorization header token');
+  assert.equal(scrub(slashBasicJson).includes(slashBasicRaw.replaceAll('/', '\\/')), false);
+  // 2. Multi-item YAML Authorization list scrubs second entry after redacted first item
+  const yamlAuthList = `Authorization:\n  - "[redacted]"\n  - Bearer ${bearerFixture}\n`;
+  assert.equal(secretLookalike(yamlAuthList), 'an authorization header token');
+  assert.equal(scrub(yamlAuthList).includes(bearerFixture), false);
+  // 3. Truncated private key inside a JSON string (literal \n, missing footer) scrubs body material too
+  const truncJsonPem = JSON.stringify({
+    key: [['-----BEGIN ', 'PRIVATE KEY-----'].join(''), 'MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj'].join('\n'),
+  });
+  assert.equal(secretLookalike(truncJsonPem), 'a private key');
+  assert.equal(scrub(truncJsonPem).includes('MIIEvAIBADANBgkqhkiG9w0'), false);
 });

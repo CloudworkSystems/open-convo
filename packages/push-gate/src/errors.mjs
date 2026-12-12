@@ -62,7 +62,7 @@ const ENCODED_SPLIT_SCAN = 10_000;
 // so tokens ending in `-` are never missed.
 const LOOKALIKES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\\r?\\n|\r?\n)(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\r)?\\n|\r?\n)(?:(?:\\\/|[A-Za-z0-9+/=]){4,}(?=$|\r?\n|(?:\\r)?\\n|["'])|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, 'a GitHub token'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g, 'a GitHub token'],
@@ -103,13 +103,16 @@ const URL_CREDENTIALS =
 // HTTP Authorization headers in plain, JSON-quoted, JS-quoted, YAML list, array, or rawHeaders tuple forms.
 // Basic values are verified as base64 decoding to `user:pass` so prose like "Authorization: Basic auth" passes.
 const AUTH_HEADER_CREDENTIALS =
-  /(\b(?:Proxy-)?Authorization(?:['"]?\s*[:=]\s*(?:-\s+)?['"]?|['"]\s*,\s*['"])(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
+  /(\b(?:Proxy-)?Authorization(?:['"]?\s*[:=]\s*(?:-\s+)?['"]?|['"]\s*,\s*['"])(Basic|Bearer|Token)\s+)((?:\\\/|[A-Za-z0-9._~+/=-]){4,})/gi;
 
 const AUTH_HEADER_ARRAY_OPEN =
   /\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[/gi;
 
+const AUTH_HEADER_YAML_LIST =
+  /\b(?:Proxy-)?Authorization['"]?\s*:[ \t]*(?:(?:\r?\n[ \t]*#[^\r\n]*)*\r?\n[ \t]*-[ \t]+[^\r\n]+)+/gi;
+
 const AUTH_SCHEME_VALUE =
-  /(\b(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
+  /(\b(Basic|Bearer|Token)\s+)((?:\\\/|[A-Za-z0-9._~+/=-]){4,})/gi;
 
 function findArrayEnd(text, openIdx) {
   let depth = 1;
@@ -205,17 +208,18 @@ function splitTrailingSentencePunct(token) {
 
 function isRealAuthHeaderMatch(scheme, token) {
   const { clean } = splitTrailingSentencePunct(token);
+  const normalized = clean.replace(/\\\//g, '/');
   if (scheme.toLowerCase() === 'basic') {
-    if (!/^[A-Za-z0-9+/=-]{4,}$/.test(clean)) return false;
+    if (!/^[A-Za-z0-9+/=-]{4,}$/.test(normalized)) return false;
     try {
-      const padded = clean.length % 4 === 0 ? clean : clean + '='.repeat(4 - (clean.length % 4));
+      const padded = normalized.length % 4 === 0 ? normalized : normalized + '='.repeat(4 - (normalized.length % 4));
       const decoded = Buffer.from(padded, 'base64').toString('utf8');
       return decoded.includes(':') && isMostlyPrintableUtf8(decoded);
     } catch {
       return false;
     }
   }
-  return clean.length >= 12;
+  return normalized.length >= 12;
 }
 
 function matchRawLookalike(text) {
@@ -245,6 +249,13 @@ function matchRawLookalike(text) {
       if (isRealAuthHeaderMatch(item[2], item[3])) return 'an authorization header token';
     }
     AUTH_HEADER_ARRAY_OPEN.lastIndex = closeIdx;
+  }
+  AUTH_HEADER_YAML_LIST.lastIndex = 0;
+  for (const m of text.matchAll(AUTH_HEADER_YAML_LIST)) {
+    AUTH_SCHEME_VALUE.lastIndex = 0;
+    for (const item of m[0].matchAll(AUTH_SCHEME_VALUE)) {
+      if (isRealAuthHeaderMatch(item[2], item[3])) return 'an authorization header token';
+    }
   }
   return null;
 }
@@ -354,9 +365,9 @@ function scrubEncodedChunk(chunk, known) {
     });
   }
 
-  // Whole standard Base64 segments (may contain '/' inside payload, up to 65,536 chars).
-  s = s.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{24,65536}={0,2}(?![A-Za-z0-9+/=_-])/g, (tok) => {
-    const dec = decodeBase64Safe(tok);
+  // Whole standard Base64 segments (may contain '/' or JSON-escaped '\/' inside payload, up to 65,536 chars).
+  s = s.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/](?:\\\/|[A-Za-z0-9+/]){23,65535}={0,2}(?![A-Za-z0-9+/=_-])/g, (tok) => {
+    const dec = decodeBase64Safe(tok.replace(/\\\//g, '/'));
     return dec && decodedContainsSecret(dec, known) ? HIDDEN : tok;
   });
 
@@ -467,6 +478,13 @@ export function scrub(text, secrets = []) {
     return `${prefix}${HIDDEN}${trail}`;
   });
   out = scrubAuthHeaderArrays(out);
+  out = out.replace(AUTH_HEADER_YAML_LIST, (block) =>
+    block.replace(AUTH_SCHEME_VALUE, (itemFull, prefix, scheme, token) => {
+      if (!isRealAuthHeaderMatch(scheme, token)) return itemFull;
+      const { trail } = splitTrailingSentencePunct(token);
+      return `${prefix}${HIDDEN}${trail}`;
+    }),
+  );
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();
