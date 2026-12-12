@@ -1059,7 +1059,7 @@ struct EngineHelperRoomsContractTests {
         #expect(EngineHelperRoomsSettings(roomsDir: fakeHome.appendingPathComponent("Dropbox/rooms").path).refusal(home: fakeHome.path) == .refusedCloudSyncedRooms)
         #expect(EngineHelperRoomsSettings(roomsDir: sshDir.appendingPathComponent("rooms").path).refusal(home: fakeHome.path) == .refusedProtectedHomeDir)
         #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent(".claude.json").path, home: fakeHome.path))
-        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent(".local/share/muse/sessions").path, home: fakeHome.path))
+        #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent(".config/gh/hosts.yml").path, home: fakeHome.path))
         #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Cookies/data").path, home: fakeHome.path))
         #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Application Support/Google/Chrome/Default").path, home: fakeHome.path))
         #expect(EngineHelperRoomsSettings.overlapsProtectedHomeDir(fakeHome.appendingPathComponent("Library/Application Support/Claude/config").path, home: fakeHome.path))
