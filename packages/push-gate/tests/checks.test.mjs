@@ -462,4 +462,38 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   assert.equal(secretLookalike(dblNl), 'an encoded secret');
   assert.equal(secretLookalike(['-----BEGIN PGP ', 'PRIVATE KEY BLOCK-----'].join('')), 'a private key');
   assert.equal(secretLookalike(['post', 'gres://', ':pass123@db.internal:5432/app'].join('')), 'a credentialed web address');
+
+  // Codex F1-F3 regressions:
+  // F1a: >8192-char single base64 JSON config carrying a token is caught and scrubbed
+  const bigB64Config = Buffer.from(
+    JSON.stringify({ description: 'example configuration entry '.repeat(260), token: rawGh }),
+    'utf8',
+  ).toString('base64');
+  assert.ok(bigB64Config.length > 9000);
+  assert.equal(secretLookalike(bigB64Config), 'an encoded secret');
+  assert.equal(scrub(bigB64Config).includes(bigB64Config.slice(0, 40)), false);
+
+  // F1b: MIME-wrapped (76-col) base64 PEM block scrubs ALL middle lines (zero retained lines)
+  const wrappedPemRaw = [
+    ['-----BEGIN ', 'PRIVATE KEY-----'].join(''),
+    Buffer.from('invented fixture material '.repeat(22)).toString('base64'),
+    ['-----END ', 'PRIVATE KEY-----'].join(''),
+  ].join('\n');
+  const wrappedLines = Buffer.from(wrappedPemRaw, 'utf8').toString('base64').match(/.{1,76}/g);
+  const wrappedB64 = wrappedLines.join('\n');
+  assert.equal(secretLookalike(wrappedB64), 'an encoded secret');
+  const wrappedScrubbed = scrub(wrappedB64);
+  for (const line of wrappedLines) {
+    assert.equal(wrappedScrubbed.includes(line), false, 'wrapped base64 PEM line leaked');
+  }
+
+  // F2: Database URL with comma in password is caught and scrubbed
+  const commaDbUrl = ['post', 'gres://', 'tester:sample,pass@db.invalid'].join('');
+  assert.equal(secretLookalike(commaDbUrl), 'a credentialed web address');
+  assert.equal(scrub(commaDbUrl).includes('sample,pass'), false);
+
+  // F3: Short HTTP Basic Authorization credentials (<12 chars, e.g. u:demo) are caught and scrubbed
+  const shortBasic = 'Authorization: Basic ' + Buffer.from('u:demo', 'utf8').toString('base64');
+  assert.equal(secretLookalike(shortBasic), 'an authorization header token');
+  assert.equal(scrub(shortBasic).includes(Buffer.from('u:demo', 'utf8').toString('base64')), false);
 });

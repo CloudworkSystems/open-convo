@@ -51,7 +51,7 @@ export class KeyUnavailable extends Error {}
 export class WrongReach extends Error {}
 
 const HIDDEN = '[hidden]';
-const MAX_DECODE_TOKEN_CHARS = 8192; // covers base64-encoded 4096-bit RSA PEM keys
+const MAX_DECODE_TOKEN_CHARS = 65_536; // covers full PR/comment text (LIMITS.textChars = 60,000)
 const MAX_DECODE_PASSES = 2;
 const ENCODED_CHUNK_CHARS = 128 * 1024;
 const ENCODED_SPLIT_SCAN = 10_000;
@@ -92,12 +92,21 @@ const LOOKALIKES = [
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g, 'a JSON Web Token'],
 ];
 
-// Inline credentials inside a URL authority (scheme://[user]:secret@host), bounded by RFC 3986
-// authority terminators and JSON/code punctuation so `:port` URLs beside emails never false-positive.
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"'`<>()[\]{},;\\]*):([^\s@/?#"'`<>()[\]{},;\\]+)@/gi;
+// Inline credentials inside a URL authority (scheme://[user]:secret@host). Permits RFC 3986
+// sub-delims (such as `,` and `;`) inside passwords while filtering `:port,email@` false positives.
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"'`<>()[\]{}\\]*):([^\s@/?#"'`<>()[\]{}\\]+)@/gi;
 
-// HTTP Authorization headers in plain, JSON-quoted, or JS-quoted forms.
-const AUTH_HEADER_CREDENTIALS = /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]{12,})/gi;
+// HTTP Authorization headers in plain, JSON-quoted, or JS-quoted forms (Basic >= 4 chars, Bearer/Token >= 8 chars).
+const AUTH_HEADER_CREDENTIALS =
+  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(?:(?:Basic)\s+|(?:Bearer|Token)\s+))((?<=Basic\s+)[A-Za-z0-9+/=-]{4,}|(?<=(?:Bearer|Token)\s+)[A-Za-z0-9._~+/=-]{8,})/gi;
+
+function isPortCommaFalsePositive(user, pass) {
+  return (
+    pass.includes(',') &&
+    (user.toLowerCase() === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user)) &&
+    /^\d{1,5},/.test(pass)
+  );
+}
 
 function matchRawLookalike(text) {
   for (const [pattern, name] of LOOKALIKES) {
@@ -108,9 +117,8 @@ function matchRawLookalike(text) {
     }
   }
   URL_CREDENTIALS.lastIndex = 0;
-  if (URL_CREDENTIALS.test(text)) {
-    URL_CREDENTIALS.lastIndex = 0;
-    return 'a credentialed web address';
+  for (const m of text.matchAll(URL_CREDENTIALS)) {
+    if (!isPortCommaFalsePositive(m[2], m[3])) return 'a credentialed web address';
   }
   AUTH_HEADER_CREDENTIALS.lastIndex = 0;
   if (AUTH_HEADER_CREDENTIALS.test(text)) {
@@ -197,11 +205,20 @@ function decodedContainsSecret(text, known, depth = 0) {
 function scrubEncodedChunk(chunk, known) {
   let s = chunk;
 
+  // 0. Multi-line MIME-wrapped Base64 blocks (e.g., 76-col `base64` CLI output of a PEM key):
+  //    reassemble wrapped lines so middle lines never survive after the header line is redacted.
+  s = s.replace(/(^|\r?\n)([A-Za-z0-9+/]{40,}(?:\r?\n[A-Za-z0-9+/]{4,}={0,2})+)(?=$|\r?\n)/g, (full, lead, block) => {
+    const joined = block.replace(/\r?\n/g, '');
+    if (joined.length > MAX_DECODE_TOKEN_CHARS) return full;
+    const dec = decodeBase64Safe(joined);
+    return dec && decodedContainsSecret(dec, known) ? `${lead}${HIDDEN}` : full;
+  });
+
   if (/%[0-9A-Fa-f]{2}/.test(s)) {
-    s = s.replace(/([^\s"'`<>]{6,8192})/g, (tok) => {
+    s = s.replace(/([^\s"'`<>]{6,65536})/g, (tok) => {
       if (!/%[0-9A-Fa-f]{2}/.test(tok)) return tok;
       let replacedAny = false;
-      const scrubbedSegments = tok.replace(/[^/?&#=]{6,8192}/g, (seg) => {
+      const scrubbedSegments = tok.replace(/[^/?&#=]{6,65536}/g, (seg) => {
         if (!/%[0-9A-Fa-f]{2}/.test(seg)) return seg;
         const dec = decodePercentSafe(seg);
         if (dec && decodedContainsSecret(dec, known)) {
@@ -216,18 +233,18 @@ function scrubEncodedChunk(chunk, known) {
     });
   }
 
-  // Whole standard Base64 segments (may contain '/' inside payload).
-  s = s.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])/g, (tok) => {
+  // Whole standard Base64 segments (may contain '/' inside payload, up to 65,536 chars).
+  s = s.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{24,65536}={0,2}(?![A-Za-z0-9+/=_-])/g, (tok) => {
     const dec = decodeBase64Safe(tok);
     return dec && decodedContainsSecret(dec, known) ? HIDDEN : tok;
   });
 
   // Path- or prefix-delimited Base64 / Base64url segments (linear on long hyphen runs).
-  s = s.replace(/(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{24,8192}={0,2}(?![A-Za-z0-9+=_-])/g, (tok) => {
+  s = s.replace(/(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{24,65536}={0,2}(?![A-Za-z0-9+=_-])/g, (tok) => {
     const dec = decodeBase64Safe(tok);
     if (dec && decodedContainsSecret(dec, known)) return HIDDEN;
     if (tok.includes('-')) {
-      return tok.replace(/[A-Za-z0-9+_]{24,8192}={0,2}/g, (part) => {
+      return tok.replace(/[A-Za-z0-9+_]{24,65536}={0,2}/g, (part) => {
         const pDec = decodeBase64Safe(part);
         return pDec && decodedContainsSecret(pDec, known) ? HIDDEN : part;
       });
@@ -236,7 +253,7 @@ function scrubEncodedChunk(chunk, known) {
   });
 
   // Hex-encoded segments (32+ hex chars, even length; ordinary git SHAs fail printable UTF-8 + secret shape).
-  s = s.replace(/(?<![A-Fa-f0-9])(?:[A-Fa-f0-9]{2}){16,4096}(?![A-Fa-f0-9])/g, (tok) => {
+  s = s.replace(/(?<![A-Fa-f0-9])(?:[A-Fa-f0-9]{2}){16,32768}(?![A-Fa-f0-9])/g, (tok) => {
     const dec = decodeHexSafe(tok);
     return dec && decodedContainsSecret(dec, known) ? HIDDEN : tok;
   });
@@ -319,7 +336,9 @@ export function scrub(text, secrets = []) {
   }
 
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
-  out = out.replace(URL_CREDENTIALS, `$1$2:${HIDDEN}@`);
+  out = out.replace(URL_CREDENTIALS, (full, scheme, user, pass) =>
+    isPortCommaFalsePositive(user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
+  );
   out = out.replace(AUTH_HEADER_CREDENTIALS, `$1${HIDDEN}`);
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();
