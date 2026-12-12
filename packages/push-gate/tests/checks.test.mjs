@@ -508,4 +508,11 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   const parenDbUrl = ['post', 'gres://', "tester:p(a)'ss@db.invalid"].join('');
   assert.equal(secretLookalike(parenDbUrl), 'a credentialed web address');
   assert.equal(scrub(parenDbUrl).includes("p(a)'ss"), false);
+
+  // Codex Round-3 regressions: sentence-final Basic credential + compact JS array / Markdown link with dotted hostname :port
+  const sentenceBasic = `${shortBasic}.`;
+  assert.equal(secretLookalike(sentenceBasic), 'an authorization header token');
+  assert.equal(scrub(sentenceBasic), 'Authorization: Basic [hidden].');
+  assert.equal(secretLookalike("['https" + "://preview.invalid:8443','agent@example.invalid']"), null);
+  assert.equal(secretLookalike('[preview](https' + '://preview.invalid:8443)@codex'), null);
 });

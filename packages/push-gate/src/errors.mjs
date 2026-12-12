@@ -103,23 +103,34 @@ const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"<>[\]{}\\]*):([^\s
 const AUTH_HEADER_CREDENTIALS =
   /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
 
-function isPortBoundaryFalsePositive(user, pass) {
-  const isLocalHostOrIp = user.toLowerCase() === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user);
-  return isLocalHostOrIp && /^\d{1,5}(?:[,)'`]|$)/.test(pass);
+function isPortBoundaryFalsePositive(scheme, user, pass) {
+  const s = scheme.toLowerCase();
+  if (s !== 'http://' && s !== 'https://') return false;
+  const isHostLike =
+    user.toLowerCase() === 'localhost' ||
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user) ||
+    /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(user);
+  return isHostLike && /^\d{1,5}(?:[)'`]|,[A-Za-z0-9._+-]|','|$)/.test(pass);
+}
+
+function splitTrailingSentencePunct(token) {
+  const clean = token.replace(/[.,;:!?]+$/, '');
+  return { clean, trail: token.slice(clean.length) };
 }
 
 function isRealAuthHeaderMatch(scheme, token) {
+  const { clean } = splitTrailingSentencePunct(token);
   if (scheme.toLowerCase() === 'basic') {
-    if (!/^[A-Za-z0-9+/=-]{4,}$/.test(token)) return false;
+    if (!/^[A-Za-z0-9+/=-]{4,}$/.test(clean)) return false;
     try {
-      const padded = token.length % 4 === 0 ? token : token + '='.repeat(4 - (token.length % 4));
+      const padded = clean.length % 4 === 0 ? clean : clean + '='.repeat(4 - (clean.length % 4));
       const decoded = Buffer.from(padded, 'base64').toString('utf8');
       return decoded.includes(':') && isMostlyPrintableUtf8(decoded);
     } catch {
       return false;
     }
   }
-  return token.length >= 12;
+  return clean.length >= 12;
 }
 
 function matchRawLookalike(text) {
@@ -132,7 +143,7 @@ function matchRawLookalike(text) {
   }
   URL_CREDENTIALS.lastIndex = 0;
   for (const m of text.matchAll(URL_CREDENTIALS)) {
-    if (!isPortBoundaryFalsePositive(m[2], m[3])) return 'a credentialed web address';
+    if (!isPortBoundaryFalsePositive(m[1], m[2], m[3])) return 'a credentialed web address';
   }
   AUTH_HEADER_CREDENTIALS.lastIndex = 0;
   for (const m of text.matchAll(AUTH_HEADER_CREDENTIALS)) {
@@ -350,11 +361,13 @@ export function scrub(text, secrets = []) {
 
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
   out = out.replace(URL_CREDENTIALS, (full, scheme, user, pass) =>
-    isPortBoundaryFalsePositive(user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
+    isPortBoundaryFalsePositive(scheme, user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
   );
-  out = out.replace(AUTH_HEADER_CREDENTIALS, (full, prefix, scheme, token) =>
-    isRealAuthHeaderMatch(scheme, token) ? `${prefix}${HIDDEN}` : full,
-  );
+  out = out.replace(AUTH_HEADER_CREDENTIALS, (full, prefix, scheme, token) => {
+    if (!isRealAuthHeaderMatch(scheme, token)) return full;
+    const { trail } = splitTrailingSentencePunct(token);
+    return `${prefix}${HIDDEN}${trail}`;
+  });
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();
 }
