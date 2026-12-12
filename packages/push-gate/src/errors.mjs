@@ -62,7 +62,7 @@ const ENCODED_SPLIT_SCAN = 10_000;
 // so tokens ending in `-` are never missed.
 const LOOKALIKES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\r)?\\n|\r?\n)(?:(?:\\\/|[A-Za-z0-9+/=]){4,}(?:(?:\.{2,3}|…)(?=$|\r?\n|(?:\\r)?\\n|["'\s])|(?=$|\r?\n|(?:\\r)?\\n|["']))|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\r)?\\n|\r?\n)(?:(?:\\\/|[A-Za-z0-9+/=]){4,}(?:(?:\.{2,3}|…|\\u2026)(?=$|\r?\n|(?:\\r)?\\n|["'\s])|(?=$|\r?\n|(?:\\r)?\\n|["']))|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, 'a GitHub token'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g, 'a GitHub token'],

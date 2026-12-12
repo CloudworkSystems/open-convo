@@ -611,4 +611,8 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
     key: `${['-----BEGIN ', 'PRIVATE KEY-----'].join('')}\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj...`,
   });
   assert.equal(scrub(jsonEllipsisPem).includes('MIIEvAIBADANBgkqhkiG9w0'), false);
+  const asciiEscapedEllipsisPem = JSON.stringify({
+    key: `${['-----BEGIN ', 'PRIVATE KEY-----'].join('')}\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj…`,
+  }).replace('…', '\\u2026');
+  assert.equal(scrub(asciiEscapedEllipsisPem).includes('MIIEvAIBADANBgkqhkiG9w0'), false);
 });
