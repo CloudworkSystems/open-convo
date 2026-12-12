@@ -98,19 +98,53 @@ const LOOKALIKES = [
 // false positives next to emails or @mentions.
 const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"<>[\]{}\\]*):([^\s@/?#"<>[\]{}\\]+)@/gi;
 
-// HTTP Authorization headers in plain, JSON-quoted, or JS-quoted forms.
+// HTTP Authorization headers in plain, JSON-quoted, JS-quoted, YAML list, array, or rawHeaders tuple forms.
 // Basic values are verified as base64 decoding to `user:pass` so prose like "Authorization: Basic auth" passes.
 const AUTH_HEADER_CREDENTIALS =
-  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
+  /(\b(?:Proxy-)?Authorization(?:['"]?\s*[:=]\s*(?:-\s+)?['"]?|['"]\s*,\s*['"])(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
 
-function isPortBoundaryFalsePositive(scheme, user, pass) {
-  const s = scheme.toLowerCase();
-  if (s !== 'http://' && s !== 'https://') return false;
-  const isHostLike =
+const AUTH_HEADER_ARRAY =
+  /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[)([^\]]{1,4096})(\])/gi;
+
+const AUTH_SCHEME_VALUE =
+  /(\b(Basic|Bearer|Token)\s+)([A-Za-z0-9._~+/=-]{4,})/gi;
+
+function isPortBoundaryFalsePositive(text, offset, fullLength, user, pass) {
+  const isLoopbackOrIp =
     user.toLowerCase() === 'localhost' ||
-    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user) ||
-    /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(user);
-  return isHostLike && /^\d{1,5}(?:[)'`]|,[A-Za-z0-9._+-]|','|$)/.test(pass);
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(user);
+  const isDottedHost =
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(user);
+  if (!isLoopbackOrIp && !isDottedHost) return false;
+
+  const portMatch = pass.match(/^(\d{1,5})(.*)$/);
+  if (!portMatch) return false;
+  const port = Number(portMatch[1]);
+  if (port < 1 || port > 65535) return false;
+  const rest = portMatch[2];
+  if (!rest) return false; // `scheme://user:12345@host` has no closing boundary before `@`
+
+  const before = offset > 0 ? text[offset - 1] : '';
+  const afterToken = text.slice(offset + fullLength).match(/^[^\s"'`<>]*/)?.[0] ?? '';
+
+  // Matched enclosing delimiter closed right after `:port` (works for http, https, postgres, redis, etc.).
+  if (before === '(') {
+    if (rest === ')' && !afterToken.includes(')')) return true;
+    if (/^\)[,;][A-Za-z0-9._+-]+$/.test(rest)) return true;
+  }
+  if (before === "'") {
+    if (rest === "'" && !afterToken.includes("'")) return true;
+    if (/^'[,;]'[A-Za-z0-9._+-]+$/.test(rest)) return true;
+  }
+  if (before === '`') {
+    if (rest === '`' && !afterToken.includes('`')) return true;
+    if (/^`[,;]`?[A-Za-z0-9._+-]+$/.test(rest)) return true;
+  }
+
+  // Unquoted CSV after loopback or IPv4 only (for example a local host:port followed by a comma and email).
+  if (isLoopbackOrIp && /^,[A-Za-z0-9._+-]+$/.test(rest)) return true;
+
+  return false;
 }
 
 function splitTrailingSentencePunct(token) {
@@ -143,11 +177,18 @@ function matchRawLookalike(text) {
   }
   URL_CREDENTIALS.lastIndex = 0;
   for (const m of text.matchAll(URL_CREDENTIALS)) {
-    if (!isPortBoundaryFalsePositive(m[1], m[2], m[3])) return 'a credentialed web address';
+    if (!isPortBoundaryFalsePositive(text, m.index, m[0].length, m[2], m[3])) return 'a credentialed web address';
   }
   AUTH_HEADER_CREDENTIALS.lastIndex = 0;
   for (const m of text.matchAll(AUTH_HEADER_CREDENTIALS)) {
     if (isRealAuthHeaderMatch(m[2], m[3])) return 'an authorization header token';
+  }
+  AUTH_HEADER_ARRAY.lastIndex = 0;
+  for (const m of text.matchAll(AUTH_HEADER_ARRAY)) {
+    AUTH_SCHEME_VALUE.lastIndex = 0;
+    for (const item of m[2].matchAll(AUTH_SCHEME_VALUE)) {
+      if (isRealAuthHeaderMatch(item[2], item[3])) return 'an authorization header token';
+    }
   }
   return null;
 }
@@ -360,13 +401,21 @@ export function scrub(text, secrets = []) {
   }
 
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
-  out = out.replace(URL_CREDENTIALS, (full, scheme, user, pass) =>
-    isPortBoundaryFalsePositive(scheme, user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
+  out = out.replace(URL_CREDENTIALS, (full, scheme, user, pass, offset, whole) =>
+    isPortBoundaryFalsePositive(whole, offset, full.length, user, pass) ? full : `${scheme}${user}:${HIDDEN}@`,
   );
   out = out.replace(AUTH_HEADER_CREDENTIALS, (full, prefix, scheme, token) => {
     if (!isRealAuthHeaderMatch(scheme, token)) return full;
     const { trail } = splitTrailingSentencePunct(token);
     return `${prefix}${HIDDEN}${trail}`;
+  });
+  out = out.replace(AUTH_HEADER_ARRAY, (full, open, inner, close) => {
+    const scrubbedInner = inner.replace(AUTH_SCHEME_VALUE, (itemFull, prefix, scheme, token) => {
+      if (!isRealAuthHeaderMatch(scheme, token)) return itemFull;
+      const { trail } = splitTrailingSentencePunct(token);
+      return `${prefix}${HIDDEN}${trail}`;
+    });
+    return `${open}${scrubbedInner}${close}`;
   });
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();

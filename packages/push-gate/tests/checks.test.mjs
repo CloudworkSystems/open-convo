@@ -515,4 +515,33 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   assert.equal(scrub(sentenceBasic), 'Authorization: Basic [hidden].');
   assert.equal(secretLookalike("['https" + "://preview.invalid:8443','agent@example.invalid']"), null);
   assert.equal(secretLookalike('[preview](https' + '://preview.invalid:8443)@codex'), null);
+
+  // Codex Round-4 regressions:
+  // F1: dotted username with numeric or punctuation password must never slip past port boundary filter
+  for (const dottedCred of [
+    ['https', '://fixture.user:12345@repo.invalid/project'].join(''),
+    ['https', '://fixture.user:12345)@repo.invalid/project'].join(''),
+    ['(https', '://fixture.user:12345)@repo.invalid/project)'].join(''),
+    ['https', '://fixture.user:12345,foo@repo.invalid/project'].join(''),
+    ['https', "://fixture.user:12345'foo@repo.invalid/project"].join(''),
+  ]) {
+    assert.equal(secretLookalike(dottedCred), 'a credentialed web address', `dotted login missed: ${dottedCred}`);
+    assert.equal(scrub(dottedCred).includes('12345'), false, `dotted login leaked in scrub: ${dottedCred}`);
+  }
+  // F2: JSON-array and rawHeaders-tuple Authorization headers are caught and scrubbed (while prose array passes)
+  const basicFixture = Buffer.from('fixture:sample', 'utf8').toString('base64');
+  const bearerFixture = ['tok_', 'AbCdEfGhIjKlMnOpQrSt'].join('');
+  for (const headerPayload of [
+    JSON.stringify({ Authorization: [`Basic ${basicFixture}`] }),
+    JSON.stringify({ Authorization: ['Negotiate', `Basic ${basicFixture}`, `Bearer ${bearerFixture}`] }),
+    JSON.stringify(['Authorization', `Basic ${basicFixture}`]),
+  ]) {
+    assert.equal(secretLookalike(headerPayload), 'an authorization header token', `header array missed: ${headerPayload}`);
+    assert.equal(scrub(headerPayload).includes(basicFixture), false);
+    assert.equal(scrub(headerPayload).includes(bearerFixture), false);
+  }
+  assert.equal(secretLookalike(JSON.stringify({ Authorization: ['Basic auth'] })), null);
+  // F3: harmless local database Markdown links and compact JS arrays pass cleanly
+  assert.equal(secretLookalike('[local database](post' + 'gres://localhost:5432)@codex'), null);
+  assert.equal(secretLookalike("['post" + "gres://localhost:5432','agent@example.invalid']"), null);
 });
