@@ -62,7 +62,7 @@ const ENCODED_SPLIT_SCAN = 10_000;
 // so tokens ending in `-` are never missed.
 const LOOKALIKES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\r)?\\n|\r?\n)(?:(?:\\\/|[A-Za-z0-9+/=]){4,}(?=$|\r?\n|(?:\\r)?\\n|["'])|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?:\\r)?\\n|\r?\n)(?:(?:\\\/|[A-Za-z0-9+/=]){4,}(?:(?:\.{2,3}|…)(?=$|\r?\n|(?:\\r)?\\n|["'\s])|(?=$|\r?\n|(?:\\r)?\\n|["']))|[A-Za-z-]+:[ \t]*[^\r\n"\\]*))+/g, 'a private key'],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, 'a GitHub token'],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g, 'a GitHub token'],
@@ -108,11 +108,58 @@ const AUTH_HEADER_CREDENTIALS =
 const AUTH_HEADER_ARRAY_OPEN =
   /\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*\[/gi;
 
-const AUTH_HEADER_YAML_LIST =
-  /\b(?:Proxy-)?Authorization['"]?\s*:[ \t]*(?:(?:\r?\n[ \t]*#[^\r\n]*)*\r?\n[ \t]*-[ \t]+[^\r\n]+)+/gi;
+const AUTH_HEADER_YAML_KEY =
+  /\b(?:Proxy-)?Authorization['"]?\s*:[ \t]*(?:#[^\r\n]*)?(?=\r?\n)/gi;
 
 const AUTH_SCHEME_VALUE =
   /(\b(Basic|Bearer|Token)\s+)((?:\\\/|[A-Za-z0-9._~+/=-]){4,})/gi;
+
+function findYamlListEnd(text, afterKeyIdx) {
+  let pos = afterKeyIdx;
+  let lastItemEnd = -1;
+  while (pos < text.length) {
+    if (text[pos] === '\r' && text[pos + 1] === '\n') pos += 2;
+    else if (text[pos] === '\n') pos += 1;
+    else break;
+    let lineEnd = text.indexOf('\n', pos);
+    if (lineEnd === -1) lineEnd = text.length;
+    const rawLine = lineEnd > pos && text[lineEnd - 1] === '\r' ? text.slice(pos, lineEnd - 1) : text.slice(pos, lineEnd);
+    if (/^[ \t]*(?:#.*)?$/.test(rawLine)) {
+      pos = lineEnd;
+      continue;
+    }
+    if (/^[ \t]*-[ \t]+/.test(rawLine)) {
+      lastItemEnd = lineEnd;
+      pos = lineEnd;
+      continue;
+    }
+    break;
+  }
+  return lastItemEnd;
+}
+
+function scrubAuthHeaderYamlLists(text) {
+  AUTH_HEADER_YAML_KEY.lastIndex = 0;
+  let out = '';
+  let cursor = 0;
+  let match;
+  while ((match = AUTH_HEADER_YAML_KEY.exec(text)) !== null) {
+    const afterKeyIdx = match.index + match[0].length;
+    if (afterKeyIdx < cursor) continue;
+    const listEnd = findYamlListEnd(text, afterKeyIdx);
+    if (listEnd === -1) continue;
+    const block = text.slice(afterKeyIdx, listEnd);
+    const scrubbedBlock = block.replace(AUTH_SCHEME_VALUE, (itemFull, prefix, scheme, token) => {
+      if (!isRealAuthHeaderMatch(scheme, token)) return itemFull;
+      const { trail } = splitTrailingSentencePunct(token);
+      return `${prefix}${HIDDEN}${trail}`;
+    });
+    out += text.slice(cursor, afterKeyIdx) + scrubbedBlock;
+    cursor = listEnd;
+    AUTH_HEADER_YAML_KEY.lastIndex = listEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 function findArrayEnd(text, openIdx) {
   let depth = 1;
@@ -250,12 +297,18 @@ function matchRawLookalike(text) {
     }
     AUTH_HEADER_ARRAY_OPEN.lastIndex = closeIdx;
   }
-  AUTH_HEADER_YAML_LIST.lastIndex = 0;
-  for (const m of text.matchAll(AUTH_HEADER_YAML_LIST)) {
+  AUTH_HEADER_YAML_KEY.lastIndex = 0;
+  let yamlMatch;
+  while ((yamlMatch = AUTH_HEADER_YAML_KEY.exec(text)) !== null) {
+    const afterKeyIdx = yamlMatch.index + yamlMatch[0].length;
+    const listEnd = findYamlListEnd(text, afterKeyIdx);
+    if (listEnd === -1) continue;
+    const block = text.slice(afterKeyIdx, listEnd);
     AUTH_SCHEME_VALUE.lastIndex = 0;
-    for (const item of m[0].matchAll(AUTH_SCHEME_VALUE)) {
+    for (const item of block.matchAll(AUTH_SCHEME_VALUE)) {
       if (isRealAuthHeaderMatch(item[2], item[3])) return 'an authorization header token';
     }
+    AUTH_HEADER_YAML_KEY.lastIndex = listEnd;
   }
   return null;
 }
@@ -478,13 +531,7 @@ export function scrub(text, secrets = []) {
     return `${prefix}${HIDDEN}${trail}`;
   });
   out = scrubAuthHeaderArrays(out);
-  out = out.replace(AUTH_HEADER_YAML_LIST, (block) =>
-    block.replace(AUTH_SCHEME_VALUE, (itemFull, prefix, scheme, token) => {
-      if (!isRealAuthHeaderMatch(scheme, token)) return itemFull;
-      const { trail } = splitTrailingSentencePunct(token);
-      return `${prefix}${HIDDEN}${trail}`;
-    }),
-  );
+  out = scrubAuthHeaderYamlLists(out);
   for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
   out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();

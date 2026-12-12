@@ -597,4 +597,18 @@ test('expanded secret shapes and encoded secrets (base64, hex, percent) are refu
   });
   assert.equal(secretLookalike(truncJsonPem), 'a private key');
   assert.equal(scrub(truncJsonPem).includes('MIIEvAIBADANBgkqhkiG9w0'), false);
+
+  // Codex Round-8 regressions:
+  // 1. YAML Authorization list with inline comment and blank line between entries catches and scrubs later entry
+  const yamlBlankCommentList = `Authorization: # redacted list\n  - "[redacted]"\n\n  - Bearer ${bearerFixture}\n`;
+  assert.equal(secretLookalike(yamlBlankCommentList), 'an authorization header token');
+  assert.equal(scrub(yamlBlankCommentList).includes(bearerFixture), false);
+  // 2. Truncation ellipsis (`...` / `…`) on plain and JSON-escaped PEM lines still scrubs key material
+  const plainEllipsisPem = `${['-----BEGIN ', 'PRIVATE KEY-----'].join('')}\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj...\nordinary prose`;
+  assert.equal(scrub(plainEllipsisPem).includes('MIIEvAIBADANBgkqhkiG9w0'), false);
+  assert.equal(scrub(plainEllipsisPem).includes('ordinary prose'), true);
+  const jsonEllipsisPem = JSON.stringify({
+    key: `${['-----BEGIN ', 'PRIVATE KEY-----'].join('')}\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj...`,
+  });
+  assert.equal(scrub(jsonEllipsisPem).includes('MIIEvAIBADANBgkqhkiG9w0'), false);
 });
