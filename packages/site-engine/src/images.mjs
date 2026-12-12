@@ -334,6 +334,68 @@ export async function prepareImage(factsDir, image, index) {
   };
 }
 
+export function checkCleanImageBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_IMAGE_BYTES) {
+    return { ok: false, reason: "Image is empty or exceeds size limit." };
+  }
+  const kind = detect(buf);
+  if (kind === "avif") return { ok: false, reason: "AVIF images are not allowed." };
+  if (!kind) return { ok: false, reason: "Image format is not allowed." };
+  try {
+    if (kind === "jpeg") {
+      const stripped = stripJpeg(buf);
+      if (!stripped.equals(buf)) {
+        return { ok: false, reason: "JPEG contains unstripped metadata or trailing data." };
+      }
+      return { ok: true, kind };
+    }
+    if (kind === "png") {
+      const stripped = stripPng(buf);
+      if (!stripped.equals(buf)) {
+        return { ok: false, reason: "PNG contains unstripped metadata, text chunks, or trailing data." };
+      }
+      return { ok: true, kind };
+    }
+    // WebP: verify structure and ensure no EXIF/XMP/ICCP chunks or VP8X metadata flags remain.
+    if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WEBP") {
+      return { ok: false, reason: "WebP header is invalid." };
+    }
+    let offset = 12;
+    let sawImage = false;
+    while (offset < buf.length) {
+      if (offset + 8 > buf.length) return { ok: false, reason: "WebP file is truncated." };
+      const tag = buf.toString("ascii", offset, offset + 4);
+      const size = buf.readUInt32LE(offset + 4);
+      const dataStart = offset + 8;
+      const dataEnd = dataStart + size;
+      if (size > MAX_IMAGE_BYTES || dataEnd > buf.length) {
+        return { ok: false, reason: "WebP chunk is invalid." };
+      }
+      const pad = size % 2 === 1 ? 1 : 0;
+      if (tag === "VP8 " || tag === "VP8L" || tag === "ANMF") sawImage = true;
+      if (tag === "EXIF" || tag === "XMP " || tag === "ICCP") {
+        return { ok: false, reason: `WebP contains unstripped ${tag.trim()} metadata chunk.` };
+      }
+      if (!WEBP_KEEP.has(tag)) {
+        return { ok: false, reason: `WebP contains disallowed chunk ${tag}.` };
+      }
+      if (tag === "VP8X") {
+        if (size < 10) return { ok: false, reason: "WebP VP8X chunk is truncated." };
+        if ((buf[dataStart] & (0x04 | 0x08 | 0x20)) !== 0) {
+          return { ok: false, reason: "WebP VP8X still has metadata flags set." };
+        }
+      }
+      offset = dataEnd + pad;
+    }
+    if (!sawImage || offset !== buf.length) {
+      return { ok: false, reason: "WebP image structure is invalid." };
+    }
+    return { ok: true, kind };
+  } catch {
+    return { ok: false, reason: `Could not verify ${kind.toUpperCase()} image structure.` };
+  }
+}
+
 export async function prepareImages(factsDir, images = []) {
   const prepared = [];
   for (let index = 0; index < images.length; index += 1) {

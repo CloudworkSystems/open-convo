@@ -64,3 +64,23 @@ hours, location, contact, social links, then colors and the site address.
 Contact lines are "Phone", "Email", and "Booking link". A social link is
 shown as its label and address, and a label change reads "Label of <address>".
 The diff does not publish, host, take payment, or call a model.
+
+## Pre-publish QA
+
+```bash
+node packages/site-engine/src/qa.mjs --facts <facts.json> --out <folder> [--design <design.md>] [--json]
+```
+
+Audits a built site folder offline across five scored dimensions (`/20`,
+`P0–P3`): `privacyExport`, `accessibility`, `themingTokens`,
+`responsiveMotion`, and `craftFloor`. Exits `0` when there are no `P0` or `P1`
+findings and `1` otherwise. Read-only: never modifies `--out`, makes no network
+calls, and calls no model.
+
+## Attribution
+
+The `design.md` presentation vocabulary (`schema/design.schema.json`) and
+five-dimension QA/craft-floor scoring structure (`src/qa.mjs`) are clean-room
+adaptations inspired by `github.com/pbakaus/impeccable` (commit
+`2c8eadfe116fd49e53ac8bc7e0b90495758335e5`, Apache-2.0). All code and schemas in
+this package were written fresh with zero upstream files copied.

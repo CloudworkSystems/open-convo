@@ -1,5 +1,5 @@
 {
-  "$comment": "Closed presentation-only schema for Site Engine design.md frontmatter. Rejects unknown fields at every level and accepts no raw CSS, HTML, or URLs. This file is never copied into a built site.",
+  "$comment": "Closed presentation-only schema for Site Engine design.md frontmatter (vocabulary adapted from github.com/pbakaus/impeccable commit 2c8eadfe116fd49e53ac8bc7e0b90495758335e5, Apache-2.0; written fresh with zero upstream code copied). Rejects unknown fields at every level and accepts no raw CSS, HTML, or URLs. This file is never copied into a built site.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion"],
