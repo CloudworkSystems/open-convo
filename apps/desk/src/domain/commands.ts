@@ -4,6 +4,12 @@ import { defaultSessionTitle } from './session-naming';
 import { sameParticipantIdentity, validParticipantIdentity } from './participant-choices';
 import { isMemoryCommand, mutateMemory } from './memory';
 import { isMessageMarkCommand, MESSAGE_REACTIONS, mutateMessageMark, quickReactionFor } from './message-marks';
+import {
+  fitsWorkspaceByteBudget,
+  isSyntacticIndexCommand,
+  mutateSyntacticIndex,
+  SI_WORKSPACE_SIZE_REFUSAL_MESSAGE,
+} from './syntactic-index';
 import { createSideChat, linkedSessionIds, messageSessionId } from './side-chat';
 import { reactionSharingOn, stopReactionSharing, syncReactionsNote } from './shared-reactions';
 import type { Activity, DeskCommand, DeskState, DomainOptions, Goal, Session } from './types';
@@ -36,6 +42,10 @@ function logicalCommandTime(state: DeskState, wallTime: string): string {
   }
   for (const value of state.memories ?? []) latest = Math.max(latest, Date.parse(value.createdAt), Date.parse(value.updatedAt));
   for (const value of state.messageMarks ?? []) latest = Math.max(latest, Date.parse(value.updatedAt));
+  for (const value of state.syntacticIndex?.entries ?? []) {
+    if (value.updatedAt) latest = Math.max(latest, Date.parse(value.updatedAt));
+  }
+  for (const value of state.syntacticIndex?.log ?? []) latest = Math.max(latest, Date.parse(value.at));
   // Revisions order writes; timestamps must remain valid even when the device clock moves back.
   return new Date(latest).toISOString();
 }
@@ -81,6 +91,16 @@ export function applyCommand(state: DeskState, command: DeskCommand, options: Do
       }
     } catch (error) {
       throw new DomainError(error instanceof Error ? error.message : 'The mark could not be saved.');
+    }
+  } else if (isSyntacticIndexCommand(command)) {
+    try {
+      const result = mutateSyntacticIndex(next, command, now, id);
+      if (!result.changed) return state;
+      if (result.summary) event('noted', result.summary, null);
+    } catch (error) {
+      throw new DomainError(
+        error instanceof Error ? error.message : 'The Syntactic Index change could not be applied.',
+      );
     }
   } else switch (command.type) {
     case 'create-goal': {
@@ -385,6 +405,9 @@ export function applyCommand(state: DeskState, command: DeskCommand, options: Do
   if (!isViewCommand(command)) {
     next.revision = state.revision + 1;
     next.updatedAt = now;
+    if (isSyntacticIndexCommand(command) && !fitsWorkspaceByteBudget(next)) {
+      throw new DomainError(SI_WORKSPACE_SIZE_REFUSAL_MESSAGE);
+    }
   }
   return next;
 }

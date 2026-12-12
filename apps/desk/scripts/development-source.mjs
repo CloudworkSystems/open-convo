@@ -22,12 +22,13 @@ export const DEVELOPMENT_SOURCE_FILES = Object.freeze([
   'src/features/AvatarCrop.tsx', 'src/features/avatar-crop.ts', 'src/features/user-options.css',
   'src/content/nexus-primitives.ts', 'src/features/NexusPrimitives.tsx', 'src/features/nexus-primitives.css',
   'src/domain/commands.ts', 'src/domain/demo.ts', 'src/domain/validation.ts', 'src/domain/session-naming.ts',
-  'src/domain/history-reader.ts', 'src/domain/memory.ts', 'src/domain/message-marks.ts', 'src/domain/reply-quote.ts', 'src/domain/side-chat.ts',
+  'src/domain/history-reader.ts', 'src/domain/memory.ts', 'src/domain/message-marks.ts', 'src/domain/reply-quote.ts', 'src/domain/side-chat.ts', 'src/domain/syntactic-index.ts',
   'src/features/MessageActions.tsx', 'src/features/EmojiPicker.tsx', 'src/features/message-actions.css', 'src/content/emoji.json', 'src/domain/shared-reactions.ts', 'src/content/emoji-LICENSE', 'src/content/EMOJI-SOURCE.md',
   'src/features/Conversation.tsx', 'src/features/DeskFoundation.tsx',
   'src/features/GoalPanel.tsx', 'src/features/Modules.tsx',
   'src/features/HistoryReader.tsx', 'src/features/history-reader.css',
   'src/features/MemoryPage.tsx', 'src/features/memory.css',
+  'src/features/SyntacticIndexPage.tsx', 'src/features/syntactic-index.css',
   'src/features/domain-note.css', 'src/features/composer.css', 'src/features/workspace-layout.css',
   'src/features/RoadmapBoard.tsx', 'src/features/roadmap.css',
   'src/features/Navigation.tsx', 'src/features/UserOptions.tsx', 'src/features/NexusViews.tsx', 'src/features/ReactFlowCanvas.tsx', 'src/features/react-flow-canvas.css',
@@ -50,25 +51,32 @@ export const DEVELOPMENT_SOURCE_FILES = Object.freeze([
 
 const permitted = new Set(DEVELOPMENT_SOURCE_FILES);
 
+/** Exact single reviewed workspace package files imported directly by apps/desk. */
+export const DEVELOPMENT_PACKAGE_SOURCE_FILES = Object.freeze([
+  'packages/syntactic-index/src/index.mjs',
+]);
+
+const permittedPackageFiles = new Set(DEVELOPMENT_PACKAGE_SOURCE_FILES);
+
 function directory(path, label) {
   const stat = lstatSync(path);
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`${label} must be a directory, not a symlink.`);
   return realpathSync(path);
 }
 
-function checkedPath(root, relativePath) {
+function checkedPath(root, relativePath, allowlist = permitted) {
   if (typeof relativePath !== 'string' || !relativePath || isAbsolute(relativePath)
     || /[\\:\0]/.test(relativePath) || relativePath.split('/').some((part) => !part || part === '.' || part === '..')) {
     throw new Error('Source path must stay inside the explicitly permitted source tree.');
   }
-  if (!permitted.has(relativePath)) throw new Error(`Source file is not on the fixed allowlist: ${relativePath}`);
+  if (!allowlist.has(relativePath)) throw new Error(`Source file is not on the fixed allowlist: ${relativePath}`);
   const path = resolve(root, relativePath);
   if (!path.startsWith(`${root}${sep}`)) throw new Error('Source path escapes its source tree.');
   return path;
 }
 
-function sourceFile(root, relativePath) {
-  const path = checkedPath(root, relativePath);
+function sourceFile(root, relativePath, allowlist = permitted) {
+  const path = checkedPath(root, relativePath, allowlist);
   const parts = relativePath.split('/');
   for (let index = 1; index < parts.length; index += 1) {
     directory(join(root, ...parts.slice(0, index)), `Source parent for ${relativePath}`);
@@ -79,15 +87,14 @@ function sourceFile(root, relativePath) {
   return path;
 }
 
-/** Copy only enumerated regular source files. Unknown files are never inspected. */
-export function copyAllowedSourceFiles(sourceRoot, destinationRoot, relativePaths = DEVELOPMENT_SOURCE_FILES) {
+function copyAllowlistedFiles(sourceRoot, destinationRoot, relativePaths, allowlist) {
   const source = directory(resolve(sourceRoot), 'Source root');
   const destination = directory(resolve(destinationRoot), 'Destination root');
   if (new Set(relativePaths).size !== relativePaths.length) throw new Error('Source manifest contains duplicate paths.');
   // Validate the complete input before opening any source contents.
-  const paths = relativePaths.map((path) => ({ name: path, source: sourceFile(source, path) }));
+  const paths = relativePaths.map((path) => ({ name: path, source: sourceFile(source, path, allowlist) }));
   for (const path of paths) {
-    const target = checkedPath(destination, path.name);
+    const target = checkedPath(destination, path.name, allowlist);
     const parts = path.name.split('/');
     for (let index = 1; index < parts.length; index += 1) {
       const parent = join(destination, ...parts.slice(0, index));
@@ -106,4 +113,14 @@ export function copyAllowedSourceFiles(sourceRoot, destinationRoot, relativePath
     }
   }
   return paths.map((path) => path.name);
+}
+
+/** Copy only enumerated regular source files. Unknown files are never inspected. */
+export function copyAllowedSourceFiles(sourceRoot, destinationRoot, relativePaths = DEVELOPMENT_SOURCE_FILES) {
+  return copyAllowlistedFiles(sourceRoot, destinationRoot, relativePaths, permitted);
+}
+
+/** Copy only explicitly allowlisted workspace package files required by Desk imports. */
+export function copyAllowedPackageSourceFiles(repoRoot, destinationRepoRoot, relativePaths = DEVELOPMENT_PACKAGE_SOURCE_FILES) {
+  return copyAllowlistedFiles(repoRoot, destinationRepoRoot, relativePaths, permittedPackageFiles);
 }

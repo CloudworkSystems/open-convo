@@ -118,8 +118,10 @@ function clone(value) {
   return structuredClone(value);
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 function utf8Bytes(str) {
-  return Buffer.byteLength(str, 'utf8');
+  return UTF8_ENCODER.encode(str).byteLength;
 }
 
 function compareCodeUnits(a, b) {
@@ -133,6 +135,10 @@ export function normalizeTerm(term) {
 
 function normalizeWhitespace(text) {
   return text.trim().replace(/\s+/g, ' ');
+}
+
+export function hasControlCharacters(text) {
+  return typeof text === 'string' && CONTROL_CHAR_RE.test(text);
 }
 
 export function containsSecret(text) {
@@ -160,6 +166,7 @@ function validateTerm(rawTerm, label = 'Term') {
     refuse(`${label} exceeds the ${MAX_TERM_CHARS}-character limit.`, 'invalid-input');
   }
   assertNoSecret(clean);
+  assertNoSecret(normalizeTerm(clean));
   return clean;
 }
 

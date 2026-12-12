@@ -5,11 +5,17 @@ import { defaultLocalChoice } from '../domain/local-participant';
 import { sameParticipantIdentity } from '../domain/participant-choices';
 import { applyCommand, isViewCommand } from '../domain/commands';
 import { createDemoState } from '../domain/demo';
-import type { DeskCommand, DeskState } from '../domain/types';
+import type { DeskCommand, DeskState, SyntacticIndexCommand } from '../domain/types';
 import { DeskFoundation } from '../features/DeskFoundation';
 import { MessageActionsContext } from '../features/MessageActions';
+import type { SyntacticIndexCommandResult } from '../features/SyntacticIndexPage';
 import { draftWithReplyQuote } from '../domain/reply-quote';
 import { reactionSharingOn, reactionsNoteEdited, splitReactionsNote } from '../domain/shared-reactions';
+import {
+  SI_SAVE_BLOCKED_MESSAGE,
+  SI_WORKSPACE_SIZE_REFUSAL_MESSAGE,
+  type SyntacticIndexState,
+} from '../domain/syntactic-index';
 import { parsePreviewBuild, retireAnnotationDiagnostics, watchPreviewUpdates } from './preview-updates';
 import type { PreviewUpdateNotice } from './preview-updates';
 import { useConversationRuns, type WorkspaceAttemptResult } from './use-conversation-runs';
@@ -62,6 +68,27 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
   const stateRef = useRef(state);
   const savedRevision = useRef<number | null>(null);
   const savedState = useRef<DeskState | null>(null);
+  const [confirmedSyntacticIndex, setConfirmedSyntacticIndex] = useState<SyntacticIndexState | undefined>(undefined);
+  // Track Activity IDs added by unconfirmed Syntactic Index mutations by workspace revision (F2).
+  // Hidden from Activity until storage confirms that revision (initial save, Retry, or Reconcile).
+  const [pendingSiActivityByRev, setPendingSiActivityByRev] = useState<ReadonlyMap<number, readonly string[]>>(
+    () => new Map(),
+  );
+  const pendingSiMutation = useRef<Promise<SyntacticIndexCommandResult> | null>(null);
+  const [siMutationPending, setSiMutationPending] = useState(false);
+
+  function confirmSiActivityUpTo(confirmedRev: number) {
+    setPendingSiActivityByRev((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map<number, readonly string[]>();
+      for (const [rev, ids] of prev) {
+        if (rev <= confirmedRev) changed = true;
+        else next.set(rev, ids);
+      }
+      return changed ? next : prev;
+    });
+  }
   const writeProblem = useRef<Problem | null>(null);
   // A dictation save that has not landed: `sent` means the host may already have its commit.
   // Dictated words held only in this page (unplaced or unsaved) count as unsaved work.
@@ -109,6 +136,8 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
         if (unresolvedDelivery.current?.options.dictationDeliveryId === options?.dictationDeliveryId) unresolvedDelivery.current = null;
         savedRevision.current = result.state.revision;
         savedState.current = result.state;
+        setConfirmedSyntacticIndex(result.state.syntacticIndex);
+        confirmSiActivityUpTo(result.state.revision);
         notifyRunSave.current(result.state);
         if (stateRef.current?.revision === result.state.revision && pending.current === 1) {
           setSaveStatus({ kind: 'saved', message: savedMessage });
@@ -163,6 +192,100 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
     } catch (error) {
       refuse(error instanceof Error ? error.message : 'The change could not be applied.');
     }
+  }
+
+  function dispatchSyntacticIndexDraft(
+    command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>,
+  ): SyntacticIndexCommandResult {
+    const current = stateRef.current;
+    if (!current || !isCurrent()) return { ok: false, error: 'The workspace connection is closed.' };
+    if (writeProblem.current) return { ok: false, error: SI_SAVE_BLOCKED_MESSAGE };
+    try {
+      const next = applyCommand(current, command, runtime.createId ? { id: runtime.createId } : undefined);
+      if (next === current) return { ok: true };
+      if (next.schemaVersion === 2 && !runs.canSaveEdits(next)) {
+        return { ok: false, error: SI_WORKSPACE_SIZE_REFUSAL_MESSAGE };
+      }
+      stateRef.current = next;
+      setState(next);
+      setCommandError('');
+      setViewWarning(tabView.save(next));
+      save(next);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'The Syntactic Index draft could not be saved.' };
+    }
+  }
+
+  async function dispatchSyntacticIndexMutate(
+    command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>,
+  ): Promise<SyntacticIndexCommandResult> {
+    const current = stateRef.current;
+    if (!current || !isCurrent()) return { ok: false, error: 'The workspace connection is closed.' };
+    if (writeProblem.current) return { ok: false, error: SI_SAVE_BLOCKED_MESSAGE };
+    let next: DeskState;
+    try {
+      next = applyCommand(current, command, runtime.createId ? { id: runtime.createId } : undefined);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'The Syntactic Index change could not be applied.' };
+    }
+    if (next === current) {
+      // F12: if a prior sample load, glossary write, or Retry/Reconcile is still awaiting
+      // storage confirmation, wait for its real outcome rather than returning success early.
+      if (pendingSiMutation.current) return pendingSiMutation.current;
+      if (retrying.current || pending.current > 0) {
+        await tail.current;
+        if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.', queued: true };
+        const latestProblem = writeProblem.current as Problem | null;
+        if (latestProblem || savedRevision.current !== current.revision) {
+          return {
+            ok: false,
+            error: latestProblem?.message ?? 'The Syntactic Index change has not been confirmed by storage yet.',
+            queued: true,
+          };
+        }
+      }
+      return { ok: true };
+    }
+    if (next.schemaVersion === 2 && !runs.canSaveEdits(next)) {
+      return { ok: false, error: SI_WORKSPACE_SIZE_REFUSAL_MESSAGE };
+    }
+    // Advance shared stateRef immediately so revisions stay strictly monotonic for
+    // intervening edits/navigation and Retry/Reconcile, while the Syntactic Index view
+    // and Activity panel wait for storage confirmation before displaying saved feedback (F2).
+    const addedActivityIds = next.activity
+      .slice(current.activity.length)
+      .map((item) => item.id);
+    if (addedActivityIds.length > 0) {
+      setPendingSiActivityByRev((prev) => {
+        const updated = new Map(prev);
+        updated.set(next.revision, addedActivityIds);
+        return updated;
+      });
+    }
+    stateRef.current = next;
+    setState(next);
+    setCommandError('');
+    setViewWarning(tabView.save(next));
+    setSiMutationPending(true);
+    let pendingPromise: Promise<SyntacticIndexCommandResult> | null = null;
+    pendingPromise = (async () => {
+      try {
+        const attempt = await save(next);
+        if (!isCurrent()) return { ok: false, error: 'The workspace connection closed before save confirmation.', queued: true };
+        if (attempt.kind !== 'saved') {
+          return { ok: false, error: attempt.error, queued: true };
+        }
+        return { ok: true };
+      } finally {
+        if (pendingSiMutation.current === pendingPromise) {
+          pendingSiMutation.current = null;
+          if (isCurrent()) setSiMutationPending(false);
+        }
+      }
+    })();
+    pendingSiMutation.current = pendingPromise;
+    return pendingPromise;
   }
 
   const runs = useConversationRuns({ runtime, state, current: () => stateRef.current, saved: () => savedState.current,
@@ -269,6 +392,8 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
         stateRef.current = view.state;
         savedState.current = loaded.kind === 'ready' ? loaded.state : null;
         savedRevision.current = loaded.kind === 'ready' ? loaded.state.revision : null;
+        setConfirmedSyntacticIndex(loaded.kind === 'ready' ? loaded.state.syntacticIndex : undefined);
+        setPendingSiActivityByRev(new Map());
         setState(view.state);
         setViewWarning(view.warning);
         setSaveStatus(loaded.kind === 'ready'
@@ -429,6 +554,8 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
       }
       savedRevision.current = result.state.revision;
       savedState.current = result.state;
+      setConfirmedSyntacticIndex(result.state.syntacticIndex);
+      confirmSiActivityUpTo(result.state.revision);
       const visible = stateRef.current;
       if (!visible || visible.revision < result.state.revision) {
         setWriteProblem({ kind: 'conflict', message: 'The native result does not match this visit. Keep the attempted work while resolving the difference.' });
@@ -601,6 +728,16 @@ function DeskApplication({ runtime }: { runtime: DeskRuntime }) {
           onGoalDraftChange={(goalId, field, value) => dispatch({ type: 'set-goal-draft', goalId, field, value })}
           onWorkCreate={(goalId, title) => dispatch({ type: 'add-work', goalId, title, roadmapColumn: 'suggested' })}
           onMemoryCommand={(command) => dispatch(command)}
+          confirmedSyntacticIndex={confirmedSyntacticIndex}
+          hiddenActivityIds={
+            pendingSiActivityByRev.size > 0
+              ? new Set(Array.from(pendingSiActivityByRev.values()).flat())
+              : undefined
+          }
+          siMutationPending={siMutationPending || retryPending}
+          siSaveBlockedReason={problem ? SI_SAVE_BLOCKED_MESSAGE : undefined}
+          onSyntacticIndexDraft={dispatchSyntacticIndexDraft}
+          onSyntacticIndexMutate={dispatchSyntacticIndexMutate}
           onThemeChange={(theme) => dispatch({ type: 'set-theme', theme })}
           onNexusViewChange={(view) => dispatch({ type: 'set-nexus-view', view })}
         />
