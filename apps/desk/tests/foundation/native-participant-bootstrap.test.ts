@@ -318,3 +318,22 @@ for (const state of ['locked', 'revoked'] as const) {
     assert.deepEqual(h.sent.map(request => request.operation), ['host.capabilities', 'participant.availability']);
   });
 }
+
+test('rooms-enabled test host capabilities are accepted in exact order and rejected when partial or reordered (F15)', async () => {
+  const roomOps = ['rooms.list', 'rooms.get', 'rooms.say', 'rooms.stop', 'rooms.delivery.retry', 'rooms.manageOpen'];
+  const validWithParticipants = host([...fullOperations, ...roomOps]);
+  const ready = await initializeNativeProof(validWithParticipants.environment, { requestId: nextIds(), timeoutMs: 100 });
+  assert.equal(ready.kind, 'ready');
+
+  const validStandardRooms = host([...fullOperations.slice(0, 7), ...roomOps]);
+  const readyStandard = await initializeNativeProof(validStandardRooms.environment, { requestId: nextIds(), timeoutMs: 100 });
+  assert.equal(readyStandard.kind, 'ready');
+
+  const partialRooms = host([...fullOperations, ...roomOps.slice(0, 3)]);
+  const rejectedPartial = await initializeNativeProof(partialRooms.environment, { requestId: nextIds(), timeoutMs: 100 });
+  assert.equal(rejectedPartial.kind, 'unavailable');
+
+  const reorderedRooms = host([...fullOperations, ...[...roomOps].reverse()]);
+  const rejectedReordered = await initializeNativeProof(reorderedRooms.environment, { requestId: nextIds(), timeoutMs: 100 });
+  assert.equal(rejectedReordered.kind, 'unavailable');
+});

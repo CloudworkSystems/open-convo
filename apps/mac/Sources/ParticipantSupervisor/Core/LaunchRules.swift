@@ -141,6 +141,18 @@ public enum EngineHelperCommandLineRule {
             + (stopAnswering ? [testStopAnswering] : [])
     }
 
+    public static func argumentsV4(nodePath: String, helperPath: String, logbookPath: String,
+                                   vaultDir: String, memoryDbPath: String,
+                                   decisionsDir: String, decisionsStorePath: String, snapshotsDir: String,
+                                   roomsDir: String, keysMode: String, stopAnswering: Bool = false) -> [String] {
+        ["-p", NetworkBlockRule.profile, nodePath, helperPath,
+         "--contract", "4", "--db", logbookPath,
+         "--vault", vaultDir, "--memory-db", memoryDbPath,
+         "--decisions-dir", decisionsDir, "--decisions-store", decisionsStorePath,
+         "--snapshots-dir", snapshotsDir, "--rooms-dir", roomsDir, "--keys", keysMode]
+            + (stopAnswering ? [testStopAnswering] : [])
+    }
+
     /// An absolute path the helper's command line can only read as a path:
     /// starts with `/`, at most 1,024 UTF-8 bytes, no `..` component, and no
     /// control characters.
@@ -150,7 +162,7 @@ public enum EngineHelperCommandLineRule {
         return !path.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }
     }
 
-    /// True for exactly the pinned binary and argument list (Contract v1 or v2), with valid paths.
+    /// True for exactly the pinned binary and argument list (Contract v1, v2, v3, or v4), with valid paths.
     public static func isPinned(binary: String, arguments: [String]) -> Bool {
         guard binary == NetworkBlockRule.toolPath, arguments.count >= 6 else { return false }
         guard arguments[0] == "-p", arguments[1] == NetworkBlockRule.profile else { return false }
@@ -180,6 +192,18 @@ public enum EngineHelperCommandLineRule {
                   arguments[16] == "--snapshots-dir", isValidPath(arguments[17]),
                   arguments[18] == "--keys", allowedV2KeysModes.contains(arguments[19]) else { return false }
             return arguments.count == 20 || arguments[20] == testStopAnswering
+        }
+        if arguments.count == 22 || arguments.count == 23 {
+            guard arguments[4] == "--contract", arguments[5] == "4",
+                  arguments[6] == "--db", isValidPath(arguments[7]),
+                  arguments[8] == "--vault", isValidPath(arguments[9]),
+                  arguments[10] == "--memory-db", isValidPath(arguments[11]),
+                  arguments[12] == "--decisions-dir", isValidPath(arguments[13]),
+                  arguments[14] == "--decisions-store", isValidPath(arguments[15]),
+                  arguments[16] == "--snapshots-dir", isValidPath(arguments[17]),
+                  arguments[18] == "--rooms-dir", isValidPath(arguments[19]),
+                  arguments[20] == "--keys", allowedV2KeysModes.contains(arguments[21]) else { return false }
+            return arguments.count == 22 || arguments[22] == testStopAnswering
         }
         return false
     }

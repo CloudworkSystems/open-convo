@@ -214,11 +214,11 @@ let package = Package(
         // True Convo Test only (nil for the real app).
         .target(
             name: "EngineHelperAppWiring",
-            dependencies: ["DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "TrueConvoIdentity"]
+            dependencies: ["DeskHost", "DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "TrueConvoIdentity"]
         ),
         .testTarget(
             name: "EngineHelperAppWiringTests",
-            dependencies: ["EngineHelperAppWiring", "EngineHelperClient", "EngineHelperDeskControls", "DeskWindowKit",
+            dependencies: ["DeskHost", "EngineHelperAppWiring", "EngineHelperClient", "EngineHelperDeskControls", "DeskWindowKit",
                            "TrueConvoIdentity"]
         ),
         // Test-only, never bundled: plays the app so the kill proof can SIGKILL it.
