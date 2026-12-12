@@ -278,7 +278,10 @@ function stripWebp(buf) {
       if (data.length < 10) throw new Error("webp vp8x");
       // Least-significant bit first: 0x02 animation, 0x04 XMP, 0x08 EXIF,
       // 0x10 alpha, 0x20 ICC. Only the metadata flags are cleared.
-      data[0] &= ~(0x04 | 0x08 | 0x20);
+      if ((data[0] & (0x04 | 0x08 | 0x20)) !== 0) {
+        data[0] &= ~(0x04 | 0x08 | 0x20);
+        droppedMeta = true;
+      }
       chunks.push(riffChunk(tag, data));
     } else {
       chunks.push(riffChunk(tag, data));

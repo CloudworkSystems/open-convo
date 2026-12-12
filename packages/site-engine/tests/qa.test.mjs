@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -92,6 +92,26 @@ function makeMinimalPng(extraChunk = null) {
   if (extraChunk) chunks.push(extraChunk);
   chunks.push(pngChunk("IEND", Buffer.alloc(0)));
   return Buffer.concat(chunks);
+}
+
+function makeMinimalWebpWithVp8xFlags(vp8xFlagsByte) {
+  const riffChunk = (tag, data) => {
+    const head = Buffer.alloc(8);
+    head.write(tag, 0, "ascii");
+    head.writeUInt32LE(data.length, 4);
+    const pad = data.length % 2 === 1 ? Buffer.from([0]) : Buffer.alloc(0);
+    return Buffer.concat([head, data, pad]);
+  };
+  const vp8x = Buffer.alloc(10);
+  vp8x[0] = vp8xFlagsByte;
+  // Minimal 1x1 lossless VP8L frame bytes (signature 0x2f + valid 1x1 header payload).
+  const vp8l = Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00]);
+  const body = Buffer.concat([riffChunk("VP8X", vp8x), riffChunk("VP8L", vp8l)]);
+  const header = Buffer.alloc(12);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(4 + body.length, 4);
+  header.write("WEBP", 8, "ascii");
+  return Buffer.concat([header, body]);
 }
 
 test("7a. clean default Ember build and all three design.md layout variants score 20/20 and leave --out untouched", async () => {
@@ -533,6 +553,304 @@ test("7c. mutation matrix catches every P0/P1/P2/P3 defect with exact severities
     assert.match(failCli.stdout, /Site Engine QA: FAIL/);
     assert.match(failCli.stdout, /\[P1\] \(accessibility\)/);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("7d. edge-case security, parser, CSS cascade, sitemap, WebP VP8X, and craft-floor coverage", async () => {
+  const root = await tempDir();
+  const chmodRestore = [];
+  try {
+    const baseFacts = await loadFixture("marrow-lane-bakery.facts.json");
+
+    // F1: URLs with &, ', ), and trailing punctuation in bookingUrl and social[].url score 20/20
+    const trickyFacts = {
+      ...baseFacts,
+      contact: {
+        ...baseFacts.contact,
+        bookingUrl: "https://book.marrow-lane.example/O'Brien_(1)?a=1&b=2.",
+      },
+      social: [
+        {
+          label: "Wiki",
+          url: "https://social.marrow-lane.example/wiki/Rye_(loaf)?x=1&y='top'",
+        },
+      ],
+    };
+    const trickyFactsPath = path.join(root, "tricky-facts.json");
+    await writeFile(trickyFactsPath, `${JSON.stringify(trickyFacts, null, 2)}\n`);
+    const trickyOut = path.join(root, "tricky-out");
+    await buildSite(trickyFactsPath, trickyOut);
+    const trickyQa = await auditSite(trickyOut, trickyFactsPath);
+    assert.equal(trickyQa.passed, true, JSON.stringify(trickyQa.findings));
+    assert.equal(trickyQa.score, 20);
+    assert.deepEqual(trickyQa.findings, []);
+
+    // F10: WebP with VP8X EXIF flag set (and no EXIF chunk) is stripped cleanly by buildSite and passes 20/20
+    await writeFile(path.join(root, "vp8x.webp"), makeMinimalWebpWithVp8xFlags(0x08));
+    const webpFacts = {
+      ...baseFacts,
+      images: [{ file: "vp8x.webp", alt: "Rye crumb closeup" }],
+    };
+    const webpFactsPath = path.join(root, "webp-facts.json");
+    await writeFile(webpFactsPath, `${JSON.stringify(webpFacts, null, 2)}\n`);
+    const webpOut = path.join(root, "webp-out");
+    await buildSite(webpFactsPath, webpOut);
+    const webpQa = await auditSite(webpOut, webpFactsPath);
+    assert.equal(webpQa.passed, true, JSON.stringify(webpQa.findings));
+    assert.equal(webpQa.score, 20);
+
+    // And an unstripped VP8X flag written directly into --out/images is caught as P0 image-metadata
+    await writeFile(path.join(webpOut, "images", "1.webp"), makeMinimalWebpWithVp8xFlags(0x08));
+    const dirtyWebpQa = await auditSite(webpOut, webpFactsPath);
+    assert.equal(dirtyWebpQa.passed, false);
+    assert.ok(dirtyWebpQa.findings.some((f) => f.id === "image-metadata" && f.severity === "P0"));
+
+    // Setup fresh helper with one clean PNG image
+    await writeFile(path.join(root, "loaf.png"), makeMinimalPng());
+    const photoFacts = {
+      ...baseFacts,
+      images: [{ file: "loaf.png", alt: "Fresh rye loaf" }],
+    };
+    const factsPath = path.join(root, "photo-facts.json");
+    await writeFile(factsPath, `${JSON.stringify(photoFacts, null, 2)}\n`);
+
+    const makeFreshOut = async (name) => {
+      const dir = path.join(root, name);
+      await buildSite(factsPath, dir);
+      return dir;
+    };
+
+    // F2: Removing real measure width rule while @media (max-width: 30rem) stays fires unbounded-measure (P2)
+    {
+      const dir = await makeFreshOut("f2-measure");
+      const cssFile = path.join(dir, "site.css");
+      const css = (await readFile(cssFile, "utf8")).replace(/width:\s*min\(40rem[^;]+;/g, "width: 100%;");
+      await writeFile(cssFile, css);
+      const res = await auditSite(dir, factsPath);
+      assert.ok(res.findings.some((f) => f.id === "unbounded-measure" && f.severity === "P2"), JSON.stringify(res.findings));
+      assert.equal(res.dimensions.responsiveMotion, 3);
+    }
+
+    // F3: Remote img src (even matching facts.siteUrl) fails P0 external-img-src; missing img src fails P1 missing-img-src
+    {
+      const dir = await makeFreshOut("f3-remote-img");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        "</main>",
+        `<img src="${baseFacts.siteUrl}pixel.gif" alt="pixel">\n</main>`,
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "external-img-src" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f3-missing-src");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("</main>", '<img alt="No source">\n</main>');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "missing-img-src" && f.severity === "P1"), JSON.stringify(res.findings));
+    }
+
+    // F4: Unreadable subfolder throws plain SiteEngineError without raw EACCES or full path
+    if (process.getuid && process.getuid() !== 0) {
+      const dir = await makeFreshOut("f4-unreadable");
+      const locked = path.join(dir, "locked");
+      await mkdir(locked);
+      await chmod(locked, 0o000);
+      chmodRestore.push(locked);
+      const cli = runQa(factsPath, dir);
+      assert.equal(cli.status, 1);
+      assert.equal(cli.stdout, "");
+      assert.match(cli.stderr, /Could not read output folder: locked/);
+      assert.doesNotMatch(cli.stderr, /EACCES/);
+      assert.doesNotMatch(cli.stderr, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    }
+
+    // F5: srcset protocol-relative, <base>, entity-encoded //, and meta refresh are all caught as P0
+    {
+      const dir = await makeFreshOut("f5-srcset");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        'src="images/1.png"',
+        'src="images/1.png" srcset="images/1.png 1x, //cdn.example/2.png 2x"',
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "protocol-relative-url" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f5-base");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("<head>", `<head>\n<base href="${baseFacts.siteUrl}">`);
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "forbidden-html-tag" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f5-entity-proto");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("</main>", '<a href="&#47;&#47;cdn.example/x">x</a>\n</main>');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "protocol-relative-url" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f5-meta-refresh");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        "</head>",
+        `<meta http-equiv="refresh" content="0; url=${baseFacts.siteUrl}">\n</head>`,
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "meta-refresh" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F6: HTML comments ignored, quote-aware tags, slash attr separator, duplicate attr first-wins, second referrer rejected
+    {
+      const dir = await makeFreshOut("f6-commented-referrer");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        '<meta name="referrer" content="no-referrer">',
+        '<!-- <meta name="referrer" content="no-referrer"> -->',
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "missing-referrer-policy" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f6-second-referrer");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        '<meta name="referrer" content="no-referrer">',
+        '<meta name="referrer" content="no-referrer">\n<meta name="referrer" content="unsafe-url">',
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "missing-referrer-policy" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f6-dup-attr-first-wins");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        '<meta name="referrer" content="no-referrer">',
+        '<meta name="referrer" content="unsafe-url" content="no-referrer">',
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "missing-referrer-policy" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f6-quoted-gt-onclick");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("</main>", '<div title="a>b" onclick="x()">hi</div>\n</main>');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "inline-event-handler" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f6-slash-attr");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace('<img src="images/1.png"', '<img/onerror=x src="images/1.png"');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "inline-event-handler" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F7: Later cascading CSS overrides caught; outline: 0.2rem passes cleanly
+    {
+      const dir = await makeFreshOut("f7-later-small-font");
+      const cssFile = path.join(dir, "site.css");
+      await writeFile(cssFile, `${await readFile(cssFile, "utf8")}\nbody { font-size: .75rem; }\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "small-body-font" && f.severity === "P1"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f7-later-focus-none");
+      const cssFile = path.join(dir, "site.css");
+      await writeFile(cssFile, `${await readFile(cssFile, "utf8")}\na:focus-visible { outline: none; }\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "missing-focus-visible" && f.severity === "P1"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f7-valid-outline-decimal");
+      const cssFile = path.join(dir, "site.css");
+      const css = (await readFile(cssFile, "utf8")).replace("outline: 3px solid var(--accent);", "outline: 0.2rem solid var(--accent);");
+      await writeFile(cssFile, css);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, true, JSON.stringify(res.findings));
+      assert.equal(res.score, 20);
+    }
+
+    // F8: Surface/muted-only design.md drift caught when --design is omitted
+    {
+      const surfaceDesignPath = path.join(root, "surface-only-design.md");
+      await writeFile(
+        surfaceDesignPath,
+        '---\nschemaVersion: 1\ncolors:\n  surface: "#231e1b"\n  muted: "#d2c7be"\n  border: "#5c4f48"\n---\n',
+      );
+      const dir = path.join(root, "f8-surface-drift");
+      await buildSite(factsPath, dir, { designPath: surfaceDesignPath });
+      const withoutDesign = await auditSite(dir, factsPath);
+      assert.equal(withoutDesign.passed, false);
+      assert.ok(withoutDesign.findings.some((f) => f.id === "root-color-mismatch" && f.severity === "P1"), JSON.stringify(withoutDesign.findings));
+      const withDesign = await auditSite(dir, factsPath, { designPath: surfaceDesignPath });
+      assert.equal(withDesign.passed, true, JSON.stringify(withDesign.findings));
+      assert.equal(withDesign.score, 20);
+    }
+
+    // F9: Truncated sitemap.xml caught as P0 invalid-sitemap
+    {
+      const dir = await makeFreshOut("f9-truncated-sitemap");
+      const smFile = path.join(dir, "sitemap.xml");
+      const sm = (await readFile(smFile, "utf8")).replace("</urlset>", "");
+      await writeFile(smFile, sm);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "invalid-sitemap" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // F11: Compound div.card side-stripe, leading-dot lengths, oklch() and named chromatic glow
+    {
+      const dir = await makeFreshOut("f11-compound-stripe");
+      const cssFile = path.join(dir, "site.css");
+      await writeFile(cssFile, `${await readFile(cssFile, "utf8")}\ndiv.card { border-inline-start: .25rem solid oklch(0.65 0.2 30); }\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.ok(res.findings.some((f) => f.id === "craft-side-stripe" && f.severity === "P3"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f11-named-glow");
+      const cssFile = path.join(dir, "site.css");
+      await writeFile(cssFile, `${await readFile(cssFile, "utf8")}\nsection { box-shadow: 0 0 1.5rem .5rem crimson; }\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.ok(res.findings.some((f) => f.id === "craft-glow-halo" && f.severity === "P2"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("f11-oklch-glow");
+      const cssFile = path.join(dir, "site.css");
+      await writeFile(cssFile, `${await readFile(cssFile, "utf8")}\nsection { box-shadow: 0 0 24px 6px oklch(0.65 0.25 30); }\n`);
+      const res = await auditSite(dir, factsPath);
+      assert.ok(res.findings.some((f) => f.id === "craft-glow-halo" && f.severity === "P2"), JSON.stringify(res.findings));
+    }
+  } finally {
+    for (const p of chmodRestore) {
+      await chmod(p, 0o755).catch(() => {});
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

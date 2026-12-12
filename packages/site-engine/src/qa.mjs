@@ -7,7 +7,6 @@ import { pathToFileURL } from "node:url";
 import { contrastRatio, normalizeHex, resolveBrand } from "./contrast.mjs";
 import { readDesignFile, resolveDesign, validateDesign } from "./design.mjs";
 import { SiteEngineError } from "./errors.mjs";
-import { escapeText } from "./escape.mjs";
 import { checkCleanImageBytes } from "./images.mjs";
 import { readFactsFile } from "./read-facts.mjs";
 import { validateFacts } from "./schema.mjs";
@@ -33,9 +32,99 @@ const DIMENSIONS = [
 ];
 const SEVERITY_PENALTY = { P0: 4, P1: 2, P2: 1, P3: 0 };
 
+const FORBIDDEN_HTML_TAGS = new Set([
+  "base",
+  "iframe",
+  "object",
+  "embed",
+  "form",
+  "style",
+  "svg",
+]);
+
+const URL_ATTRS = new Set([
+  "href",
+  "src",
+  "srcset",
+  "imagesrcset",
+  "action",
+  "formaction",
+  "poster",
+  "data",
+  "cite",
+  "background",
+  "ping",
+  "longdesc",
+  "usemap",
+  "manifest",
+  "xlink:href",
+  "codebase",
+  "archive",
+  "profile",
+]);
+
+// Non-neutral CSS Color 4 named colors (excludes white, black, grays, silver, gainsboro, whitesmoke).
+const CHROMATIC_NAMED_COLORS = new Set([
+  "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque",
+  "blanchedalmond", "blue", "blueviolet", "brown", "burlywood", "cadetblue",
+  "chartreuse", "chocolate", "coral", "cornflowerblue", "cornsilk", "crimson",
+  "cyan", "darkblue", "darkcyan", "darkgoldenrod", "darkgreen", "darkkhaki",
+  "darkmagenta", "darkolivegreen", "darkorange", "darkorchid", "darkred",
+  "darksalmon", "darkseagreen", "darkslateblue", "darkturquoise", "darkviolet",
+  "deeppink", "deepskyblue", "dodgerblue", "firebrick", "floralwhite",
+  "forestgreen", "fuchsia", "gold", "goldenrod", "green", "greenyellow",
+  "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki", "lavender",
+  "lavenderblush", "lawngreen", "lemonchiffon", "lightblue", "lightcoral",
+  "lightcyan", "lightgoldenrodyellow", "lightgreen", "lightpink", "lightsalmon",
+  "lightseagreen", "lightskyblue", "lightsteelblue", "lightyellow", "lime",
+  "limegreen", "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue",
+  "mediumorchid", "mediumpurple", "mediumseagreen", "mediumslateblue",
+  "mediumspringgreen", "mediumturquoise", "mediumvioletred", "midnightblue",
+  "mintcream", "mistyrose", "moccasin", "navajowhite", "navy", "oldlace",
+  "olive", "olivedrab", "orange", "orangered", "orchid", "palegoldenrod",
+  "palegreen", "paleturquoise", "palevioletred", "papayawhip", "peachpuff",
+  "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple", "red",
+  "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen",
+  "seashell", "sienna", "skyblue", "slateblue", "springgreen", "steelblue",
+  "tan", "teal", "thistle", "tomato", "turquoise", "violet", "wheat", "yellow",
+  "yellowgreen",
+]);
+
+const NAMED_HTML_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  sol: "/",
+  colon: ":",
+  nbsp: "\u00a0",
+};
+
 function isInside(root, candidate) {
   const rel = path.relative(root, candidate);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function decodeHtmlEntities(str) {
+  return String(str).replace(/&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/g, (full, dec, hex, named) => {
+    if (dec !== undefined) {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    if (hex !== undefined) {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    const lower = named.toLowerCase();
+    return Object.hasOwn(NAMED_HTML_ENTITIES, lower) ? NAMED_HTML_ENTITIES[lower] : full;
+  });
+}
+
+function decodeJsonEscapes(str) {
+  return String(str)
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replaceAll("\\/", "/");
 }
 
 async function readRegularFileNoFollow(filePath, displayName, maxBytes) {
@@ -65,7 +154,12 @@ async function readRegularFileNoFollow(filePath, displayName, maxBytes) {
     throw new SiteEngineError(`Could not open output file: ${displayName}`);
   }
   try {
-    const fdInfo = await handle.stat();
+    let fdInfo;
+    try {
+      fdInfo = await handle.stat();
+    } catch {
+      throw new SiteEngineError(`Could not inspect output file: ${displayName}`);
+    }
     if (!fdInfo.isFile()) {
       throw new SiteEngineError(`Output entry is not a regular file: ${displayName}`);
     }
@@ -75,26 +169,44 @@ async function readRegularFileNoFollow(filePath, displayName, maxBytes) {
     }
     const buf = Buffer.alloc(fdInfo.size);
     let offset = 0;
-    while (offset < fdInfo.size) {
-      const { bytesRead } = await handle.read(buf, offset, fdInfo.size - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
+    try {
+      while (offset < fdInfo.size) {
+        const { bytesRead } = await handle.read(buf, offset, fdInfo.size - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+    } catch {
+      throw new SiteEngineError(`Could not read output file: ${displayName}`);
     }
     if (offset !== fdInfo.size) {
       throw new SiteEngineError(`Could not read output file completely: ${displayName}`);
     }
     return buf;
   } finally {
-    await handle.close();
+    try {
+      await handle.close();
+    } catch {
+      // Ignore close error after read completes or fails.
+    }
   }
 }
 
 async function assertNoSymlinksInTree(rootReal, currentDir, relPrefix = "") {
-  const entries = (await readdir(currentDir)).sort();
+  let entries;
+  try {
+    entries = (await readdir(currentDir)).sort();
+  } catch {
+    throw new SiteEngineError(`Could not read output folder: ${relPrefix || "."}`);
+  }
   for (const name of entries) {
     const rel = relPrefix ? `${relPrefix}/${name}` : name;
     const full = path.join(currentDir, name);
-    const info = await lstat(full);
+    let info;
+    try {
+      info = await lstat(full);
+    } catch {
+      throw new SiteEngineError(`Could not inspect output entry: ${rel}`);
+    }
     if (info.isSymbolicLink()) {
       throw new SiteEngineError(`Output folder contains a symbolic link: ${rel}`);
     }
@@ -103,7 +215,12 @@ async function assertNoSymlinksInTree(rootReal, currentDir, relPrefix = "") {
     } else if (!info.isFile()) {
       throw new SiteEngineError(`Output folder contains a non-regular file: ${rel}`);
     } else {
-      const real = await realpath(full);
+      let real;
+      try {
+        real = await realpath(full);
+      } catch {
+        throw new SiteEngineError(`Could not resolve output entry: ${rel}`);
+      }
       if (!isInside(rootReal, real)) {
         throw new SiteEngineError(`Output file escapes output folder: ${rel}`);
       }
@@ -119,119 +236,305 @@ function allowedUrlSet(facts) {
   return urls;
 }
 
-function findUnallowlistedUrls(text, allowed) {
-  const matches = text.match(/https?:\/\/[^\s"'<>)]+/gi) ?? [];
-  const bad = [];
+function isAllowedUrl(candidate, allowed) {
+  if (allowed.has(candidate)) return true;
+  const trimmed = candidate.replace(/[.,;)'"]+$/, "");
+  return trimmed !== candidate && allowed.has(trimmed);
+}
+
+function scanHtml(html) {
+  const tokens = [];
+  const len = html.length;
+  let i = 0;
+
+  while (i < len) {
+    if (html.startsWith("<!--", i)) {
+      const end = html.indexOf("-->", i + 4);
+      if (end === -1) {
+        tokens.push({ type: "comment", raw: html.slice(i) });
+        break;
+      }
+      tokens.push({ type: "comment", raw: html.slice(i, end + 3) });
+      i = end + 3;
+      continue;
+    }
+
+    if (html[i] === "<") {
+      // Closing tag
+      if (html[i + 1] === "/" && /[A-Za-z]/.test(html[i + 2] ?? "")) {
+        const gt = html.indexOf(">", i + 2);
+        const end = gt === -1 ? len : gt + 1;
+        const inner = html.slice(i + 2, gt === -1 ? len : gt).trim();
+        const name = inner.split(/[\s/>]/, 1)[0].toLowerCase();
+        tokens.push({ type: "close", name });
+        i = end;
+        continue;
+      }
+
+      // Declaration or processing instruction (<!DOCTYPE ...>, <?...>)
+      if (html[i + 1] === "!" || html[i + 1] === "?") {
+        const gt = html.indexOf(">", i + 2);
+        const end = gt === -1 ? len : gt + 1;
+        tokens.push({ type: "other", raw: html.slice(i, end) });
+        i = end;
+        continue;
+      }
+
+      // Opening tag
+      if (/[A-Za-z]/.test(html[i + 1] ?? "")) {
+        let j = i + 1;
+        while (j < len && /[A-Za-z0-9:-]/.test(html[j])) j += 1;
+        const name = html.slice(i + 1, j).toLowerCase();
+        const nextChar = html[j];
+        if (nextChar === undefined || /[\s/>]/.test(nextChar)) {
+          const attrs = new Map();
+          const allAttrs = [];
+          let selfClosing = false;
+
+          while (j < len) {
+            while (j < len && /[\s/]/.test(html[j])) {
+              if (html[j] === "/" && html[j + 1] === ">") selfClosing = true;
+              j += 1;
+            }
+            if (j >= len || html[j] === ">") {
+              if (html[j] === ">") j += 1;
+              break;
+            }
+            const attrStart = j;
+            while (j < len && !/[\s=/>]/.test(html[j])) j += 1;
+            if (j === attrStart) {
+              j += 1;
+              continue;
+            }
+            const attrName = html.slice(attrStart, j).toLowerCase();
+            while (j < len && /\s/.test(html[j])) j += 1;
+            let rawValue = "";
+            if (html[j] === "=") {
+              j += 1;
+              while (j < len && /\s/.test(html[j])) j += 1;
+              if (html[j] === '"' || html[j] === "'") {
+                const quote = html[j];
+                j += 1;
+                const valStart = j;
+                while (j < len && html[j] !== quote) j += 1;
+                rawValue = html.slice(valStart, j);
+                if (html[j] === quote) j += 1;
+              } else {
+                const valStart = j;
+                while (j < len && !/[\s>]/.test(html[j])) j += 1;
+                rawValue = html.slice(valStart, j);
+              }
+            }
+            const value = decodeHtmlEntities(rawValue);
+            allAttrs.push({ name: attrName, value, rawValue });
+            // HTML5 spec: duplicate attributes keep the first value.
+            if (!attrs.has(attrName)) attrs.set(attrName, value);
+          }
+
+          if (name === "script" && !selfClosing) {
+            const closeRe = /<\/script\s*>/gi;
+            closeRe.lastIndex = j;
+            const closeMatch = closeRe.exec(html);
+            if (closeMatch) {
+              const body = html.slice(j, closeMatch.index);
+              tokens.push({ type: "script", name, attrs, allAttrs, body, closed: true });
+              i = closeMatch.index + closeMatch[0].length;
+            } else {
+              tokens.push({ type: "script", name, attrs, allAttrs, body: html.slice(j), closed: false });
+              i = len;
+            }
+            continue;
+          }
+
+          tokens.push({ type: "open", name, attrs, allAttrs, selfClosing });
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    // Text until next '<'
+    let nextLt = html.indexOf("<", i + 1);
+    if (nextLt === -1) nextLt = len;
+    tokens.push({ type: "text", text: html.slice(i, nextLt) });
+    i = nextLt;
+  }
+
+  return tokens;
+}
+
+function findUnallowlistedUrlsInHtml(tokens, allowed) {
+  const bad = new Set();
+  const checkStr = (str) => {
+    const matches = str.match(/https?:\/\/[^\s"<>]+/gi) ?? [];
+    for (const raw of matches) {
+      if (!isAllowedUrl(raw, allowed)) bad.add(raw);
+    }
+  };
+
+  for (const tok of tokens) {
+    if (tok.type === "open" || tok.type === "script") {
+      for (const { name, value } of tok.allAttrs) {
+        if (name === "srcset" || name === "imagesrcset") {
+          for (const part of value.split(",")) {
+            const candidate = part.trim().split(/\s+/, 1)[0] ?? "";
+            if (/^https?:\/\//i.test(candidate)) {
+              if (!isAllowedUrl(candidate, allowed)) bad.add(candidate);
+            } else {
+              checkStr(part);
+            }
+          }
+        } else {
+          const trimmed = value.trim();
+          if (/^https?:\/\//i.test(trimmed) && !/\s/.test(trimmed)) {
+            if (!isAllowedUrl(trimmed, allowed)) bad.add(trimmed);
+          } else {
+            checkStr(value);
+          }
+        }
+      }
+      if (tok.type === "script") {
+        checkStr(decodeJsonEscapes(tok.body));
+      }
+    } else if (tok.type === "text") {
+      checkStr(decodeHtmlEntities(tok.text));
+    } else if (tok.type === "comment") {
+      checkStr(decodeHtmlEntities(tok.raw));
+    }
+  }
+  return [...bad];
+}
+
+function findUnallowlistedUrlsInPlain(text, allowed, { isCss = false, decodeXml = false } = {}) {
+  const source = decodeXml ? decodeHtmlEntities(text) : text;
+  const re = isCss ? /https?:\/\/[^\s"'<>)]+/gi : /https?:\/\/[^\s"<>]+/gi;
+  const matches = source.match(re) ?? [];
+  const bad = new Set();
   for (const raw of matches) {
-    const cleaned = raw.replaceAll("&amp;", "&").replace(/[.,;]+$/, "");
-    if (!allowed.has(cleaned)) bad.push(cleaned);
+    if (!isAllowedUrl(raw, allowed)) bad.add(raw);
   }
-  return [...new Set(bad)];
-}
-
-function parseAttributes(tagText) {
-  const attrs = new Map();
-  const attrRe = /([A-Za-z_:][-A-Za-z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  // Skip opening "<tagname"
-  const spaceIdx = tagText.search(/\s/);
-  if (spaceIdx === -1) return attrs;
-  const body = tagText.slice(spaceIdx, tagText.endsWith("/>") ? -2 : -1);
-  let match;
-  while ((match = attrRe.exec(body)) !== null) {
-    const name = match[1].toLowerCase();
-    const val = match[2] ?? match[3] ?? match[4] ?? "";
-    attrs.set(name, val);
-  }
-  return attrs;
-}
-
-function stripScriptBlocks(html) {
-  return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  return [...bad];
 }
 
 function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
-function extractRootVars(css) {
-  const clean = stripCssComments(css);
-  const vars = new Map();
-  let colorSchemeValue = null;
-  const rootRe = /:root\s*\{([^}]*)\}/gi;
-  let match;
-  while ((match = rootRe.exec(clean)) !== null) {
-    const body = match[1];
-    for (const decl of body.split(";")) {
-      const colon = decl.indexOf(":");
-      if (colon === -1) continue;
-      const prop = decl.slice(0, colon).trim().toLowerCase();
-      const val = decl.slice(colon + 1).trim();
-      if (prop === "color-scheme") colorSchemeValue = val;
-      else if (prop.startsWith("--")) vars.set(prop, val);
+function parseDeclarations(body) {
+  const decls = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+
+  const pushPart = (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const colon = trimmed.indexOf(":");
+    if (colon === -1) return;
+    const prop = trimmed.slice(0, colon).trim().toLowerCase();
+    const value = trimmed.slice(colon + 1).trim();
+    if (prop) decls.push({ prop, value });
+  };
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < body.length) {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ";" && depth === 0) {
+      pushPart(body.slice(start, i));
+      start = i + 1;
     }
   }
-  return { vars, colorSchemeValue };
+  pushPart(body.slice(start));
+  return decls;
 }
 
-function stripRootBlocks(css) {
-  return stripCssComments(css).replace(/:root\s*\{[^}]*\}/gi, "");
-}
-
-function stripReducedMotionBlocks(css) {
-  // Remove @media (prefers-reduced-motion: reduce) { ... } blocks with balanced braces.
+function extractCssRules(css) {
   const clean = stripCssComments(css);
-  const out = [];
-  const re = /@media[^{]*prefers-reduced-motion\s*:\s*reduce[^{]*\{/gi;
-  let lastIndex = 0;
-  let match;
-  while ((match = re.exec(clean)) !== null) {
-    out.push(clean.slice(lastIndex, match.index));
-    let depth = 1;
-    let i = match.index + match[0].length;
-    while (i < clean.length && depth > 0) {
-      if (clean[i] === "{") depth += 1;
-      else if (clean[i] === "}") depth -= 1;
+  const rules = [];
+  const atStack = [];
+  const len = clean.length;
+  let i = 0;
+  let preludeStart = 0;
+
+  const isNestedAtRule = (prelude) =>
+    /^@(?:media|supports|container|layer|document|scope)\b/i.test(prelude);
+
+  while (i < len) {
+    const ch = clean[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
       i += 1;
+      while (i < len && clean[i] !== quote) {
+        if (clean[i] === "\\") i += 1;
+        i += 1;
+      }
+      i += 1;
+      continue;
     }
-    lastIndex = i;
-    re.lastIndex = i;
+    if (ch === ";") {
+      preludeStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      const prelude = clean.slice(preludeStart, i).trim();
+      if (isNestedAtRule(prelude)) {
+        atStack.push(prelude);
+        i += 1;
+        preludeStart = i;
+        continue;
+      }
+      // Declaration block: read to matching '}'
+      let depth = 1;
+      const bodyStart = i + 1;
+      i += 1;
+      while (i < len && depth > 0) {
+        if (clean[i] === '"' || clean[i] === "'") {
+          const quote = clean[i];
+          i += 1;
+          while (i < len && clean[i] !== quote) {
+            if (clean[i] === "\\") i += 1;
+            i += 1;
+          }
+        } else if (clean[i] === "{") {
+          depth += 1;
+        } else if (clean[i] === "}") {
+          depth -= 1;
+        }
+        i += 1;
+      }
+      const body = clean.slice(bodyStart, i - 1);
+      rules.push({
+        selector: prelude,
+        declarations: parseDeclarations(body),
+        atRules: [...atStack],
+      });
+      preludeStart = i;
+      continue;
+    }
+    if (ch === "}") {
+      if (atStack.length > 0) atStack.pop();
+      i += 1;
+      preludeStart = i;
+      continue;
+    }
+    i += 1;
   }
-  out.push(clean.slice(lastIndex));
-  return out.join("");
-}
 
-function isChromaticColor(str) {
-  if (/var\(\s*--accent\s*\)/i.test(str)) return true;
-  const hexMatches = str.match(/#(?:[0-9a-f]{3}|[0-9a-f]{6})\b/gi) ?? [];
-  for (const raw of hexMatches) {
-    const hex = normalizeHex(raw);
-    if (!hex) continue;
-    const r = Number.parseInt(hex.slice(1, 3), 16);
-    const g = Number.parseInt(hex.slice(3, 5), 16);
-    const b = Number.parseInt(hex.slice(5, 7), 16);
-    if (Math.max(r, g, b) - Math.min(r, g, b) >= 24) return true;
-  }
-  const rgbRe = /rgba?\(\s*(\d+)\s*[, ]\s*(\d+)\s*[, ]\s*(\d+)/gi;
-  let m;
-  while ((m = rgbRe.exec(str)) !== null) {
-    const r = Number(m[1]);
-    const g = Number(m[2]);
-    const b = Number(m[3]);
-    if (Math.max(r, g, b) - Math.min(r, g, b) >= 24) return true;
-  }
-  const hslRe = /hsla?\(\s*[\d.]+\s*[, ]\s*([\d.]+)%/gi;
-  while ((m = hslRe.exec(str)) !== null) {
-    if (Number(m[1]) >= 15) return true;
-  }
-  return false;
-}
-
-function parseLengthPx(token) {
-  const m = token.trim().match(/^(-?\d+(?:\.\d+)?)(px|rem|em)$/i);
-  if (!m) return null;
-  const num = Number(m[1]);
-  const unit = m[2].toLowerCase();
-  return unit === "px" ? num : num * 16;
+  return rules;
 }
 
 function splitTopLevelCommas(str) {
@@ -250,16 +553,133 @@ function splitTopLevelCommas(str) {
   return parts.filter(Boolean);
 }
 
+function extractRootVars(rules) {
+  const vars = new Map();
+  let colorSchemeValue = null;
+  for (const rule of rules) {
+    const selectors = splitTopLevelCommas(rule.selector).map((s) => s.toLowerCase());
+    if (!selectors.includes(":root")) continue;
+    for (const { prop, value } of rule.declarations) {
+      if (prop === "color-scheme") colorSchemeValue = value;
+      else if (prop.startsWith("--")) vars.set(prop, value);
+    }
+  }
+  return { vars, colorSchemeValue };
+}
+
+function stripCssFunctions(str) {
+  let out = "";
+  let i = 0;
+  while (i < str.length) {
+    if (/[a-zA-Z_-]/.test(str[i])) {
+      let j = i;
+      while (j < str.length && /[a-zA-Z0-9_-]/.test(str[j])) j += 1;
+      if (str[j] === "(") {
+        let depth = 1;
+        j += 1;
+        while (j < str.length && depth > 0) {
+          if (str[j] === "(") depth += 1;
+          else if (str[j] === ")") depth -= 1;
+          j += 1;
+        }
+        out += " ";
+        i = j;
+        continue;
+      }
+    }
+    out += str[i];
+    i += 1;
+  }
+  return out;
+}
+
+function isChromaticColor(str) {
+  if (/var\(\s*--accent\s*\)/i.test(str)) return true;
+
+  // 3, 4, 6, or 8-digit hex
+  const hexRe = /#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})\b/gi;
+  let m;
+  while ((m = hexRe.exec(str)) !== null) {
+    const raw = m[1];
+    let r;
+    let g;
+    let b;
+    let alpha = 255;
+    if (raw.length === 3 || raw.length === 4) {
+      r = Number.parseInt(raw[0] + raw[0], 16);
+      g = Number.parseInt(raw[1] + raw[1], 16);
+      b = Number.parseInt(raw[2] + raw[2], 16);
+      if (raw.length === 4) alpha = Number.parseInt(raw[3] + raw[3], 16);
+    } else {
+      r = Number.parseInt(raw.slice(0, 2), 16);
+      g = Number.parseInt(raw.slice(2, 4), 16);
+      b = Number.parseInt(raw.slice(4, 6), 16);
+      if (raw.length === 8) alpha = Number.parseInt(raw.slice(6, 8), 16);
+    }
+    if (alpha > 0 && Math.max(r, g, b) - Math.min(r, g, b) >= 24) return true;
+  }
+
+  // rgb() / rgba()
+  const rgbRe = /rgba?\(\s*(\d+(?:\.\d+)?|\.\d+)(%?)\s*[, ]\s*(\d+(?:\.\d+)?|\.\d+)(%?)\s*[, ]\s*(\d+(?:\.\d+)?|\.\d+)(%?)/gi;
+  while ((m = rgbRe.exec(str)) !== null) {
+    const r = m[2] === "%" ? Number(m[1]) * 2.55 : Number(m[1]);
+    const g = m[4] === "%" ? Number(m[3]) * 2.55 : Number(m[3]);
+    const b = m[6] === "%" ? Number(m[5]) * 2.55 : Number(m[5]);
+    if (Math.max(r, g, b) - Math.min(r, g, b) >= 24) return true;
+  }
+
+  // hsl() / hsla()
+  const hslRe = /hsla?\(\s*(?:\d+(?:\.\d+)?|\.\d+)(?:deg|rad|grad|turn)?\s*[, ]\s*(\d+(?:\.\d+)?|\.\d+)%/gi;
+  while ((m = hslRe.exec(str)) !== null) {
+    if (Number(m[1]) >= 15) return true;
+  }
+
+  // oklch(L C H ...) / lch(L C H ...)
+  const lchRe = /(ok)?lch\(\s*[^\s,)]+\s+(\d+(?:\.\d+)?|\.\d+)(%?)/gi;
+  while ((m = lchRe.exec(str)) !== null) {
+    const isOk = Boolean(m[1]);
+    const chroma = Number(m[2]);
+    const isPct = m[3] === "%";
+    if (isPct ? chroma >= 10 : chroma >= (isOk ? 0.04 : 15)) return true;
+  }
+
+  // oklab(L a b ...) / lab(L a b ...)
+  const labRe = /(ok)?lab\(\s*[^\s,)]+\s+(-?(?:\d+(?:\.\d+)?|\.\d+))(%?)\s+(-?(?:\d+(?:\.\d+)?|\.\d+))(%?)/gi;
+  while ((m = labRe.exec(str)) !== null) {
+    const isOk = Boolean(m[1]);
+    const a = Number(m[2]);
+    const b = Number(m[4]);
+    const dist = Math.hypot(a, b);
+    const anyPct = m[3] === "%" || m[5] === "%";
+    if (anyPct ? dist >= 10 : dist >= (isOk ? 0.04 : 15)) return true;
+  }
+
+  // CSS named chromatic colors (outside function bodies)
+  const bareWords = stripCssFunctions(str).match(/\b[a-z]+\b/gi) ?? [];
+  for (const word of bareWords) {
+    if (CHROMATIC_NAMED_COLORS.has(word.toLowerCase())) return true;
+  }
+
+  return false;
+}
+
+function parseLengthPx(token) {
+  const m = token.trim().match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))(px|rem|em)$/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  return unit === "px" ? num : num * 16;
+}
+
 function hasGlowHaloShadow(value) {
-  if (!isChromaticColor(value)) return false;
   const layers = splitTopLevelCommas(value);
   let largeBlurCount = 0;
   for (const layer of layers) {
-    // Strip color functions so length extraction doesn't read inside rgba(...)
-    const noFunc = layer.replace(/[a-z]+\([^)]*\)/gi, " ").replace(/#[0-9a-f]+/gi, " ");
+    if (!isChromaticColor(layer)) continue;
+    const noFunc = stripCssFunctions(layer).replace(/#[0-9a-f]+/gi, " ");
     const lengths = noFunc
       .split(/\s+/)
-      .filter((t) => /^-?\d+(?:\.\d+)?(?:px|rem|em|0)$/i.test(t) || t === "0")
+      .filter((t) => /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em)$/i.test(t) || t === "0")
       .map((t) => (t === "0" ? 0 : parseLengthPx(t)))
       .filter((n) => n !== null);
     // CSS box-shadow order: offset-x, offset-y, [blur-radius], [spread-radius]
@@ -271,43 +691,225 @@ function hasGlowHaloShadow(value) {
   return largeBlurCount >= 2;
 }
 
-function parseBodyFontSizeRem(css, rootVars) {
-  const clean = stripCssComments(css);
-  const bodyRe = /(?:^|[}\s])body\s*\{([^}]*)\}/gi;
-  let match;
-  while ((match = bodyRe.exec(clean)) !== null) {
-    const fsMatch = match[1].match(/font-size\s*:\s*([^;]+)/i);
-    if (!fsMatch) continue;
-    let raw = fsMatch[1].trim();
-    const varMatch = raw.match(/^var\(\s*(--[A-Za-z0-9_-]+)\s*\)$/);
-    if (varMatch && rootVars.has(varMatch[1].toLowerCase())) {
-      raw = rootVars.get(varMatch[1].toLowerCase());
-    }
-    const remMatch = raw.match(/^(\d+(?:\.\d+)?)rem$/i);
-    if (remMatch) return Number(remMatch[1]);
-    const pxMatch = raw.match(/^(\d+(?:\.\d+)?)px$/i);
-    if (pxMatch) return Number(pxMatch[1]) / 16;
+function resolveFontSizeRem(rawValue, rootVars) {
+  let raw = rawValue.replace(/\s*!important\s*$/i, "").trim();
+  const varMatch = raw.match(/^var\(\s*(--[A-Za-z0-9_-]+)\s*\)$/);
+  if (varMatch && rootVars.has(varMatch[1].toLowerCase())) {
+    raw = rootVars.get(varMatch[1].toLowerCase()).trim();
   }
+  const remMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)rem$/i);
+  if (remMatch) return Number(remMatch[1]);
+  const pxMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)px$/i);
+  if (pxMatch) return Number(pxMatch[1]) / 16;
   return null;
 }
 
-function hasBoundedMeasure(css, rootVars) {
-  const clean = stripCssComments(css);
-  const minRemRe = /width\s*:\s*min\(\s*(\d+(?:\.\d+)?)rem\s*,/gi;
-  let m;
-  while ((m = minRemRe.exec(clean)) !== null) {
-    if (Number(m[1]) <= 48) return true;
+function checkBodyFontSize(rules, rootVars) {
+  let baseSize = null;
+  let smallestMediaSize = null;
+  for (const rule of rules) {
+    const selectors = splitTopLevelCommas(rule.selector).map((s) => s.toLowerCase());
+    if (!selectors.includes("body")) continue;
+    for (const { prop, value } of rule.declarations) {
+      if (prop !== "font-size") continue;
+      const size = resolveFontSizeRem(value, rootVars);
+      if (size === null) continue;
+      if (rule.atRules.length === 0) {
+        baseSize = size;
+      } else if (smallestMediaSize === null || size < smallestMediaSize) {
+        smallestMediaSize = size;
+      }
+    }
   }
-  const maxWidthCh = clean.match(/max-width\s*:\s*(\d+(?:\.\d+)?)ch/i);
-  if (maxWidthCh && Number(maxWidthCh[1]) <= 75) return true;
-  const maxWidthRem = clean.match(/max-width\s*:\s*(\d+(?:\.\d+)?)rem/i);
-  if (maxWidthRem && Number(maxWidthRem[1]) <= 48) return true;
-  const seMeasure = rootVars.get("--se-measure");
-  if (seMeasure && clean.includes("var(--se-measure)")) {
-    const ch = seMeasure.match(/^(\d+(?:\.\d+)?)ch$/i);
-    if (ch && Number(ch[1]) <= 75) return true;
+  if (baseSize === null) return null;
+  if (smallestMediaSize !== null && smallestMediaSize < baseSize) return smallestMediaSize;
+  return baseSize;
+}
+
+function hasBoundedMeasure(rules, rootVars) {
+  const seMeasure = rootVars.get("--se-measure")?.trim() ?? "";
+  let seMeasureOk = false;
+  const seCh = seMeasure.match(/^(\d+(?:\.\d+)?|\.\d+)ch$/i);
+  if (seCh && Number(seCh[1]) <= 75) seMeasureOk = true;
+  const seRem = seMeasure.match(/^(\d+(?:\.\d+)?|\.\d+)rem$/i);
+  if (seRem && Number(seRem[1]) <= 48) seMeasureOk = true;
+
+  for (const rule of rules) {
+    // Only inspect declarations inside style rules (never @media headers),
+    // and ignore mobile-only @media (max-width: ...) overrides.
+    if (rule.atRules.some((at) => /\bmax-width\b/i.test(at))) continue;
+    for (const { prop, value } of rule.declarations) {
+      const cleanVal = value.replace(/\s*!important\s*$/i, "").trim();
+      if (prop === "width") {
+        const minRem = cleanVal.match(/^min\(\s*(\d+(?:\.\d+)?|\.\d+)rem\s*,/i);
+        if (minRem && Number(minRem[1]) <= 48) return true;
+        const minCh = cleanVal.match(/^min\(\s*(\d+(?:\.\d+)?|\.\d+)ch\s*,/i);
+        if (minCh && Number(minCh[1]) <= 75) return true;
+        if (seMeasureOk && /^min\(\s*var\(\s*--se-measure\s*\)\s*,/i.test(cleanVal)) return true;
+      } else if (prop === "max-width") {
+        const mwCh = cleanVal.match(/^(\d+(?:\.\d+)?|\.\d+)ch$/i);
+        if (mwCh && Number(mwCh[1]) <= 75) return true;
+        const mwRem = cleanVal.match(/^(\d+(?:\.\d+)?|\.\d+)rem$/i);
+        if (mwRem && Number(mwRem[1]) <= 48) return true;
+        if (seMeasureOk && /^var\(\s*--se-measure\s*\)$/i.test(cleanVal)) return true;
+      }
+    }
   }
   return false;
+}
+
+function isOutlineDisabled(prop, value) {
+  const clean = value.replace(/\s*!important\s*$/i, "").trim();
+  if (prop === "outline-style") {
+    return /^none$/i.test(clean);
+  }
+  if (prop === "outline-width") {
+    return /^0(?![.\d])(?:[a-z%]+)?$/i.test(clean);
+  }
+  if (prop === "outline") {
+    return /(?:^|\s)(?:none|0(?![.\d])(?:[a-z%]+)?)(?:\s|$)/i.test(clean);
+  }
+  return false;
+}
+
+function hasValidFocusVisible(rules) {
+  const states = new Map();
+  for (const rule of rules) {
+    const selectors = splitTopLevelCommas(rule.selector);
+    for (const sel of selectors) {
+      if (!/:focus-visible\b/i.test(sel)) continue;
+      const key = sel.toLowerCase();
+      if (!states.has(key)) states.set(key, true);
+      for (const { prop, value } of rule.declarations) {
+        if (prop === "outline" || prop === "outline-style" || prop === "outline-width") {
+          states.set(key, !isOutlineDisabled(prop, value));
+        }
+      }
+    }
+  }
+  if (states.size === 0) return false;
+  for (const visible of states.values()) {
+    if (!visible) return false;
+  }
+  return true;
+}
+
+function hasResponsiveImgRule(rules) {
+  let finalMaxWidth = null;
+  for (const rule of rules) {
+    const selectors = splitTopLevelCommas(rule.selector).map((s) => s.toLowerCase());
+    if (!selectors.includes("img")) continue;
+    for (const { prop, value } of rule.declarations) {
+      if (prop !== "max-width") continue;
+      const clean = value.replace(/\s*!important\s*$/i, "").trim().toLowerCase();
+      if (rule.atRules.length === 0) {
+        finalMaxWidth = clean;
+      } else if (clean === "none") {
+        return false;
+      }
+    }
+  }
+  return finalMaxWidth !== null && /^100%$|^min\(\s*100%\s*,/.test(finalMaxWidth);
+}
+
+function hasBodyOverflowWrap(rules) {
+  let finalVal = null;
+  for (const rule of rules) {
+    const selectors = splitTopLevelCommas(rule.selector).map((s) => s.toLowerCase());
+    if (!selectors.includes("body")) continue;
+    if (rule.atRules.length > 0) continue;
+    for (const { prop, value } of rule.declarations) {
+      if (prop === "overflow-wrap" || prop === "word-wrap") {
+        finalVal = value.replace(/\s*!important\s*$/i, "").trim().toLowerCase();
+      }
+    }
+  }
+  return finalVal !== null && finalVal !== "normal";
+}
+
+function isValidSitemapXml(sitemap, expectedSiteUrl, allowedUrls) {
+  let rest = sitemap.trim();
+  if (rest.startsWith("<?xml")) {
+    const declEnd = rest.indexOf("?>");
+    if (declEnd === -1) return false;
+    rest = rest.slice(declEnd + 2).trim();
+  }
+  const openRoot = rest.match(/^<urlset\b([^>]*)>/);
+  if (!openRoot || !rest.endsWith("</urlset>")) return false;
+  if (!/\bxmlns\s*=\s*(?:"http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9"|'http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9')/.test(openRoot[1])) {
+    return false;
+  }
+  const inner = rest.slice(openRoot[0].length, rest.length - "</urlset>".length);
+
+  // Strict balanced-tag validation of <urlset> children.
+  const ALLOWED_URL_CHILDREN = new Set(["loc", "lastmod", "changefreq", "priority"]);
+  const stack = ["urlset"];
+  const locs = [];
+  let currentLeafText = "";
+  let i = 0;
+
+  while (i < inner.length) {
+    if (inner[i] === "<") {
+      if (inner.startsWith("<!--", i)) {
+        const end = inner.indexOf("-->", i + 4);
+        if (end === -1) return false;
+        i = end + 3;
+        continue;
+      }
+      const closeMatch = inner.slice(i).match(/^<\/([A-Za-z][A-Za-z0-9:-]*)\s*>/);
+      if (closeMatch) {
+        const name = closeMatch[1];
+        if (stack.length < 2 || stack[stack.length - 1] !== name) return false;
+        if (name === "loc") {
+          // Reject raw unescaped '&' inside XML text.
+          if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(currentLeafText)) {
+            return false;
+          }
+          locs.push(decodeHtmlEntities(currentLeafText.trim()));
+        }
+        currentLeafText = "";
+        stack.pop();
+        i += closeMatch[0].length;
+        continue;
+      }
+      const openMatch = inner.slice(i).match(/^<([A-Za-z][A-Za-z0-9:-]*)(?:\s[^<>]*)?(\/?)>/);
+      if (!openMatch) return false;
+      const name = openMatch[1];
+      const selfClosing = openMatch[2] === "/";
+      const parent = stack[stack.length - 1];
+      if (parent === "urlset" && name === "url") {
+        if (selfClosing) return false;
+        stack.push("url");
+      } else if (parent === "url" && ALLOWED_URL_CHILDREN.has(name)) {
+        if (!selfClosing) {
+          stack.push(name);
+          currentLeafText = "";
+        }
+      } else {
+        return false;
+      }
+      i += openMatch[0].length;
+      continue;
+    }
+
+    const nextLt = inner.indexOf("<", i);
+    const chunk = nextLt === -1 ? inner.slice(i) : inner.slice(i, nextLt);
+    const top = stack[stack.length - 1];
+    if (top === "urlset" || top === "url") {
+      if (chunk.trim() !== "") return false;
+    } else {
+      if (chunk.includes(">")) return false;
+      currentLeafText += chunk;
+    }
+    i = nextLt === -1 ? inner.length : nextLt;
+  }
+
+  if (stack.length !== 1 || stack[0] !== "urlset") return false;
+  if (!locs.includes(expectedSiteUrl)) return false;
+  for (const loc of locs) {
+    if (!allowedUrls.has(loc)) return false;
+  }
+  return true;
 }
 
 function scoreDimensions(findings) {
@@ -327,8 +929,9 @@ export async function auditSite(outPath, factsPath, options = {}) {
   const { facts: parsedFacts } = await readFactsFile(factsPath);
   const facts = validateFacts(parsedFacts);
 
+  const hasDesign = options?.designPath !== undefined && options?.designPath !== null;
   let resolvedColors;
-  if (options?.designPath !== undefined && options?.designPath !== null) {
+  if (hasDesign) {
     const { design: parsedDesign } = await readDesignFile(options.designPath);
     const validDesign = validateDesign(parsedDesign);
     resolvedColors = resolveDesign(validDesign, facts.brand).colors;
@@ -352,11 +955,21 @@ export async function auditSite(outPath, factsPath, options = {}) {
   if (!outInfo.isDirectory()) {
     throw new SiteEngineError("Output path is not a folder.");
   }
-  const entries = await readdir(outAbs);
+  let entries;
+  try {
+    entries = await readdir(outAbs);
+  } catch {
+    throw new SiteEngineError("Output folder could not be read.");
+  }
   if (entries.length === 0) {
     throw new SiteEngineError("Output folder is empty. Run build.mjs first.");
   }
-  const outReal = await realpath(outAbs);
+  let outReal;
+  try {
+    outReal = await realpath(outAbs);
+  } catch {
+    throw new SiteEngineError("Output folder could not be resolved.");
+  }
   await assertNoSymlinksInTree(outReal, outReal);
 
   const findings = [];
@@ -385,15 +998,32 @@ export async function auditSite(outPath, factsPath, options = {}) {
   const robots = robotsBuf ? robotsBuf.toString("utf8") : "";
   const allowedUrls = allowedUrlSet(facts);
 
+  const htmlTokens = html ? scanHtml(html) : [];
+  const openTokens = htmlTokens.filter((t) => t.type === "open");
+  const scriptTokens = htmlTokens.filter((t) => t.type === "script");
+  const cssRules = css ? extractCssRules(css) : [];
+
   // 1. privacyExport checks
-  for (const [name, content] of [
-    ["index.html", html],
-    ["site.css", css],
-    ["sitemap.xml", sitemap],
-    ["robots.txt", robots],
+  if (html) {
+    const badHtmlUrls = findUnallowlistedUrlsInHtml(htmlTokens, allowedUrls);
+    if (badHtmlUrls.length > 0) {
+      add(
+        "unallowlisted-url",
+        "privacyExport",
+        "P0",
+        "index.html",
+        `Unallowlisted URL found in index.html: ${badHtmlUrls.join(", ")}`,
+        "Remove external hosts, CDNs, fonts, or trackers; only facts links and standard schema/sitemap namespaces are allowed.",
+      );
+    }
+  }
+  for (const [name, content, opts] of [
+    ["site.css", css, { isCss: true }],
+    ["sitemap.xml", sitemap, { decodeXml: true }],
+    ["robots.txt", robots, {}],
   ]) {
     if (!content) continue;
-    const badUrls = findUnallowlistedUrls(content, allowedUrls);
+    const badUrls = findUnallowlistedUrlsInPlain(content, allowedUrls, opts);
     if (badUrls.length > 0) {
       add(
         "unallowlisted-url",
@@ -407,48 +1037,73 @@ export async function auditSite(outPath, factsPath, options = {}) {
   }
 
   if (html) {
-    const htmlNoScripts = stripScriptBlocks(html);
+    let flaggedProtoRel = false;
+    let flaggedUnsafeScheme = false;
+    const foundForbidden = new Set();
 
-    // Protocol-relative URLs in HTML attributes (quoted or unquoted)
-    const protoRelAttr = htmlNoScripts.match(
-      /\b(?:href|src|action|content)\s*=\s*(?:["']\s*\/\/[^"']+["']|\/\/[^\s>]+)/gi,
-    );
-    if (protoRelAttr) {
-      add("protocol-relative-url", "privacyExport", "P0", "index.html", `Protocol-relative URL found in index.html: ${protoRelAttr[0]}`, "Remove protocol-relative URLs from HTML.");
-    }
+    const inspectUrlValue = (attrName, rawVal) => {
+      const candidates =
+        attrName === "srcset" || attrName === "imagesrcset"
+          ? rawVal.split(",").map((part) => part.trim().split(/\s+/, 1)[0] ?? "")
+          : [rawVal];
+      for (const candidate of candidates) {
+        const trimmed = candidate.trimStart();
+        const compact = candidate.replace(/[\u0000-\u0020]+/g, "");
+        if (!flaggedProtoRel && trimmed.startsWith("//")) {
+          flaggedProtoRel = true;
+          add("protocol-relative-url", "privacyExport", "P0", "index.html", `Protocol-relative URL found in ${attrName} attribute: ${trimmed}`, "Remove protocol-relative URLs from HTML.");
+        }
+        if (!flaggedUnsafeScheme && /^(?:javascript|data):/i.test(compact)) {
+          flaggedUnsafeScheme = true;
+          add("unsafe-uri-scheme", "privacyExport", "P0", "index.html", `Unsafe URI scheme found in ${attrName} attribute.`, "Remove javascript: and data: URIs.");
+        }
+      }
+    };
 
-    // javascript: or data: URIs in HTML attributes (quoted or unquoted)
-    const badSchemeAttr = htmlNoScripts.match(
-      /\b(?:href|src|action)\s*=\s*(?:["']\s*(?:javascript|data):[^"']*["']|(?:javascript|data):[^\s>]+)/gi,
-    );
-    if (badSchemeAttr) {
-      add("unsafe-uri-scheme", "privacyExport", "P0", "index.html", `Unsafe URI scheme found in index.html: ${badSchemeAttr[0]}`, "Remove javascript: and data: URIs.");
-    }
+    for (const tok of [...openTokens, ...scriptTokens]) {
+      if (tok.type === "open" && FORBIDDEN_HTML_TAGS.has(tok.name)) {
+        foundForbidden.add(`<${tok.name}>`);
+      }
 
-    // Forbidden HTML elements
-    const forbiddenTags = htmlNoScripts.match(/<(?:iframe|object|embed|form|style|svg)\b/gi);
-    if (forbiddenTags) {
-      add("forbidden-html-tag", "privacyExport", "P0", "index.html", `Forbidden HTML element found: ${[...new Set(forbiddenTags.map((t) => t.toLowerCase()))].join(", ")}`, "Remove embedded frames, forms, inline styles, and inline SVGs.");
-    }
-
-    // Inline event handlers (on*=) on HTML tags
-    const openTags = htmlNoScripts.match(/<[A-Za-z][^>]*>/g) ?? [];
-    for (const tag of openTags) {
-      const attrs = parseAttributes(tag);
-      for (const attrName of attrs.keys()) {
-        if (/^on[a-z]+$/.test(attrName)) {
+      // Inline event handlers (on*=) and URL-bearing attributes on any tag (checking all occurrences)
+      let flaggedHandlerOnTag = false;
+      for (const { name: attrName, value } of tok.allAttrs) {
+        if (!flaggedHandlerOnTag && /^on[a-z]+$/.test(attrName)) {
+          flaggedHandlerOnTag = true;
           add("inline-event-handler", "privacyExport", "P0", "index.html", `Inline event handler attribute "${attrName}" is not allowed.`, "Remove inline JavaScript event handlers.");
-          break;
+        }
+        if (URL_ATTRS.has(attrName)) {
+          inspectUrlValue(attrName, value);
+        }
+      }
+
+      // Disallow <meta http-equiv="refresh"> and unsafe URLs in http-equiv content
+      if (tok.type === "open" && tok.name === "meta") {
+        const hasRefresh = tok.allAttrs.some(
+          (a) => a.name === "http-equiv" && a.value.trim().toLowerCase() === "refresh",
+        );
+        const hasHttpEquiv = tok.allAttrs.some((a) => a.name === "http-equiv");
+        if (hasRefresh) {
+          add("meta-refresh", "privacyExport", "P0", "index.html", '<meta http-equiv="refresh"> redirects are not allowed.', "Remove meta refresh tags from index.html.");
+        } else if (hasHttpEquiv) {
+          for (const { name: attrName, value } of tok.allAttrs) {
+            if (attrName !== "content") continue;
+            const urlParam = value.match(/\burl\s*=\s*['"]?([^'";\s]+)/i);
+            if (urlParam) inspectUrlValue("content", urlParam[1]);
+          }
         }
       }
     }
 
+    if (foundForbidden.size > 0) {
+      add("forbidden-html-tag", "privacyExport", "P0", "index.html", `Forbidden HTML element found: ${[...foundForbidden].join(", ")}`, "Remove base tags, embedded frames, forms, inline styles, and inline SVGs.");
+    }
+
     // <link> allowlist
-    const linkTags = htmlNoScripts.match(/<link\b[^>]*>/gi) ?? [];
-    for (const tag of linkTags) {
-      const attrs = parseAttributes(tag);
-      const rel = (attrs.get("rel") ?? "").toLowerCase();
-      const href = (attrs.get("href") ?? "").replaceAll("&amp;", "&");
+    for (const tok of openTokens) {
+      if (tok.name !== "link") continue;
+      const rel = (tok.attrs.get("rel") ?? "").trim().toLowerCase();
+      const href = (tok.attrs.get("href") ?? "").trim();
       const okCanonical = rel === "canonical" && href === facts.siteUrl;
       const okStylesheet = rel === "stylesheet" && href === "site.css";
       if (!okCanonical && !okStylesheet) {
@@ -456,29 +1111,28 @@ export async function auditSite(outPath, factsPath, options = {}) {
       }
     }
 
-    // Referrer meta tag
-    const metaTags = htmlNoScripts.match(/<meta\b[^>]*>/gi) ?? [];
-    const hasNoReferrer = metaTags.some((tag) => {
-      const attrs = parseAttributes(tag);
-      return attrs.get("name")?.toLowerCase() === "referrer" && attrs.get("content")?.toLowerCase() === "no-referrer";
-    });
-    if (!hasNoReferrer) {
-      add("missing-referrer-policy", "privacyExport", "P0", "index.html", 'Missing <meta name="referrer" content="no-referrer">.', 'Add <meta name="referrer" content="no-referrer"> to <head>.');
+    // Referrer meta tag: require >= 1 and EVERY referrer meta must be no-referrer
+    const referrerMetas = openTokens.filter(
+      (tok) => tok.name === "meta" && (tok.attrs.get("name") ?? "").trim().toLowerCase() === "referrer",
+    );
+    const referrerValid =
+      referrerMetas.length > 0 &&
+      referrerMetas.every((tok) => (tok.attrs.get("content") ?? "").trim().toLowerCase() === "no-referrer");
+    if (!referrerValid) {
+      add("missing-referrer-policy", "privacyExport", "P0", "index.html", 'Missing or overridden <meta name="referrer" content="no-referrer">.', 'Keep only <meta name="referrer" content="no-referrer"> in <head>.');
     }
 
     // Script & JSON-LD integrity
-    const openScriptCount = (html.match(/<script\b/gi) ?? []).length;
-    const scriptMatches = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-    if (openScriptCount !== 1 || scriptMatches.length !== 1) {
-      add("script-count", "privacyExport", "P0", "index.html", `Expected exactly 1 <script> block (JSON-LD), found ${Math.max(openScriptCount, scriptMatches.length)}.`, "Keep only the single application/ld+json script block.");
+    if (scriptTokens.length !== 1 || !scriptTokens[0].closed) {
+      add("script-count", "privacyExport", "P0", "index.html", `Expected exactly 1 closed <script> block (JSON-LD), found ${scriptTokens.length}.`, "Keep only the single application/ld+json script block.");
     } else {
-      const attrs = parseAttributes(`<script${scriptMatches[0][1]}>`);
-      const scriptBody = scriptMatches[0][2];
-      if ((attrs.get("type") ?? "").toLowerCase() !== "application/ld+json" || attrs.has("src")) {
+      const scriptTok = scriptTokens[0];
+      const hasSrc = scriptTok.allAttrs.some((a) => a.name === "src");
+      if ((scriptTok.attrs.get("type") ?? "").trim().toLowerCase() !== "application/ld+json" || hasSrc) {
         add("invalid-script-tag", "privacyExport", "P0", "index.html", "The single <script> block must be an inline application/ld+json block.", "Remove external script sources or non-JSON-LD script types.");
       } else {
         try {
-          const ld = JSON.parse(scriptBody);
+          const ld = JSON.parse(scriptTok.body);
           const expectedType = facts.location && typeof facts.location === "object" ? "LocalBusiness" : "Organization";
           if (
             ld["@context"] !== "https://schema.org" ||
@@ -514,17 +1168,12 @@ export async function auditSite(outPath, factsPath, options = {}) {
     }
   }
 
-  if (sitemap) {
-    const expectedLoc = `<loc>${escapeText(facts.siteUrl)}</loc>`;
-    if (
-      !sitemap.includes('xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"') ||
-      !sitemap.includes(expectedLoc)
-    ) {
-      add("invalid-sitemap", "privacyExport", "P0", "sitemap.xml", "sitemap.xml is missing required namespace or siteUrl entry.", "Regenerate sitemap.xml with build.mjs.");
-    }
+  if (sitemap && !isValidSitemapXml(sitemap, facts.siteUrl, allowedUrls)) {
+    add("invalid-sitemap", "privacyExport", "P0", "sitemap.xml", "sitemap.xml is malformed or missing required namespace/siteUrl entry.", "Regenerate sitemap.xml with build.mjs.");
   }
 
   // Image metadata check in --out/images
+  const checkedImagePaths = new Set();
   const imagesDir = path.join(outReal, "images");
   let imagesDirInfo = null;
   try {
@@ -533,10 +1182,17 @@ export async function auditSite(outPath, factsPath, options = {}) {
     if (error.code !== "ENOENT") throw new SiteEngineError("Could not inspect images folder.");
   }
   if (imagesDirInfo?.isDirectory()) {
-    const imageFiles = (await readdir(imagesDir)).sort();
+    let imageFiles;
+    try {
+      imageFiles = (await readdir(imagesDir)).sort();
+    } catch {
+      throw new SiteEngineError("Could not read images folder.");
+    }
     for (const fileName of imageFiles) {
       const rel = `images/${fileName}`;
-      const buf = await readRegularFileNoFollow(path.join(imagesDir, fileName), rel, MAX_IMAGE_BYTES);
+      const fullImg = path.join(imagesDir, fileName);
+      checkedImagePaths.add(fullImg);
+      const buf = await readRegularFileNoFollow(fullImg, rel, MAX_IMAGE_BYTES);
       if (!buf) continue;
       const check = checkCleanImageBytes(buf);
       if (!check.ok) {
@@ -546,23 +1202,37 @@ export async function auditSite(outPath, factsPath, options = {}) {
   }
 
   // 2. accessibility checks
-  const { vars: rootVars, colorSchemeValue } = extractRootVars(css);
+  const { vars: rootVars, colorSchemeValue } = extractRootVars(cssRules);
 
   if (html) {
-    const htmlNoScripts = stripScriptBlocks(html);
-    const htmlTag = htmlNoScripts.match(/<html\b[^>]*>/i);
-    const lang = htmlTag ? (parseAttributes(htmlTag[0]).get("lang") ?? "").trim() : "";
+    const htmlTok = openTokens.find((tok) => tok.name === "html");
+    const lang = (htmlTok?.attrs.get("lang") ?? "").trim();
     if (!lang) {
-      add("missing-lang", "accessibility", "P1", "index.html", 'Missing non-empty lang attribute on <html>.', 'Set <html lang="en"> (or the page language).');
+      add("missing-lang", "accessibility", "P1", "index.html", "Missing non-empty lang attribute on <html>.", 'Set <html lang="en"> (or the page language).');
     }
 
-    const titleMatch = htmlNoScripts.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-    if (!titleMatch || titleMatch[1].trim() === "") {
+    // <title> text (ignoring HTML comments)
+    let inTitle = false;
+    let sawTitle = false;
+    let titleText = "";
+    for (const tok of htmlTokens) {
+      if (tok.type === "open" && tok.name === "title" && !sawTitle) {
+        inTitle = true;
+        sawTitle = true;
+      } else if (tok.type === "close" && tok.name === "title" && inTitle) {
+        inTitle = false;
+      } else if (inTitle && tok.type === "text") {
+        titleText += tok.text;
+      }
+    }
+    if (!sawTitle || titleText.trim() === "") {
       add("missing-title", "accessibility", "P1", "index.html", "Missing non-empty <title> element.", "Add a descriptive <title> in <head>.");
     }
 
     // Headings hierarchy
-    const headingLevels = [...htmlNoScripts.matchAll(/<h([1-6])\b[^>]*>/gi)].map((m) => Number(m[1]));
+    const headingLevels = openTokens
+      .filter((tok) => /^h[1-6]$/.test(tok.name))
+      .map((tok) => Number(tok.name[1]));
     const h1Count = headingLevels.filter((lvl) => lvl === 1).length;
     if (h1Count !== 1) {
       add("h1-count", "accessibility", "P1", "index.html", `Expected exactly one <h1>, found ${h1Count}.`, "Use a single <h1> for the business name.");
@@ -576,56 +1246,87 @@ export async function auditSite(outPath, factsPath, options = {}) {
 
     // Skip link & target id
     const allIds = new Set();
-    for (const tag of htmlNoScripts.match(/<[A-Za-z][^>]*>/g) ?? []) {
-      const id = parseAttributes(tag).get("id");
+    for (const tok of openTokens) {
+      const id = tok.attrs.get("id");
       if (id) allIds.add(id);
     }
-    const anchorTags = htmlNoScripts.match(/<a\b[^>]*>/gi) ?? [];
-    const skipAnchor = anchorTags.find((tag) => {
-      const attrs = parseAttributes(tag);
-      return (attrs.get("class") ?? "").split(/\s+/).includes("skip") || (attrs.get("href") ?? "").startsWith("#");
+    const anchorTokens = openTokens.filter((tok) => tok.name === "a");
+    const skipAnchor = anchorTokens.find((tok) => {
+      const classes = (tok.attrs.get("class") ?? "").split(/\s+/);
+      const href = tok.attrs.get("href") ?? "";
+      return classes.includes("skip") || href.startsWith("#");
     });
-    const skipHref = skipAnchor ? parseAttributes(skipAnchor).get("href") ?? "" : "";
+    const skipHref = skipAnchor ? skipAnchor.attrs.get("href") ?? "" : "";
     if (!skipAnchor || !skipHref.startsWith("#") || !allIds.has(skipHref.slice(1))) {
       add("missing-skip-link", "accessibility", "P1", "index.html", "Missing skip-to-content link pointing to an existing element id.", 'Add <a class="skip" href="#content"> pointing to <main id="content">.');
     }
 
     // External <a> rel="noopener noreferrer"
-    for (const tag of anchorTags) {
-      const attrs = parseAttributes(tag);
-      const href = (attrs.get("href") ?? "").trim();
-      if (/^https:\/\//i.test(href)) {
-        const relTokens = new Set((attrs.get("rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean));
+    for (const tok of anchorTokens) {
+      const href = (tok.attrs.get("href") ?? "").trim();
+      if (/^https?:\/\//i.test(href)) {
+        const relTokens = new Set((tok.attrs.get("rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean));
         if (!relTokens.has("noopener") || !relTokens.has("noreferrer")) {
           add("external-link-rel", "accessibility", "P1", "index.html", `External link "${href}" is missing rel="noopener noreferrer".`, 'Add rel="noopener noreferrer" to every external link.');
         }
       }
     }
 
-    // <img> alt & src existence/path safety
-    const imgTags = htmlNoScripts.match(/<img\b[^>]*>/gi) ?? [];
-    for (const tag of imgTags) {
-      const attrs = parseAttributes(tag);
-      const src = (attrs.get("src") ?? "").trim();
-      const alt = (attrs.get("alt") ?? "").trim();
+    // <img> alt & local src existence/path safety
+    const checkLocalImgPath = async (src) => {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
+        add(
+          "external-img-src",
+          "privacyExport",
+          "P0",
+          "index.html",
+          `Image src "${src}" must be a local file inside the output folder, not an external or scheme URI.`,
+          "Bundle local images via build.mjs so every <img> points to a local file in images/.",
+        );
+        return;
+      }
+      if (
+        src.includes("\\") ||
+        src.includes("?") ||
+        src.includes("#") ||
+        path.posix.isAbsolute(src) ||
+        src.split("/").some((seg) => seg === ".." || seg === "" || seg === ".")
+      ) {
+        throw new SiteEngineError(`Image path escapes output folder: ${src}`);
+      }
+      const fullImg = path.resolve(outReal, src);
+      if (!isInside(outReal, fullImg)) {
+        throw new SiteEngineError(`Image path escapes output folder: ${src}`);
+      }
+      const existsBuf = await readRegularFileNoFollow(fullImg, src, MAX_IMAGE_BYTES);
+      if (!existsBuf) {
+        add("missing-img-file", "accessibility", "P1", "index.html", `Referenced image file is missing: ${src}`, "Rebuild with build.mjs so every referenced image exists.");
+      } else if (!checkedImagePaths.has(fullImg)) {
+        checkedImagePaths.add(fullImg);
+        const check = checkCleanImageBytes(existsBuf);
+        if (!check.ok) {
+          add("image-metadata", "privacyExport", "P0", src, `${src}: ${check.reason}`, "Strip image metadata by rebuilding with build.mjs.");
+        }
+      }
+    };
+
+    for (const tok of openTokens) {
+      if (tok.name !== "img") continue;
+      const src = (tok.attrs.get("src") ?? "").trim();
+      const alt = (tok.attrs.get("alt") ?? "").trim();
       if (!alt) {
         add("missing-img-alt", "accessibility", "P1", "index.html", `Image "${src || "(unknown)"}" is missing non-empty alt text.`, "Provide descriptive alt text for every image.");
       }
-      if (src && !/^(?:https?:|data:|javascript:|\/\/)/i.test(src)) {
-        if (
-          src.includes("\\") ||
-          path.posix.isAbsolute(src) ||
-          src.split("/").some((seg) => seg === ".." || seg === "" || seg === ".")
-        ) {
-          throw new SiteEngineError(`Image path escapes output folder: ${src}`);
-        }
-        const fullImg = path.resolve(outReal, src);
-        if (!isInside(outReal, fullImg)) {
-          throw new SiteEngineError(`Image path escapes output folder: ${src}`);
-        }
-        const existsBuf = await readRegularFileNoFollow(fullImg, src, MAX_IMAGE_BYTES);
-        if (!existsBuf) {
-          add("missing-img-file", "accessibility", "P1", "index.html", `Referenced image file is missing: ${src}`, "Rebuild with build.mjs so every referenced image exists.");
+      if (!src) {
+        add("missing-img-src", "accessibility", "P1", "index.html", "Image is missing a non-empty src attribute.", "Set src to a local image file inside the output folder.");
+      } else {
+        await checkLocalImgPath(src);
+      }
+      const srcset = (tok.attrs.get("srcset") ?? "").trim();
+      if (srcset) {
+        for (const part of srcset.split(",")) {
+          const candidate = part.trim().split(/\s+/, 1)[0] ?? "";
+          if (candidate) await checkLocalImgPath(candidate);
         }
       }
     }
@@ -684,8 +1385,7 @@ export async function auditSite(outPath, factsPath, options = {}) {
       checkContrastPairs(cssPalette, "css");
     }
 
-    const focusMatch = stripCssComments(css).match(/:focus-visible\s*\{([^}]*)\}/i);
-    if (!focusMatch || /outline\s*:\s*(?:none|0)\b/i.test(focusMatch[1])) {
+    if (!hasValidFocusVisible(cssRules)) {
       add("missing-focus-visible", "accessibility", "P1", "site.css", "Missing visible :focus-visible outline rule in site.css.", "Keep a visible :focus-visible outline using var(--accent).");
     }
   }
@@ -708,14 +1408,29 @@ export async function auditSite(outPath, factsPath, options = {}) {
       );
     } else {
       const mismatches = [];
-      for (const [token, expected] of [
+      const expectedPairs = [
         ["--bg", resolvedColors.background],
         ["--text", resolvedColors.text],
         ["--accent", resolvedColors.accent],
-      ]) {
-        const actual = normalizeHex(rootVars.get(token));
+      ];
+      if (hasDesign) {
+        expectedPairs.push(
+          ["--se-surface", resolvedColors.surface],
+          ["--se-muted", resolvedColors.muted],
+          ["--se-border", resolvedColors.border],
+        );
+      }
+      for (const [token, expected] of expectedPairs) {
+        const rawActual = rootVars.get(token);
+        const actual = normalizeHex(rawActual);
         if (actual !== expected) {
-          mismatches.push(`${token} is ${actual ?? rootVars.get(token)} (expected ${expected})`);
+          mismatches.push(`${token} is ${actual ?? rawActual ?? "missing"} (expected ${expected})`);
+        }
+      }
+      if (!hasDesign) {
+        const extraDesignTokens = [...rootVars.keys()].filter((k) => k.startsWith("--se-"));
+        if (extraDesignTokens.length > 0) {
+          mismatches.push(`site.css declares design tokens (${extraDesignTokens.slice(0, 3).join(", ")}) without --design`);
         }
       }
       if (mismatches.length > 0) {
@@ -730,9 +1445,16 @@ export async function auditSite(outPath, factsPath, options = {}) {
       }
     }
 
-    const nonRootCss = stripRootBlocks(css);
-    const rawHexes = nonRootCss.match(/#(?:[0-9a-f]{3}|[0-9a-f]{6})\b/gi);
-    if (rawHexes && rawHexes.length > 0) {
+    const rawHexes = [];
+    for (const rule of cssRules) {
+      const selectors = splitTopLevelCommas(rule.selector).map((s) => s.toLowerCase());
+      if (selectors.every((s) => s === ":root")) continue;
+      for (const { value } of rule.declarations) {
+        const found = value.match(/#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})\b/gi);
+        if (found) rawHexes.push(...found);
+      }
+    }
+    if (rawHexes.length > 0) {
       add(
         "untokenized-hex",
         "themingTokens",
@@ -746,10 +1468,11 @@ export async function auditSite(outPath, factsPath, options = {}) {
 
   // 4. responsiveMotion checks
   if (html) {
-    const metaTags = stripScriptBlocks(html).match(/<meta\b[^>]*>/gi) ?? [];
-    const viewportTag = metaTags.find((tag) => parseAttributes(tag).get("name")?.toLowerCase() === "viewport");
-    const viewportContent = viewportTag ? parseAttributes(viewportTag).get("content") ?? "" : "";
-    if (!viewportTag || !viewportContent.trim()) {
+    const viewportTok = openTokens.find(
+      (tok) => tok.name === "meta" && (tok.attrs.get("name") ?? "").trim().toLowerCase() === "viewport",
+    );
+    const viewportContent = viewportTok ? viewportTok.attrs.get("content") ?? "" : "";
+    if (!viewportTok || !viewportContent.trim()) {
       add("missing-viewport", "responsiveMotion", "P1", "index.html", 'Missing <meta name="viewport"> tag.', 'Include <meta name="viewport" content="width=device-width, initial-scale=1">.');
     } else if (/user-scalable\s*=\s*(?:no|0)\b|maximum-scale\s*=\s*1(?:\.0+)?\b/i.test(viewportContent)) {
       add("viewport-disables-zoom", "responsiveMotion", "P1", "index.html", "Viewport meta tag disables pinch-to-zoom.", "Remove user-scalable=no and maximum-scale=1 from viewport meta.");
@@ -757,26 +1480,37 @@ export async function auditSite(outPath, factsPath, options = {}) {
   }
 
   if (css) {
-    const cleanCss = stripCssComments(css);
-    const imgRuleMatch = cleanCss.match(/(?:^|[}\s])img\s*\{([^}]*)\}/i);
-    if (!imgRuleMatch || !/max-width\s*:\s*100%/i.test(imgRuleMatch[1])) {
+    if (!hasResponsiveImgRule(cssRules)) {
       add("missing-responsive-img", "responsiveMotion", "P1", "site.css", "Missing img { max-width: 100%; } rule.", "Add max-width: 100%; height: auto; to img rules.");
     }
-    const bodyRuleMatch = cleanCss.match(/(?:^|[}\s])body\s*\{([^}]*)\}/i);
-    if (!bodyRuleMatch || !/overflow-wrap\s*:/i.test(bodyRuleMatch[1])) {
+    if (!hasBodyOverflowWrap(cssRules)) {
       add("missing-overflow-wrap", "responsiveMotion", "P2", "site.css", "Missing overflow-wrap guard on body.", "Add overflow-wrap: anywhere; on body to prevent horizontal overflow.");
     }
-    if (!hasBoundedMeasure(css, rootVars)) {
+    if (!hasBoundedMeasure(cssRules, rootVars)) {
       add("unbounded-measure", "responsiveMotion", "P2", "site.css", "Missing bounded reading measure (<= 75ch or <= 48rem).", "Constrain container width to <= 75ch or <= 48rem.");
     }
-    const bodySizeRem = parseBodyFontSizeRem(css, rootVars);
+    const bodySizeRem = checkBodyFontSize(cssRules, rootVars);
     if (bodySizeRem === null || bodySizeRem < 1.0) {
       add("small-body-font", "responsiveMotion", "P1", "site.css", `Body font-size is below 1rem (${bodySizeRem === null ? "missing" : `${bodySizeRem}rem`}).`, "Set body font-size to at least 1rem (16px).");
     }
 
-    const outsideReducedMotion = stripReducedMotionBlocks(css);
-    const hasMotion = /\b(?:transition|animation)(?:-[a-z]+)?\s*:/i.test(outsideReducedMotion);
-    const hasReducedMotionGuard = /@media[^{]*prefers-reduced-motion\s*:\s*reduce/i.test(cleanCss);
+    const isReducedMotionAt = (at) => /@media\b[^{]*prefers-reduced-motion\s*:\s*reduce/i.test(at);
+    let hasMotion = false;
+    let hasReducedMotionGuard = false;
+    for (const rule of cssRules) {
+      if (rule.atRules.some(isReducedMotionAt)) {
+        hasReducedMotionGuard = true;
+        continue;
+      }
+      for (const { prop, value } of rule.declarations) {
+        if (/^(?:transition|animation)(?:-[a-z]+)?$/.test(prop)) {
+          const clean = value.replace(/\s*!important\s*$/i, "").trim().toLowerCase();
+          if (clean !== "none" && clean !== "0s" && clean !== "0ms") {
+            hasMotion = true;
+          }
+        }
+      }
+    }
     if (hasMotion && !hasReducedMotionGuard) {
       add(
         "missing-reduced-motion",
@@ -791,51 +1525,51 @@ export async function auditSite(outPath, factsPath, options = {}) {
 
   // 5. craftFloor checks
   if (css) {
-    const cleanCss = stripCssComments(css);
-    if (/(?:-webkit-)?background-clip\s*:\s*text\b/i.test(cleanCss)) {
-      add("craft-gradient-text", "craftFloor", "P2", "site.css", "Gradient text (background-clip: text) violates craft-floor guidelines.", "Use solid WCAG AA text colors instead of clipped gradients.");
-    }
+    let flaggedGradientText = false;
+    let flaggedGlowHalo = false;
+    let flaggedSideStripe = false;
 
-    const shadowRe = /box-shadow\s*:\s*([^;]+)/gi;
-    let shadowMatch;
-    while ((shadowMatch = shadowRe.exec(cleanCss)) !== null) {
-      if (hasGlowHaloShadow(shadowMatch[1])) {
-        add("craft-glow-halo", "craftFloor", "P2", "site.css", "Decorative colored glow box-shadow violates craft-floor guidelines.", "Use flat, hairline, or subtle neutral elevation shadows instead of glow halos.");
-        break;
-      }
-    }
-
-    const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
-    let ruleMatch;
-    while ((ruleMatch = ruleRe.exec(cleanCss)) !== null) {
-      const selector = ruleMatch[1].trim();
-      const decls = ruleMatch[2];
-      if (!/(?:^|[\s>+~,])(?:section|article|li|\.card)(?:$|[\s>+~,:.[])/i.test(selector)) {
-        continue;
-      }
-      const stripeShorthand = /border-(?:left|inline-start)\s*:\s*([^;]+)/gi;
-      let stripeMatch;
-      let flagged = false;
-      while ((stripeMatch = stripeShorthand.exec(decls)) !== null) {
-        const val = stripeMatch[1];
-        const widthToken = val.match(/(\d+(?:\.\d+)?(?:px|rem|em))/i);
-        const px = widthToken ? parseLengthPx(widthToken[1]) : null;
-        if (px !== null && px >= 3 && isChromaticColor(val)) {
-          add("craft-side-stripe", "craftFloor", "P3", "site.css", `Decorative accent side-stripe border found on "${selector}".`, "Remove decorative accent left-stripe borders on cards or sections.");
-          flagged = true;
-          break;
+    for (const rule of cssRules) {
+      for (const { prop, value } of rule.declarations) {
+        if (!flaggedGradientText && (prop === "background-clip" || prop === "-webkit-background-clip") && /\btext\b/i.test(value)) {
+          flaggedGradientText = true;
+          add("craft-gradient-text", "craftFloor", "P2", "site.css", "Gradient text (background-clip: text) violates craft-floor guidelines.", "Use solid WCAG AA text colors instead of clipped gradients.");
+        }
+        if (!flaggedGlowHalo && prop === "box-shadow" && hasGlowHaloShadow(value)) {
+          flaggedGlowHalo = true;
+          add("craft-glow-halo", "craftFloor", "P2", "site.css", "Decorative colored glow box-shadow violates craft-floor guidelines.", "Use flat, hairline, or subtle neutral elevation shadows instead of glow halos.");
         }
       }
-      if (!flagged) {
-        const widthProp = decls.match(/border-(?:left|inline-start)-width\s*:\s*([^;]+)/i);
-        const colorProp = decls.match(/border-(?:left|inline-start)-color\s*:\s*([^;]+)/i);
-        const px = widthProp ? parseLengthPx(widthProp[1]) : null;
-        if (px !== null && px >= 3 && colorProp && isChromaticColor(colorProp[1])) {
-          add("craft-side-stripe", "craftFloor", "P3", "site.css", `Decorative accent side-stripe border found on "${selector}".`, "Remove decorative accent left-stripe borders on cards or sections.");
-          flagged = true;
+
+      if (!flaggedSideStripe) {
+        const selectors = splitTopLevelCommas(rule.selector);
+        const isCardOrSection = selectors.some((sel) =>
+          /(?:^|[\s>+~])(?:section|article|li)(?:$|[\s>+~,:.[#])|\.(?:card)(?:$|[\s>+~,:.[#])/i.test(sel),
+        );
+        if (isCardOrSection) {
+          let widthPx = null;
+          let colorVal = null;
+          for (const { prop, value } of rule.declarations) {
+            if (prop === "border-left" || prop === "border-inline-start") {
+              const widthToken = value.match(/((?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em))/i);
+              const px = widthToken ? parseLengthPx(widthToken[1]) : null;
+              if (px !== null && px >= 3 && isChromaticColor(value)) {
+                add("craft-side-stripe", "craftFloor", "P3", "site.css", `Decorative accent side-stripe border found on "${rule.selector}".`, "Remove decorative accent left-stripe borders on cards or sections.");
+                flaggedSideStripe = true;
+                break;
+              }
+            } else if (prop === "border-left-width" || prop === "border-inline-start-width") {
+              widthPx = parseLengthPx(value.replace(/\s*!important\s*$/i, ""));
+            } else if (prop === "border-left-color" || prop === "border-inline-start-color") {
+              colorVal = value;
+            }
+          }
+          if (!flaggedSideStripe && widthPx !== null && widthPx >= 3 && colorVal && isChromaticColor(colorVal)) {
+            add("craft-side-stripe", "craftFloor", "P3", "site.css", `Decorative accent side-stripe border found on "${rule.selector}".`, "Remove decorative accent left-stripe borders on cards or sections.");
+            flaggedSideStripe = true;
+          }
         }
       }
-      if (flagged) break;
     }
   }
 
