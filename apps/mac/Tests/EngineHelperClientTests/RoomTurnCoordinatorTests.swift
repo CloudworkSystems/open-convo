@@ -2182,6 +2182,114 @@ struct RoomTurnCoordinatorTests {
         #expect(await p22FlushCoord.activeDeliveryRequestIds().isEmpty)
     }
 
+    @Test("Codex PR #379 P2 proofs: bounded background recovery flushes retained replies after rooms-busy clears without helper restart and executes nextDeliveryPlan unless stopped")
+    func codexPR379PendingCommitRecoveryAndNextPlanExecution() async throws {
+        let root = try Self.makeTempRoot("codex-pr379-p2")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let msg = EngineHelperRoomMessage(
+            seq: 1, id: "m1", at: "2026-12-12T00:00:00Z", type: "message",
+            from: EngineHelperRoomAuthor(name: "patrick", kind: .owner, lane: nil),
+            to: ["seat1", "seat2"], body: "@seat1 @seat2 go", replyTo: nil, unavailable: nil, lead: nil
+        )
+
+        // 1. Seat 1 hits `rooms-busy` past all 4 immediate backoffs (6 refusals total), then contention clears
+        //    on attempt 7 WITHOUT any helper restart. Bounded background recovery must flush Seat 1's reply
+        //    (running Seat 1 only ONCE) AND schedule Seat 2 from the returned `nextDeliveryPlan`!
+        let helper = FakeRoomsHelper()
+        let seat1Plan = Self.makeDeliveryPlan(roomId: "room-rec", seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "f1111111-1111-4111-8111-111111111111", attempt: 1, transport: .localOllama, tool: .none)
+        let seat2Plan = Self.makeDeliveryPlan(roomId: "room-rec", seat: "seat2", lane: "ollama", model: "m", deliveryRequestId: "f1111111-1111-4111-8111-111111111112", attempt: 1, transport: .localOllama, tool: .none)
+        await helper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: seat1Plan) }
+
+        let seat1DeliverAttempts = LockedCounter()
+        await helper.setDeliveredHandler { _, reqId, _, _, _, _ in
+            if reqId == seat1Plan.deliveryRequestId {
+                if seat1DeliverAttempts.increment() <= 6 {
+                    throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+                }
+                return EngineHelperRoomDeliveryRecordReply(roomRevision: 4, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: seat2Plan, halted: nil)
+            }
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 5, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: nil, halted: nil)
+        }
+
+        let seat1Runs = LockedCounter()
+        let seat2Runs = LockedCounter()
+        let runner = ClosureRoomLocalModelDispatcher(
+            run: { _, _, _, prompt in
+                if seat1Runs.current == 0 {
+                    _ = seat1Runs.increment()
+                    return .replied("Seat 1 answer preserved across contention")
+                }
+                _ = seat2Runs.increment()
+                return .replied("Seat 2 answered after recovery")
+            },
+            cancel: { _ in },
+            cancelAll: {}
+        )
+        let coord = RoomTurnCoordinator(
+            helper: helper,
+            localModelRunner: runner,
+            scratchParent: root,
+            pendingCommitRetrySchedule: [.milliseconds(20), .milliseconds(20), .milliseconds(40), .milliseconds(80)]
+        )
+        _ = try await coord.say(roomId: "room-rec", body: "@seat1 @seat2 go", expectedRevision: 1)
+        await coord.waitForRoomIdle("room-rec")
+        // Wait for background recovery to flush Seat 1 and run Seat 2.
+        for _ in 0..<80 {
+            let calls = await helper.recordCalls
+            if calls.contains(where: { $0.seat == "seat2" && $0.status == "delivered" }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        await coord.waitForRoomIdle("room-rec")
+        #expect(seat1Runs.current == 1)
+        #expect(seat2Runs.current == 1)
+        #expect(await coord.hasPendingTerminalCommit(in: "room-rec") == false)
+        let calls = await helper.recordCalls
+        #expect(calls.contains { $0.seat == "seat1" && $0.status == "delivered" && $0.body == "Seat 1 answer preserved across contention" })
+        #expect(calls.contains { $0.seat == "seat2" && $0.status == "delivered" && $0.body == "Seat 2 answered after recovery" })
+
+        // 2. If Stop was pressed before a retained commit flushes, the retained reply still saves cleanly
+        //    but Seat 2's `nextDeliveryPlan` MUST NOT be scheduled!
+        let stopHelper = FakeRoomsHelper()
+        let stopSeat1 = Self.makeDeliveryPlan(roomId: "room-rec-stop", seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "f2222222-2222-4222-8222-222222222221", attempt: 1, transport: .localOllama, tool: .none)
+        let stopSeat2 = Self.makeDeliveryPlan(roomId: "room-rec-stop", seat: "seat2", lane: "ollama", model: "m", deliveryRequestId: "f2222222-2222-4222-8222-222222222222", attempt: 1, transport: .localOllama, tool: .none)
+        await stopHelper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: stopSeat1) }
+        let stopAttempts = LockedCounter()
+        await stopHelper.setDeliveredHandler { _, _, _, _, _, _ in
+            if stopAttempts.increment() <= 5 {
+                throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
+            }
+            return EngineHelperRoomDeliveryRecordReply(roomRevision: 4, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: stopSeat2, halted: nil)
+        }
+        let stopRuns = LockedCounter()
+        let stopRunner = ClosureRoomLocalModelDispatcher(
+            run: { _, _, _, _ in
+                _ = stopRuns.increment()
+                return .replied("Seat 1 saved before stop")
+            },
+            cancel: { _ in },
+            cancelAll: {}
+        )
+        let stopCoord = RoomTurnCoordinator(
+            helper: stopHelper,
+            localModelRunner: stopRunner,
+            scratchParent: root,
+            pendingCommitRetrySchedule: []
+        )
+        _ = try await stopCoord.say(roomId: "room-rec-stop", body: "@seat1 @seat2 go", expectedRevision: 1)
+        await stopCoord.waitForRoomIdle("room-rec-stop")
+        #expect(await stopCoord.hasPendingTerminalCommit(in: "room-rec-stop") == true)
+        _ = await stopCoord.stopRoomWithStatus("room-rec-stop")
+        let flushed = await stopCoord.flushPendingTerminalCommits()
+        await stopCoord.waitForRoomIdle("room-rec-stop")
+        #expect(flushed == 1)
+        #expect(stopRuns.current == 1) // Seat 2 MUST NOT have run!
+        let stopCalls = await stopHelper.recordCalls
+        #expect(!stopCalls.contains { $0.seat == "seat2" })
+    }
+
     private final class LockedCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0

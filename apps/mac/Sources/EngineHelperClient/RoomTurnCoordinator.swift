@@ -1470,11 +1470,16 @@ public actor RoomTurnCoordinator {
         let messageSeq: Int
         let seat: String
         let attempt: Int
+        let startStopEpoch: UInt64
+        let startTeardownEpoch: UInt64
         let payload: Payload
     }
 
     private static let roomWorkerStdoutLimitBytes = 256 * 1024
     public static let defaultTurnTimeout: Duration = .seconds(120)
+    public static let defaultPendingCommitRetrySchedule: [Duration] = [
+        .milliseconds(500), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15), .seconds(30)
+    ]
 
     private let helper: any RoomCoordinatorHelperBridging
     private let fencedLauncherProvider: @Sendable () async -> FencedAgentLauncher?
@@ -1487,11 +1492,15 @@ public actor RoomTurnCoordinator {
     private let turnTimeout: Duration
     private let retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)?
     private let workspaceCenter: NotificationCenter?
+    private let pendingCommitRetrySchedule: [Duration]
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
 
     private var activeDeliveries: [String: ActiveDelivery] = [:]
     /// Uncommitted terminal replies/failures retained across transient `rooms-busy` errors (F7).
     private var pendingTerminalCommits: [String: PendingTerminalCommit] = [:]
+    private var inFlightFlushRooms: Set<String> = []
+    private var pendingCommitFlushTask: Task<Void, Never>?
+    private var pendingCommitRecoveryGen: UInt64 = 0
     private var roomTasks: [String: Task<Void, Never>] = [:]
     private var roomStopEpoch: [String: UInt64] = [:]
     /// Monotonic lifecycle counter bumped at the start of `tearDownAllWorkers` so any in-flight
@@ -1517,6 +1526,7 @@ public actor RoomTurnCoordinator {
                 turnTimeout: Duration = RoomTurnCoordinator.defaultTurnTimeout,
                 retryApprovalGate: (@Sendable (EngineHelperRoomDeliveryPlan) async -> Bool)? = nil,
                 workspaceCenter: NotificationCenter? = nil,
+                pendingCommitRetrySchedule: [Duration] = RoomTurnCoordinator.defaultPendingCommitRetrySchedule,
                 log: @escaping @Sendable (_ event: String, _ detail: String) -> Void = { _, _ in }) {
         self.helper = helper
         self.fencedLauncherProvider = fencedLauncherProvider ?? { fencedLauncher }
@@ -1529,7 +1539,12 @@ public actor RoomTurnCoordinator {
         self.turnTimeout = turnTimeout
         self.retryApprovalGate = retryApprovalGate
         self.workspaceCenter = workspaceCenter
+        self.pendingCommitRetrySchedule = pendingCommitRetrySchedule
         self.log = log
+    }
+
+    deinit {
+        pendingCommitFlushTask?.cancel()
     }
 
     /// Updates the verified no-history CLI lane policy for subsequent fenced room turns.
@@ -1584,16 +1599,29 @@ public actor RoomTurnCoordinator {
     }
 
     /// Attempts to flush all retained uncommitted terminal replies/failures without re-running workers (F7).
-    /// Drops entries on permanent contract refusals (`invalid-transition`, `room-not-found`, etc.) while
-    /// retaining only transient busy/helper-disconnected failures (Proof Check Round 4 P2 #2).
+    /// - Schedules any returned `nextDeliveryPlan` under the same Stop/supersession/teardown guards used by `runPlanLoop`.
+    /// - Drops entries on permanent contract refusals (`invalid-transition`, `room-not-found`, etc.) while
+    ///   retaining only transient busy/helper-disconnected failures (Proof Check Round 4 P2 #2).
     @discardableResult
     public func flushPendingTerminalCommits() async -> Int {
         var flushed = 0
-        for (roomId, commit) in pendingTerminalCommits {
+        let snapshot = Array(pendingTerminalCommits)
+        for (roomId, commit) in snapshot {
+            if inFlightFlushRooms.contains(roomId) { continue }
+            guard let current = pendingTerminalCommits[roomId],
+                  current.deliveryRequestId == commit.deliveryRequestId,
+                  current.attempt == commit.attempt else {
+                continue
+            }
+            inFlightFlushRooms.insert(roomId)
+            defer { inFlightFlushRooms.remove(roomId) }
             do {
+                let reply: EngineHelperRoomDeliveryRecordReply
+                let isHaltingUnknown: Bool
                 switch commit.payload {
                 case .delivered(let body):
-                    _ = try await helper.recordRoomDeliveryDelivered(
+                    isHaltingUnknown = false
+                    reply = try await helper.recordRoomDeliveryDelivered(
                         roomId: commit.roomId,
                         deliveryRequestId: commit.deliveryRequestId,
                         messageSeq: commit.messageSeq,
@@ -1602,7 +1630,8 @@ public actor RoomTurnCoordinator {
                         attempt: commit.attempt
                     )
                 case .unknown(let errorCode, let haltTurn):
-                    _ = try await helper.recordRoomDeliveryUnknown(
+                    isHaltingUnknown = haltTurn
+                    reply = try await helper.recordRoomDeliveryUnknown(
                         roomId: commit.roomId,
                         deliveryRequestId: commit.deliveryRequestId,
                         messageSeq: commit.messageSeq,
@@ -1612,16 +1641,74 @@ public actor RoomTurnCoordinator {
                         haltTurn: haltTurn
                     )
                 }
-                pendingTerminalCommits.removeValue(forKey: roomId)
+                if pendingTerminalCommits[roomId]?.deliveryRequestId == commit.deliveryRequestId,
+                   pendingTerminalCommits[roomId]?.attempt == commit.attempt {
+                    pendingTerminalCommits.removeValue(forKey: roomId)
+                }
                 flushed += 1
+                let key = Self.attemptKey(deliveryRequestId: commit.deliveryRequestId, attempt: commit.attempt)
+                if !isHaltingUnknown,
+                   reply.recorded,
+                   let nextPlan = reply.nextDeliveryPlan,
+                   activeDeliveries[roomId] == nil,
+                   (roomStopEpoch[roomId] ?? 0) == commit.startStopEpoch,
+                   teardownEpoch == commit.startTeardownEpoch,
+                   !haltedAttempts.contains(key),
+                   !supersededAttempts.contains(key) {
+                    schedulePlanLoop(
+                        nextPlan,
+                        isRetry: false,
+                        startStopEpoch: commit.startStopEpoch,
+                        startTeardownEpoch: commit.startTeardownEpoch
+                    )
+                }
             } catch {
-                if !Self.isRetainableTransientCommitError(error) {
+                if !Self.isRetainableTransientCommitError(error),
+                   pendingTerminalCommits[roomId]?.deliveryRequestId == commit.deliveryRequestId,
+                   pendingTerminalCommits[roomId]?.attempt == commit.attempt {
                     // Permanent contract refusal (e.g. already closed by another window/removal): drop stale entry.
                     pendingTerminalCommits.removeValue(forKey: roomId)
                 }
             }
         }
         return flushed
+    }
+
+    private func retainPendingTerminalCommit(_ commit: PendingTerminalCommit) {
+        pendingTerminalCommits[commit.roomId] = commit
+        schedulePendingTerminalCommitRecovery()
+    }
+
+    private func hasAnyPendingTerminalCommit() -> Bool {
+        !pendingTerminalCommits.isEmpty
+    }
+
+    private func clearRecoveryTaskIfMatching(_ gen: UInt64) {
+        if pendingCommitRecoveryGen == gen {
+            pendingCommitFlushTask = nil
+        }
+    }
+
+    /// Bounded background recovery for retained terminal replies/failures so brief cross-window `rooms-busy`
+    /// contention recovers automatically as soon as the lock clears without requiring a helper restart.
+    private func schedulePendingTerminalCommitRecovery() {
+        guard !pendingCommitRetrySchedule.isEmpty else { return }
+        pendingCommitFlushTask?.cancel()
+        pendingCommitRecoveryGen &+= 1
+        let gen = pendingCommitRecoveryGen
+        let schedule = self.pendingCommitRetrySchedule
+        pendingCommitFlushTask = Task { [weak self] in
+            for delay in schedule {
+                try? await Task.sleep(for: delay)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                _ = await self.flushPendingTerminalCommits()
+                if await !self.hasAnyPendingTerminalCommit() {
+                    break
+                }
+            }
+            await self?.clearRecoveryTaskIfMatching(gen)
+        }
     }
 
     private static func isRetainableTransientCommitError(_ error: Error) -> Bool {
@@ -1696,7 +1783,11 @@ public actor RoomTurnCoordinator {
         let startTeardownEpoch = teardownEpoch
         let startStopEpoch = roomStopEpoch[roomId] ?? 0
         let reply = try await helper.sayInRoom(roomId: roomId, body: body, expectedRevision: expectedRevision)
-        // `outcome: "ok"` confirmed! Stop any local superseded worker in this room before starting the next plan.
+        // `outcome: "ok"` confirmed! Stop any local superseded worker in this room before starting the next plan,
+        // and mark any retained pending commit as superseded so flushing it never schedules an obsolete seat.
+        if let pending = pendingTerminalCommits[roomId] {
+            supersededAttempts.insert(Self.attemptKey(deliveryRequestId: pending.deliveryRequestId, attempt: pending.attempt))
+        }
         if let existing = activeDeliveries[roomId] {
             await cancelSupersededLocalDelivery(existing)
         }
@@ -1981,6 +2072,8 @@ public actor RoomTurnCoordinator {
     /// before waiting for ANY room's helper write to complete.
     public func tearDownAllWorkers(reason: String = "app-shutdown") async {
         teardownEpoch &+= 1
+        pendingCommitFlushTask?.cancel()
+        pendingCommitFlushTask = nil
         let snapshot = Array(activeDeliveries.values)
 
         // Phase 1: Immediately invalidate epochs, halt attempts, cancel gate waits, and close ALL proxy sidecars synchronously.
@@ -2022,7 +2115,9 @@ public actor RoomTurnCoordinator {
             }
         }
 
-        // Phase 3: Persist terminal `unknown` outcomes for captured attempts now that every worker has been stopped.
+        // Phase 3: Best-effort flush of any retained replies before exit (teardownEpoch already bumped so
+        // no new seat will be scheduled), and persist terminal `unknown` outcomes for captured attempts.
+        _ = await flushPendingTerminalCommits()
         for active in snapshot {
             if active.sentRecorded || active.isPendingRetryApproval || active.isRetry || active.pendingHaltSave {
                 _ = try? await helper.recordRoomDeliveryUnknown(
@@ -2273,16 +2368,18 @@ public actor RoomTurnCoordinator {
                             continue
                         }
                         // F7 + Proof Check Round 4 P2 #2: Retain uncommitted failure ONLY for transient
-                        // busy/disconnected errors (never permanent contract refusals).
+                        // busy/disconnected errors (never permanent contract refusals) and schedule bounded recovery.
                         if Self.isRetainableTransientCommitError(error) {
-                            pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            retainPendingTerminalCommit(PendingTerminalCommit(
                                 roomId: plan.roomId,
                                 deliveryRequestId: plan.deliveryRequestId,
                                 messageSeq: plan.messageSeq,
                                 seat: plan.seat,
                                 attempt: plan.attempt,
+                                startStopEpoch: startStopEpoch,
+                                startTeardownEpoch: startTeardownEpoch,
                                 payload: .unknown(error: errorCode, haltTurn: false)
-                            )
+                            ))
                         }
                         clearActiveIfMatching(plan)
                         return nil
@@ -2321,16 +2418,18 @@ public actor RoomTurnCoordinator {
                             attemptIdx += 1
                             continue
                         }
-                        // F7 + P2 #2: Retain completed reply ONLY for transient busy/disconnected errors.
+                        // F7 + P2 #2: Retain completed reply ONLY for transient busy/disconnected errors and schedule bounded recovery.
                         if Self.isRetainableTransientCommitError(v4Err) {
-                            pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            retainPendingTerminalCommit(PendingTerminalCommit(
                                 roomId: plan.roomId,
                                 deliveryRequestId: plan.deliveryRequestId,
                                 messageSeq: plan.messageSeq,
                                 seat: plan.seat,
                                 attempt: plan.attempt,
+                                startStopEpoch: startStopEpoch,
+                                startTeardownEpoch: startTeardownEpoch,
                                 payload: .delivered(body: body)
-                            )
+                            ))
                         }
                         clearActiveIfMatching(plan)
                         return nil
@@ -2344,14 +2443,16 @@ public actor RoomTurnCoordinator {
                             continue
                         }
                         if Self.isRetainableTransientCommitError(helperErr) {
-                            pendingTerminalCommits[plan.roomId] = PendingTerminalCommit(
+                            retainPendingTerminalCommit(PendingTerminalCommit(
                                 roomId: plan.roomId,
                                 deliveryRequestId: plan.deliveryRequestId,
                                 messageSeq: plan.messageSeq,
                                 seat: plan.seat,
                                 attempt: plan.attempt,
+                                startStopEpoch: startStopEpoch,
+                                startTeardownEpoch: startTeardownEpoch,
                                 payload: .delivered(body: body)
-                            )
+                            ))
                         }
                         clearActiveIfMatching(plan)
                         return nil

@@ -34,9 +34,6 @@ struct LocalOllamaRoomDriverTests {
         private var _deletedAliases: [String] = []
         private var _copiedAliases: [String] = []
         private var activeFds: Set<Int32> = []
-        private var acceptSource: DispatchSourceRead?
-        private let acceptQueue: DispatchQueue
-        private let queue: DispatchQueue
 
         var chatRequestCount: Int { lock.withLock { _chatRequests.count } }
         var lastChatBody: String? { lock.withLock { _chatRequests.last.flatMap { String(data: $0, encoding: .utf8) } } }
@@ -75,54 +72,52 @@ struct LocalOllamaRoomDriverTests {
                     Darwin.getsockname(fd, $0, &len)
                 }
             }
-            let flags = fcntl(fd, F_GETFL)
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
             self.port = UInt16(bigEndian: actual.sin_port)
             self.listenFd = fd
-            self.acceptQueue = DispatchQueue(label: "fake-ollama-accept-\(self.port)")
-            self.queue = DispatchQueue(label: "fake-ollama-\(self.port)", attributes: .concurrent)
-            startAccepting()
+            // Use dedicated OS threads (matching `FakeOllama.swift`) so accepting/serving loopback
+            // HTTP never starves behind libdispatch's worker pool during full CI test runs.
+            let acceptThread = Thread { [weak self] in
+                guard let self else {
+                    _ = Darwin.close(fd)
+                    return
+                }
+                self.acceptLoop(listenFd: fd)
+            }
+            acceptThread.start()
         }
 
         deinit { stop() }
 
-        /// F17: Idempotent listener shutdown + single closer per socket (`acceptSource` cancel handler
-        /// owns `close(listenFd)`, each `serve` task's `defer` owns `close(clientFd)`).
+        /// Idempotent listener shutdown + single closer per socket (`acceptLoop`'s `defer` owns
+        /// `close(listenFd)`, each client thread's `defer` owns `close(clientFd)`).
         func stop() {
-            let source: DispatchSourceRead? = lock.withLock {
-                if stopped { return nil }
+            lock.withLock {
+                if stopped { return }
                 stopped = true
-                let s = acceptSource
-                acceptSource = nil
                 for fd in activeFds {
                     _ = Darwin.shutdown(fd, SHUT_RDWR)
                 }
-                return s
             }
-            source?.cancel()
         }
 
-        private func startAccepting() {
-            let fd = self.listenFd
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
-            source.setEventHandler { [weak self] in
-                self?.drainAccepts()
-            }
-            source.setCancelHandler {
-                _ = Darwin.close(fd)
-            }
-            lock.withLock { acceptSource = source }
-            source.resume()
-        }
-
-        private func drainAccepts() {
+        private func acceptLoop(listenFd fd: Int32) {
+            defer { _ = Darwin.close(fd) }
             while true {
                 if lock.withLock({ stopped }) { break }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, 25)
+                if lock.withLock({ stopped }) { break }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 { continue }
+                if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { break }
                 var caddr = sockaddr_in()
                 var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let cfd = withUnsafeMutablePointer(to: &caddr) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.accept(self.listenFd, $0, &clen)
+                        Darwin.accept(fd, $0, &clen)
                     }
                 }
                 if cfd < 0 {
@@ -139,19 +134,15 @@ struct LocalOllamaRoomDriverTests {
                     break
                 }
                 _ = fcntl(cfd, F_SETFD, FD_CLOEXEC)
-                let cflags = fcntl(cfd, F_GETFL)
-                if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
-                    _ = fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK)
-                }
                 var noSig: Int32 = 1
                 _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
-                queue.async { [weak self] in
+                Thread { [weak self] in
                     guard let self else {
                         _ = Darwin.close(cfd)
                         return
                     }
                     self.serve(cfd)
-                }
+                }.start()
             }
         }
 
