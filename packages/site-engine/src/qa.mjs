@@ -236,10 +236,35 @@ function allowedUrlSet(facts) {
   return urls;
 }
 
-function isAllowedUrl(candidate, allowed) {
-  if (allowed.has(candidate)) return true;
-  const trimmed = candidate.replace(/[.,;)'"]+$/, "");
-  return trimmed !== candidate && allowed.has(trimmed);
+function findUnallowlistedUrlsInString(text, allowed, { isCss = false } = {}) {
+  const sortedAllowed = [...allowed].sort((a, b) => b.length - a.length);
+  const bad = new Set();
+  const schemeRe = /https?:\/\//gi;
+  const boundaryRe = /^[.,;!?:'")\]]*(?:$|[\s<>"])/;
+
+  let match;
+  while ((match = schemeRe.exec(text)) !== null) {
+    const idx = match.index;
+    let matchedAllowed = null;
+    for (const candidate of sortedAllowed) {
+      if (!text.startsWith(candidate, idx)) continue;
+      if (boundaryRe.test(text.slice(idx + candidate.length))) {
+        matchedAllowed = candidate;
+        break;
+      }
+    }
+    if (matchedAllowed !== null) {
+      schemeRe.lastIndex = idx + matchedAllowed.length;
+      continue;
+    }
+    const tail = text.slice(idx);
+    const tokenRe = isCss ? /^https?:\/\/[^\s"'<>)]+/i : /^https?:\/\/[^\s"<>]+/i;
+    const tokMatch = tail.match(tokenRe);
+    const raw = tokMatch ? tokMatch[0] : match[0];
+    bad.add(raw);
+    schemeRe.lastIndex = idx + raw.length;
+  }
+  return [...bad];
 }
 
 function scanHtml(html) {
@@ -249,13 +274,27 @@ function scanHtml(html) {
 
   while (i < len) {
     if (html.startsWith("<!--", i)) {
-      const end = html.indexOf("-->", i + 4);
-      if (end === -1) {
+      // HTML5 comment termination: <!-->, <!--->, -->, or --!>
+      if (html[i + 4] === ">") {
+        tokens.push({ type: "comment", raw: html.slice(i, i + 5) });
+        i += 5;
+        continue;
+      }
+      if (html.startsWith("<!--->", i)) {
+        tokens.push({ type: "comment", raw: html.slice(i, i + 6) });
+        i += 6;
+        continue;
+      }
+      const closeRe = /--!?>/g;
+      closeRe.lastIndex = i + 4;
+      const closeMatch = closeRe.exec(html);
+      if (!closeMatch) {
         tokens.push({ type: "comment", raw: html.slice(i) });
         break;
       }
-      tokens.push({ type: "comment", raw: html.slice(i, end + 3) });
-      i = end + 3;
+      const end = closeMatch.index + closeMatch[0].length;
+      tokens.push({ type: "comment", raw: html.slice(i, end) });
+      i = end;
       continue;
     }
 
@@ -363,12 +402,28 @@ function scanHtml(html) {
   return tokens;
 }
 
+function collectJsonStrings(node, out) {
+  if (typeof node === "string") {
+    out.push(node);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) collectJsonStrings(item, out);
+    return;
+  }
+  if (node && typeof node === "object") {
+    for (const [key, val] of Object.entries(node)) {
+      out.push(key);
+      collectJsonStrings(val, out);
+    }
+  }
+}
+
 function findUnallowlistedUrlsInHtml(tokens, allowed) {
   const bad = new Set();
   const checkStr = (str) => {
-    const matches = str.match(/https?:\/\/[^\s"<>]+/gi) ?? [];
-    for (const raw of matches) {
-      if (!isAllowedUrl(raw, allowed)) bad.add(raw);
+    for (const url of findUnallowlistedUrlsInString(str, allowed)) {
+      bad.add(url);
     }
   };
 
@@ -377,24 +432,21 @@ function findUnallowlistedUrlsInHtml(tokens, allowed) {
       for (const { name, value } of tok.allAttrs) {
         if (name === "srcset" || name === "imagesrcset") {
           for (const part of value.split(",")) {
-            const candidate = part.trim().split(/\s+/, 1)[0] ?? "";
-            if (/^https?:\/\//i.test(candidate)) {
-              if (!isAllowedUrl(candidate, allowed)) bad.add(candidate);
-            } else {
-              checkStr(part);
-            }
+            checkStr(part);
           }
         } else {
-          const trimmed = value.trim();
-          if (/^https?:\/\//i.test(trimmed) && !/\s/.test(trimmed)) {
-            if (!isAllowedUrl(trimmed, allowed)) bad.add(trimmed);
-          } else {
-            checkStr(value);
-          }
+          checkStr(value);
         }
       }
       if (tok.type === "script") {
-        checkStr(decodeJsonEscapes(tok.body));
+        try {
+          const parsed = JSON.parse(tok.body);
+          const strings = [];
+          collectJsonStrings(parsed, strings);
+          for (const s of strings) checkStr(s);
+        } catch {
+          checkStr(decodeJsonEscapes(tok.body));
+        }
       }
     } else if (tok.type === "text") {
       checkStr(decodeHtmlEntities(tok.text));
@@ -407,13 +459,7 @@ function findUnallowlistedUrlsInHtml(tokens, allowed) {
 
 function findUnallowlistedUrlsInPlain(text, allowed, { isCss = false, decodeXml = false } = {}) {
   const source = decodeXml ? decodeHtmlEntities(text) : text;
-  const re = isCss ? /https?:\/\/[^\s"'<>)]+/gi : /https?:\/\/[^\s"<>]+/gi;
-  const matches = source.match(re) ?? [];
-  const bad = new Set();
-  for (const raw of matches) {
-    if (!isAllowedUrl(raw, allowed)) bad.add(raw);
-  }
-  return [...bad];
+  return findUnallowlistedUrlsInString(source, allowed, { isCss });
 }
 
 function stripCssComments(css) {
@@ -699,6 +745,10 @@ function resolveFontSizeRem(rawValue, rootVars) {
   }
   const remMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)rem$/i);
   if (remMatch) return Number(remMatch[1]);
+  const emMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)em$/i);
+  if (emMatch) return Number(emMatch[1]);
+  const pctMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)%$/);
+  if (pctMatch) return Number(pctMatch[1]) / 100;
   const pxMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)px$/i);
   if (pxMatch) return Number(pxMatch[1]) / 16;
   return null;
@@ -1037,8 +1087,13 @@ export async function auditSite(outPath, factsPath, options = {}) {
   }
 
   if (html) {
+    if (htmlTokens.some((tok) => tok.type === "comment")) {
+      add("html-comment", "privacyExport", "P0", "index.html", "HTML comments are not allowed in built output.", "Remove HTML comments from index.html.");
+    }
+
     let flaggedProtoRel = false;
     let flaggedUnsafeScheme = false;
+    let flaggedInlineStyle = false;
     const foundForbidden = new Set();
 
     const inspectUrlValue = (attrName, rawVal) => {
@@ -1047,11 +1102,12 @@ export async function auditSite(outPath, factsPath, options = {}) {
           ? rawVal.split(",").map((part) => part.trim().split(/\s+/, 1)[0] ?? "")
           : [rawVal];
       for (const candidate of candidates) {
-        const trimmed = candidate.trimStart();
+        const stripped = candidate.replace(/[\t\r\n]+/g, "").replace(/^[\u0000-\u0020]+/, "");
+        const slashNormalized = stripped.replaceAll("\\", "/");
         const compact = candidate.replace(/[\u0000-\u0020]+/g, "");
-        if (!flaggedProtoRel && trimmed.startsWith("//")) {
+        if (!flaggedProtoRel && slashNormalized.startsWith("//")) {
           flaggedProtoRel = true;
-          add("protocol-relative-url", "privacyExport", "P0", "index.html", `Protocol-relative URL found in ${attrName} attribute: ${trimmed}`, "Remove protocol-relative URLs from HTML.");
+          add("protocol-relative-url", "privacyExport", "P0", "index.html", `Protocol-relative URL found in ${attrName} attribute: ${stripped}`, "Remove protocol-relative URLs from HTML.");
         }
         if (!flaggedUnsafeScheme && /^(?:javascript|data):/i.test(compact)) {
           flaggedUnsafeScheme = true;
@@ -1065,12 +1121,16 @@ export async function auditSite(outPath, factsPath, options = {}) {
         foundForbidden.add(`<${tok.name}>`);
       }
 
-      // Inline event handlers (on*=) and URL-bearing attributes on any tag (checking all occurrences)
+      // Inline event handlers (on*=), inline style attributes, and URL-bearing attributes on any tag
       let flaggedHandlerOnTag = false;
       for (const { name: attrName, value } of tok.allAttrs) {
         if (!flaggedHandlerOnTag && /^on[a-z]+$/.test(attrName)) {
           flaggedHandlerOnTag = true;
           add("inline-event-handler", "privacyExport", "P0", "index.html", `Inline event handler attribute "${attrName}" is not allowed.`, "Remove inline JavaScript event handlers.");
+        }
+        if (!flaggedInlineStyle && attrName === "style") {
+          flaggedInlineStyle = true;
+          add("inline-style-attr", "privacyExport", "P0", "index.html", 'Inline style attribute is not allowed in index.html.', "Move all styles into site.css.");
         }
         if (URL_ATTRS.has(attrName)) {
           inspectUrlValue(attrName, value);
@@ -1274,7 +1334,8 @@ export async function auditSite(outPath, factsPath, options = {}) {
 
     // <img> alt & local src existence/path safety
     const checkLocalImgPath = async (src) => {
-      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
+      const normalizedSrc = src.replace(/[\t\r\n]+/g, "").replace(/^[\u0000-\u0020]+/, "").replaceAll("\\", "/");
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(normalizedSrc)) {
         add(
           "external-img-src",
           "privacyExport",

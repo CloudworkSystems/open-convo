@@ -563,9 +563,10 @@ test("7d. edge-case security, parser, CSS cascade, sitemap, WebP VP8X, and craft
   try {
     const baseFacts = await loadFixture("marrow-lane-bakery.facts.json");
 
-    // F1: URLs with &, ', ), and trailing punctuation in bookingUrl and social[].url score 20/20
+    // F1 + N3: URLs with &, ', ), spaces, and prose with newlines/quotes/!?: score 20/20
     const trickyFacts = {
       ...baseFacts,
+      description: `Visit "${baseFacts.siteUrl}"!\nQuestions at ${baseFacts.siteUrl}?\nHours at ${baseFacts.siteUrl}:\nDetails.`,
       contact: {
         ...baseFacts.contact,
         bookingUrl: "https://book.marrow-lane.example/O'Brien_(1)?a=1&b=2.",
@@ -574,6 +575,10 @@ test("7d. edge-case security, parser, CSS cascade, sitemap, WebP VP8X, and craft
         {
           label: "Wiki",
           url: "https://social.marrow-lane.example/wiki/Rye_(loaf)?x=1&y='top'",
+        },
+        {
+          label: "Menu",
+          url: "https://social.marrow-lane.example/my menu",
         },
       ],
     };
@@ -585,6 +590,24 @@ test("7d. edge-case security, parser, CSS cascade, sitemap, WebP VP8X, and craft
     assert.equal(trickyQa.passed, true, JSON.stringify(trickyQa.findings));
     assert.equal(trickyQa.score, 20);
     assert.deepEqual(trickyQa.findings, []);
+
+    // N3 boundary check: allowed prefix extended into an unallowlisted host still fails P0
+    {
+      const noSlashFacts = { ...baseFacts, siteUrl: "https://marrow-lane.example" };
+      const noSlashPath = path.join(root, "noslash-facts.json");
+      await writeFile(noSlashPath, `${JSON.stringify(noSlashFacts, null, 2)}\n`);
+      const dir = path.join(root, "n3-prefix-bypass");
+      await buildSite(noSlashPath, dir);
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        "</main>",
+        '<a href="https://marrow-lane.example.evil.example" rel="noopener noreferrer">x</a>\n</main>',
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, noSlashPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "unallowlisted-url" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
 
     // F10: WebP with VP8X EXIF flag set (and no EXIF chunk) is stripped cleanly by buildSite and passes 20/20
     await writeFile(path.join(root, "vp8x.webp"), makeMinimalWebpWithVp8xFlags(0x08));
@@ -846,6 +869,64 @@ test("7d. edge-case security, parser, CSS cascade, sitemap, WebP VP8X, and craft
       await writeFile(cssFile, `${await readFile(cssFile, "utf8")}\nsection { box-shadow: 0 0 24px 6px oklch(0.65 0.25 30); }\n`);
       const res = await auditSite(dir, factsPath);
       assert.ok(res.findings.some((f) => f.id === "craft-glow-halo" && f.severity === "P2"), JSON.stringify(res.findings));
+    }
+
+    // N1: inline style attribute, <!--> comment bypass, and backslash protocol-relative URLs fail P0
+    {
+      const dir = await makeFreshOut("n1-inline-style");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("</main>", '<div style="background:url(//evil.example/p.png)">x</div>\n</main>');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "inline-style-attr" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("n1-short-comment-bypass");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace(
+        "</main>",
+        '<!--><img src="//evil.example/x" alt="a" onerror="x()">-->\n</main>',
+      );
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "html-comment" && f.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((f) => f.id === "external-img-src" && f.severity === "P0"), JSON.stringify(res.findings));
+      assert.ok(res.findings.some((f) => f.id === "inline-event-handler" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("n1-backslash-proto");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("</main>", '<a href="\\\\evil.example/x">x</a>\n</main>');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "protocol-relative-url" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+    {
+      const dir = await makeFreshOut("n1-mixed-slash-proto");
+      const htmlFile = path.join(dir, "index.html");
+      const html = (await readFile(htmlFile, "utf8")).replace("</main>", '<a href="/\\evil.example/x">x</a>\n</main>');
+      await writeFile(htmlFile, html);
+      const res = await auditSite(dir, factsPath);
+      assert.equal(res.passed, false);
+      assert.ok(res.findings.some((f) => f.id === "protocol-relative-url" && f.severity === "P0"), JSON.stringify(res.findings));
+    }
+
+    // N2: unreadable facts file returns plain SiteEngineError without raw EACCES or path
+    if (process.getuid && process.getuid() !== 0) {
+      const dir = await makeFreshOut("n2-unreadable-facts");
+      const unreadableFacts = path.join(root, "locked-facts.json");
+      await writeFile(unreadableFacts, `${JSON.stringify(photoFacts, null, 2)}\n`);
+      await chmod(unreadableFacts, 0o000);
+      chmodRestore.push(unreadableFacts);
+      const cli = runQa(unreadableFacts, dir);
+      assert.equal(cli.status, 1);
+      assert.equal(cli.stdout, "");
+      assert.match(cli.stderr, /Facts file could not be read\./);
+      assert.doesNotMatch(cli.stderr, /EACCES/);
+      assert.doesNotMatch(cli.stderr, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     }
   } finally {
     for (const p of chmodRestore) {
