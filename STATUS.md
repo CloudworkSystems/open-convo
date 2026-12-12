@@ -105,6 +105,15 @@ chats only). Scope:
   an isolated invented workspace and local mock vendor server. Plan:
   [docs/plans/engine-join-fence.md](docs/plans/engine-join-fence.md),
   contract: [docs/engine-helper-contract-v3.md](docs/engine-helper-contract-v3.md).
+- Engine join, slice 5 (one set of meeting rooms — Desk sessions and engine
+  rooms become one): engine phases A1 to A3 (AES-256-GCM `TCROOM1\n` encrypted
+  room store, pure headless `RoomTurnPlanner`, cumulative Contract v4 `rooms.*`
+  operations with Seatbelt `--rooms-dir` protection, and 50 pinned shared
+  vectors) are built, independently verified, and merged in CONVO-CORE
+  (`f33bf53`); PR 1 (plan, Contract v4, and 50 pinned shared vectors) drafted
+  for review. Plan:
+  [docs/plans/engine-join-rooms.md](docs/plans/engine-join-rooms.md),
+  contract: [docs/engine-helper-contract-v4.md](docs/engine-helper-contract-v4.md).
 4. Clarity tools in the conversation ("Wait—what?" on a local model).
 5. Chosen memory in separate spaces.
 
@@ -233,6 +242,8 @@ Desk "Followed" view each need a plan revision.
 thumbs up and down, reactions, reply with a quote, a side chat and any standard emoji on each message; ratings and reactions stay on the Mac. Next: [docs/plans/desk-shared-reactions.md](docs/plans/desk-shared-reactions.md), approved November 2 (#249): agents see his reactions, with a per-chat switch, and react back. PR 2 (the switch and the reactions note) merged (#250); PR 3 (agents react back) in review; his trial in True Convo Test after that.
 
 **Desk opens on a blank session** (Desk; owner asked November 2), Claude builds, GrokBot or a fresh Claude reviews; no plan (a small screen change he asked to build directly). A newly opened Desk shows the session list (unless he has chosen to hide it) and a fresh blank session in the middle; the session is saved, and gets its row, only when he starts typing. The Nexus view names sit in one compact row, and the details rail starts closed when a new tab opens, so the chat has the room (after that it stays as he leaves it). Known gap: Mac dictation needs a saved session to aim at, so on a blank session it works once the first word is typed; the box says so. Letting dictation start a session needs a change in the Mac app and is a follow-up. In review.
+
+**Syntactic Index** (Personal / Continuity), Antigravity builds, Codex and fresh Claude review: Plan 1 ([docs/plans/syntactic-index-engine.md](docs/plans/syntactic-index-engine.md), #370) and engine (`packages/syntactic-index/`, #371) merged. Plan 2 ([docs/plans/desk-syntactic-index-ui.md](docs/plans/desk-syntactic-index-ui.md), #374) merged; PR 2 (browser-safe `TextEncoder` engine update, exact-file Vite allow, `package_app.sh` dirty check, Desk `syntacticIndex`/`syntacticIndexDrafts` state, and Continuity Syntactic Index viewer) in progress.
 
 **Merge gate**: pull requests merge themselves once tests pass and Codex's
 review is clean; protected paths still need the owner. Plan:

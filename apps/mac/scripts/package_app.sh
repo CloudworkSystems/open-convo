@@ -93,6 +93,7 @@ TRUE_CONVO_ICON_SRC="${ROOT_DIR}/Packaging/TrueConvoIcon.png"
 SIGN_IDENTITY="${TRUE_CONVO_SIGN_IDENTITY:--}"
 INSTALL_DIR="${TRUE_CONVO_INSTALL_DIR:-${HOME}/Applications}"
 DESK_DIR="$(cd "${ROOT_DIR}/.." && pwd -P)/desk"
+DESK_SI_ENGINE_FILE="$(cd "${ROOT_DIR}/../.." && pwd -P)/packages/syntactic-index/src/index.mjs"
 DESK_MANIFEST_TOOL="${ROOT_DIR}/.build/release/DeskBundleManifest"
 WITH_DESK="${TRUE_CONVO_WITH_DESK:-0}"
 
@@ -369,8 +370,12 @@ desk_preflight() {
     echo "Desk: apps/desk is missing; nothing to build." >&2
     exit 1
   fi
-  if [[ -n "$(git -C "${DESK_DIR}" status --porcelain --untracked-files=all -- .)" ]]; then
-    echo "Desk: apps/desk has local changes; refusing to bundle them. Save or set them aside first." >&2
+  if [[ -L "${DESK_SI_ENGINE_FILE}" ]]; then
+    echo "Desk: packages/syntactic-index/src/index.mjs is a symbolic link; refusing to bundle through it. Nothing was built or changed." >&2
+    exit 1
+  fi
+  if [[ -n "$(git -C "${DESK_DIR}" status --porcelain --untracked-files=all -- . ../../packages/syntactic-index/src/index.mjs)" ]]; then
+    echo "Desk: apps/desk or packages/syntactic-index/src/index.mjs has local changes; refusing to bundle them. Save or set them aside first." >&2
     exit 1
   fi
   if [[ ! -d "${DESK_DIR}/node_modules" ]]; then

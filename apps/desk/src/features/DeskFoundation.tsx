@@ -1,6 +1,6 @@
 import type { NativeParticipantConfirmation } from '../adapters/native-participant-codec';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import type { DeskRoute, DeskState, GoalDraftField, MemoryCommand, NexusView, ThemePreference } from '../domain/types';
+import type { DeskRoute, DeskState, GoalDraftField, MemoryCommand, NexusView, SyntacticIndexCommand, SyntacticIndexDraft, ThemePreference } from '../domain/types';
 import { snapWidth, type LayoutPreferences } from '../adapters/browser-layout';
 import { Icon } from '../ui/Icon';
 import { FolderIcon } from '../ui/FolderIcon';
@@ -21,6 +21,8 @@ import { NexusPrimitives } from './NexusPrimitives';
 import { Data, Setup, Work, type SaveStatus } from './Modules';
 import { HistoryReader } from './HistoryReader';
 import { MemoryPage } from './MemoryPage';
+import { SyntacticIndexPage, type SyntacticIndexCommandResult, type SyntacticIndexFormState } from './SyntacticIndexPage';
+import { SI_CONTINUITY_SCOPE, type SyntacticIndexState } from '../domain/syntactic-index';
 import './workspace-layout.css';
 import { useDeskRuntime } from '../app/runtime';
 import { shownMessageText } from '../domain/side-chat';
@@ -63,6 +65,12 @@ export interface DeskFoundationProps {
   onGoalDraftChange: (goalId: string, field: GoalDraftField, value: string | null) => void;
   onWorkCreate: (goalId: string, title: string) => void;
   onMemoryCommand: (command: MemoryCommand) => void;
+  confirmedSyntacticIndex?: SyntacticIndexState;
+  hiddenActivityIds?: ReadonlySet<string>;
+  siMutationPending?: boolean;
+  siSaveBlockedReason?: string;
+  onSyntacticIndexDraft: (command: Extract<SyntacticIndexCommand, { type: 'set-si-draft' }>) => SyntacticIndexCommandResult;
+  onSyntacticIndexMutate: (command: Exclude<SyntacticIndexCommand, { type: 'set-si-draft' }>) => Promise<SyntacticIndexCommandResult>;
   onThemeChange: (theme: ThemePreference) => void; onNexusViewChange: (view: NexusView) => void;
 }
 
@@ -85,6 +93,65 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const createOrigin = useRef<HTMLElement | null>(null);
   const [optionsPage, setOptionsPage] = useState<'help' | 'appearance' | 'user' | null>(null);
   const [historyReaderOpen, setHistoryReaderOpen] = useState(false);
+  const [continuityTab, setContinuityTab] = useState<'memories' | 'syntactic-index'>('memories');
+  // Persist Add-form draft/error across Continuity tab switches (F3, F6).
+  const initialSiDraft: SyntacticIndexDraft = state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? {
+    term: '',
+    category: 'acronyms',
+    definition: '',
+  };
+  const [siFormState, setSiFormState] = useState<SyntacticIndexFormState>({
+    draft: initialSiDraft,
+    unsavedLocal: false,
+    pendingSubmit: false,
+    errorFromStorage: false,
+    error: '',
+    notice: '',
+    tune: null,
+  });
+  const prevConfirmedSiRev = useRef<number | undefined>(props.confirmedSyntacticIndex?.revision);
+  useEffect(() => {
+    const rev = props.confirmedSyntacticIndex?.revision;
+    if (rev !== prevConfirmedSiRev.current) {
+      prevConfirmedSiRev.current = rev;
+      // Clear pending capture/tune state when Retry/Reconcile confirms it, and clear any storage
+      // error (e.g. retried Remove or Tune) once storage confirms the new revision (F3, F4), while
+      // preserving an unsaved local size-refused draft when another term is removed (F6).
+      const confirmedEntries = props.confirmedSyntacticIndex?.entries ?? [];
+      setSiFormState((prev) => {
+        let next = prev;
+        if (prev.pendingSubmit) {
+          next = {
+            ...next,
+            draft: state.syntacticIndexDrafts?.[SI_CONTINUITY_SCOPE] ?? { term: '', category: 'acronyms', definition: '' },
+            unsavedLocal: false,
+            pendingSubmit: false,
+            errorFromStorage: false,
+            error: '',
+          };
+        } else if (prev.errorFromStorage) {
+          next = { ...next, errorFromStorage: false, error: '' };
+        }
+        if (next.tune) {
+          if (next.tune.pendingSubmit) {
+            const updatedLabel = next.tune.newTerm.trim() || next.tune.originalTerm;
+            next = {
+              ...next,
+              tune: null,
+              error: next.errorFromStorage ? '' : next.error,
+              errorFromStorage: false,
+              notice: `Updated "${updatedLabel}" in Syntactic Index.`,
+            };
+          } else if (!confirmedEntries.some((entry) => entry.normalizedTerm === next.tune!.normalizedTerm)) {
+            next = { ...next, tune: null };
+          } else if (next.tune.errorFromStorage) {
+            next = { ...next, tune: { ...next.tune, errorFromStorage: false, error: '' } };
+          }
+        }
+        return next;
+      });
+    }
+  }, [props.confirmedSyntacticIndex, state.syntacticIndexDrafts]);
   const [initialLayout] = useState(() => runtime.layout.load());
   const [layout, setLayout] = useState(initialLayout.preferences);
   const [layoutWarning, setLayoutWarning] = useState(initialLayout.warning);
@@ -322,11 +389,15 @@ export function DeskFoundation(props: DeskFoundationProps) {
   };
   const routeTitle = nexusActive
     ? nexusView === 'navigator' ? 'Nexus Navigator' : nexusView === 'canvas' ? 'Cloudwork Canvas' : nexusView === 'atlas' ? 'Cloudwork Atlas' : nexusView === 'railmap' ? 'Cloudwork Rail Map' : 'Roadmap'
-    : state.selection.route === 'memory' ? 'Memories'
+    : state.selection.route === 'memory' ? (continuityTab === 'syntactic-index' ? 'Syntactic Index' : 'Memories')
       : state.selection.route === 'setup' ? 'Workspace setup' : 'DATA';
-  const moduleTitle = state.selection.route === 'memory' ? 'Memories' : 'Cloudwork Data';
+  const moduleTitle = state.selection.route === 'memory' ? (continuityTab === 'syntactic-index' ? 'Syntactic Index' : 'Memories') : 'Cloudwork Data';
+  const visibleActivity =
+    props.hiddenActivityIds && props.hiddenActivityIds.size > 0
+      ? state.activity.filter((item) => !props.hiddenActivityIds!.has(item.id))
+      : state.activity;
   const panelProps = {
-    goal, session, sessions: state.sessions, activity: state.activity,
+    goal, session, sessions: state.sessions, activity: visibleActivity,
     onSessionSelect: props.onSessionSelect,
     purposeDraft, onPurposeDraftChange, onPurposeChange: props.onDomainPurposeChange,
     editPurposeRequest: noteRequest, onPurposeEditClose: closeDomainNote,
@@ -335,7 +406,15 @@ export function DeskFoundation(props: DeskFoundationProps) {
     onSessionRename: openSessionRename, onSessionPin: props.onSessionPin, readOnly,
   };
   return (
-    <div className="desk-foundation" data-theme={theme}>
+    <div
+      className="desk-foundation"
+      data-theme={theme}
+      data-preview-refresh-hold={
+        siFormState.unsavedLocal || siFormState.pendingSubmit || siFormState.tune
+          ? 'si-unsaved-draft'
+          : undefined
+      }
+    >
       <a className="skip-link" href="#desk-main">Skip to main content</a>
       <div className="cloud-banner"><span className="cloud-banner-dot" /><span>{runtime.mode === 'native-proof' ? 'Native join proof · invented data only' : 'Sample preview · sample data only'}</span><span className="cloud-banner-note">A foundation you can try.</span></div>
       <div ref={workspace} className={`desk-layout rail-${layout.mode}${railRevealed ? ' rail-revealed' : ''}${desktopDetails ? ' details-visible' : ''}`} style={{
@@ -439,7 +518,21 @@ export function DeskFoundation(props: DeskFoundationProps) {
             <div className="work-module-mount" hidden={!roadmapActive}>
               <Work state={state} active={roadmapActive} onWorkCreate={props.onWorkCreate} onDraftChange={(goalId, value) => props.onGoalDraftChange(goalId, 'workTitle', value)} readOnly={readOnly} />
             </div>
-            {state.selection.route === 'memory' && <MemoryPage state={state} onCommand={props.onMemoryCommand} readOnly={readOnly} createId={runtime.createId} storageMode={runtime.mode} />}
+            {state.selection.route === 'memory' && <div className="continuity-view">
+              <div className="continuity-tabs" role="tablist" aria-label="Continuity views">
+                <button type="button" role="tab" aria-selected={continuityTab === 'memories'}
+                  onClick={() => setContinuityTab('memories')}>Chosen memories</button>
+                <button type="button" role="tab" aria-selected={continuityTab === 'syntactic-index'}
+                  onClick={() => setContinuityTab('syntactic-index')}>Syntactic Index</button>
+              </div>
+              {continuityTab === 'memories'
+                ? <MemoryPage state={state} onCommand={props.onMemoryCommand} readOnly={readOnly} createId={runtime.createId} storageMode={runtime.mode} />
+                : <SyntacticIndexPage state={state} confirmedSyntacticIndex={props.confirmedSyntacticIndex} mutationPending={props.siMutationPending}
+                    formState={siFormState} onFormStateChange={setSiFormState}
+                    readOnly={readOnly} saveBlockedReason={props.siSaveBlockedReason}
+                    onDraftCommand={props.onSyntacticIndexDraft} onMutateCommand={props.onSyntacticIndexMutate}
+                    storageMode={runtime.mode} />}
+            </div>}
             {state.selection.route === 'data' && <Data saveStatus={saveStatus} onSetup={() => props.onRouteChange('setup')} onReadHistory={runtime.mode === 'browser' ? () => setHistoryReaderOpen(true) : undefined} />}
             {state.selection.route === 'setup' && <Setup onReturn={() => props.onRouteChange('sessions')} />}
           </main>

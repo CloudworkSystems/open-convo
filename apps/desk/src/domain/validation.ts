@@ -1,6 +1,7 @@
 import { isFolderIcon } from './folder-icons';
 import { validateMemoryFields } from './memory';
 import { markableMessages, validMessageMarks } from './message-marks';
+import { validateSyntacticIndexFields } from './syntactic-index';
 import { validSideChatLinks } from './side-chat';
 import { validReactionSharing } from './shared-reactions';
 import { isConversationRunClosed, validateConversationRun } from './conversation-runs';
@@ -41,7 +42,7 @@ export function validateState(input: unknown): StateValidation {
   const invalid = (error: string): StateValidation => ({ valid: false, error });
   if (!record(input)) return invalid('The synthetic workspace is not an object.');
   if (input.schemaVersion !== 1 && input.schemaVersion !== 2) return invalid('This synthetic workspace version is unsupported. Its contents were kept.');
-  if (!withOptional(input, ['schemaVersion', 'revision', 'updatedAt', 'goals', 'sessions', 'messages', 'drafts', 'goalDrafts', 'workItems', 'notes', 'activity', 'selection', 'preferences', 'capabilities', ...(input.schemaVersion === 2 ? ['conversationRuns'] : [])], ['memories', 'memoryDrafts', 'messageMarks'])) return invalid('The synthetic workspace has unexpected or missing fields.');
+  if (!withOptional(input, ['schemaVersion', 'revision', 'updatedAt', 'goals', 'sessions', 'messages', 'drafts', 'goalDrafts', 'workItems', 'notes', 'activity', 'selection', 'preferences', 'capabilities', ...(input.schemaVersion === 2 ? ['conversationRuns'] : [])], ['memories', 'memoryDrafts', 'messageMarks', 'syntacticIndex', 'syntacticIndexDrafts'])) return invalid('The synthetic workspace has unexpected or missing fields.');
   if (!Number.isSafeInteger(input.revision) || (input.revision as number) < 0 || !timestamp(input.updatedAt)) return invalid('The synthetic workspace revision or timestamp is invalid.');
   const allIds = new Set<string>();
   const goalIds = new Set<string>();
@@ -103,6 +104,7 @@ export function validateState(input: unknown): StateValidation {
     if (!record(value) || !exact(value, ['id', 'goalId', 'body', 'createdAt']) || !addId(value.id) || !identifier(value.goalId) || !goalIds.has(value.goalId) || !text(value.body) || !value.body.trim() || !dated(value)) return invalid('A note has invalid fields, identity or goal reference.');
   }
   if (!validateMemoryFields(input, goalIds, new Set(input.messages.map((message) => message.id)), new Set(input.notes.map((note) => note.id)), addId)) return invalid('A sample memory or draft has invalid fields, history, identity or source references.');
+  if (!validateSyntacticIndexFields(input, new Set(sessionGoals.keys()), input.updatedAt as string)) return invalid('The Syntactic Index or its draft has invalid fields, timestamps, limits, or refused text.');
   if (!Array.isArray(input.activity)) return invalid('Activity must be a list.');
   for (const value of input.activity) {
     // Earlier activity keeps its historical domain when a session is refiled.

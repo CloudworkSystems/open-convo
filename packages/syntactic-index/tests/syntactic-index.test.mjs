@@ -23,6 +23,7 @@ import {
   DIGEST_HEADER,
   emptyState,
   fromClarityPreferredTerm,
+  hasControlCharacters,
   lookupTerm,
   MAX_FILE_BYTES,
   normalizeTerm,
@@ -2066,5 +2067,83 @@ test('Regressions round 7: quoted/list fenced code skipped, Index: prose falls t
     assert.equal(readFileSync(join(dir, LOG_FILE), 'utf8'), logBefore);
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+
+test('Browser runtime compatibility: empty render, parse, and capture work with Buffer unavailable', () => {
+  const src = readFileSync(new URL('../src/index.mjs', import.meta.url), 'utf8');
+  assert.equal(/\bBuffer\b/.test(src), false, 'src/index.mjs must not reference Node-only Buffer');
+
+  const savedBuffer = globalThis.Buffer;
+  Object.defineProperty(globalThis, 'Buffer', {
+    value: undefined,
+    writable: true,
+    configurable: true,
+  });
+  try {
+    const empty = emptyState({ lastUpdated: '2026-12-10' });
+    const renderedEmpty = renderSyntacticIndex(empty);
+    const parsedEmpty = parseSyntacticIndex(renderedEmpty);
+    assert.equal(parsedEmpty.state.entries.length, 0);
+
+    const captured = applyOperation(empty, {
+      kind: 'capture',
+      opId: 'op-browser-1',
+      now: '2026-12-10T12:00:00Z',
+      actor: 'person',
+      actorId: 'person',
+      term: 'Q2Q',
+      definition: 'Cue-to-Cue rehearsal running lighting and sound cues.',
+      category: 'acronyms',
+      status: 'active',
+      source: 'manual',
+    });
+    assert.equal(captured.state.entries.length, 1);
+    const reparsed = parseSyntacticIndex(captured.markdown);
+    assert.equal(reparsed.state.entries[0].term, 'Q2Q');
+    assert.equal(lookupTerm(reparsed.state, 'q2q').exact?.term, 'Q2Q');
+
+    assert.equal(hasControlCharacters('Stage Right'), false);
+    assert.equal(hasControlCharacters('Line1\nLine2'), true);
+    assert.equal(hasControlCharacters('Bad\u2028Char'), true);
+
+    // Terms whose case-folded normalizedTerm matches a secret prefix (e.g. SK-STAGECUES -> sk-stagecues) are refused,
+    // while uppercase non-secret codes inside definitions remain allowed and round-trip cleanly.
+    assert.throws(
+      () =>
+        applyOperation(empty, {
+          kind: 'capture',
+          opId: 'op-browser-secret',
+          now: '2026-12-10T12:00:01Z',
+          actor: 'person',
+          actorId: 'person',
+          term: 'SK-STAGECUES',
+          definition: 'Invented stage code.',
+          category: 'acronyms',
+          status: 'active',
+          source: 'manual',
+        }),
+      (err) => err?.code === 'secret-refused' && !String(err.message).includes('SK-STAGECUES'),
+    );
+    const uppercaseDefCapture = applyOperation(empty, {
+      kind: 'capture',
+      opId: 'op-browser-def-code',
+      now: '2026-12-10T12:00:02Z',
+      actor: 'person',
+      actorId: 'person',
+      term: 'Cue',
+      definition: 'Refers to SK-STAGECUES lighting sheet.',
+      category: 'conventions',
+      status: 'active',
+      source: 'manual',
+    });
+    assert.equal(parseSyntacticIndex(uppercaseDefCapture.markdown).state.entries[0].term, 'Cue');
+  } finally {
+    Object.defineProperty(globalThis, 'Buffer', {
+      value: savedBuffer,
+      writable: true,
+      configurable: true,
+    });
   }
 });
