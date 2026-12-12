@@ -935,6 +935,9 @@ public final class DeskDecisionInboxWindowController: NSWindowController, NSTabl
         guard let tab = DeskDecisionInboxTab(rawValue: sender.selectedSegment) else { return }
         keyGuard.resetAllHeldKeys()
         model.selectTab(tab)
+        if tab == .history {
+            runTask { [weak self] in await self?.model.refreshHistory() }
+        }
     }
 
     @objc private func retryPressed(_ sender: Any?) {
