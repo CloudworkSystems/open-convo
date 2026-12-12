@@ -1,5 +1,10 @@
 // The ways a step can fail, each with a plain reason. No error carries a
 // token or a key: callers pass text through scrub() before it is shown.
+//
+// Attribution for permissive secret-detection patterns adapted here:
+// - Provider key shapes adapted from gitleaks (MIT License, Copyright (c) 2019 Zachary Rice).
+// - Encoded-secret decoding (base64, base64url, hex, percent) adapted from
+//   pipelock Apache-2.0 core (Copyright 2026 Joshua Waldrep; enterprise/ excluded).
 
 /** A check from the plan failed. The request is refused and never retried. */
 export class CheckFailed extends Error {}
@@ -45,26 +50,277 @@ export class KeyUnavailable extends Error {}
 /** The installation reaches something other than this one repo. */
 export class WrongReach extends Error {}
 
+const HIDDEN = '[hidden]';
+const MAX_DECODE_TOKEN_CHARS = 8192; // covers base64-encoded 4096-bit RSA PEM keys
+const MAX_DECODE_PASSES = 2;
+const ENCODED_CHUNK_CHARS = 128 * 1024;
+const ENCODED_SPLIT_SCAN = 10_000;
+
+// High-specificity secret shapes paired with plain one-sentence-safe labels.
+// Patterns whose body permits `-` or `.` end with a negative lookahead instead of `\b`
+// so tokens ending in `-` are never missed.
 const LOOKALIKES = [
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, 'a GitHub token'],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, 'a GitHub token'],
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, 'a private key'],
-  [/\bops_[A-Za-z0-9+/=_-]{20,}/g, 'a 1Password sign-in'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:[ \t]*[^\r\n]*))+/g, 'a private key'],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, 'a private key'],
+  [/\bgh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, 'a GitHub token'],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g, 'a GitHub token'],
+  [/\bops_(?=[A-Za-z0-9+/=_-]*[A-Z0-9+/=])[A-Za-z0-9+/=_-]{20,}(?![A-Za-z0-9+/=_-])/g, 'a 1Password sign-in'],
+  [/\bA3-[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}\b/g, 'a 1Password secret key'],
+  [/(?<![A-Za-z0-9_-])sk-(?:(?:ant-|proj-|svcacct-|live_|test_)[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])/g, 'an API secret key'],
+  [/(?<![A-Za-z0-9_-])(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g, 'a Stripe key'],
+  [/\bwhsec_[A-Za-z0-9]{24,}\b/g, 'a Stripe webhook secret'],
+  [/\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g, 'an AWS access key'],
+  [/\bglpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, 'a GitLab token'],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])/g, 'a Slack token'],
+  [/\bhooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g, 'a Slack webhook'],
+  [/\bAIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, 'a Google API key'],
+  [/\bya29\.[A-Za-z0-9._-]{20,}(?![A-Za-z0-9._-])/g, 'a Google OAuth token'],
+  [/\bxai-[A-Za-z0-9]{20,}\b/g, 'an xAI API key'],
+  [/\bgsk_[A-Za-z0-9]{20,}\b/g, 'a Groq API key'],
+  [/\bpplx-[A-Za-z0-9]{20,}\b/g, 'a Perplexity API key'],
+  [/\bhf_[A-Za-z0-9]{20,}\b/g, 'a HuggingFace token'],
+  [/\br8_[A-Za-z0-9]{20,}\b/g, 'a Replicate token'],
+  [/\bre_(?:[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}|(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{20,})\b/g, 'a Resend API key'],
+  [/\bnpm_[A-Za-z0-9]{36}\b/g, 'an npm access token'],
+  [/\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/g, 'a PyPI token'],
+  [/\bdckr_pat_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, 'a Docker token'],
+  [/\bsbp_[a-f0-9]{40}\b/g, 'a Supabase token'],
+  [/\blin_api_[A-Za-z0-9]{30,}\b/g, 'a Linear API key'],
+  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, 'a SendGrid API key'],
+  [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/g, 'a Telegram bot token'],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g, 'a JSON Web Token'],
 ];
 
-/** What `text` holds that looks like a secret, or null. */
-export function secretLookalike(text) {
+// Inline credentials inside a URL authority (scheme://[user]:secret@host), bounded by RFC 3986
+// authority terminators and JSON/code punctuation so `:port` URLs beside emails never false-positive.
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#"'`<>()[\]{},;\\]*):([^\s@/?#"'`<>()[\]{},;\\]+)@/gi;
+
+// HTTP Authorization headers in plain, JSON-quoted, or JS-quoted forms.
+const AUTH_HEADER_CREDENTIALS = /(\b(?:Proxy-)?Authorization['"]?\s*[:=]\s*['"]?(?:Bearer|Basic|Token)\s+)([A-Za-z0-9._~+/=-]{12,})/gi;
+
+function matchRawLookalike(text) {
   for (const [pattern, name] of LOOKALIKES) {
     pattern.lastIndex = 0;
-    if (pattern.test(text)) return name;
+    if (pattern.test(text)) {
+      pattern.lastIndex = 0;
+      return name;
+    }
+  }
+  URL_CREDENTIALS.lastIndex = 0;
+  if (URL_CREDENTIALS.test(text)) {
+    URL_CREDENTIALS.lastIndex = 0;
+    return 'a credentialed web address';
+  }
+  AUTH_HEADER_CREDENTIALS.lastIndex = 0;
+  if (AUTH_HEADER_CREDENTIALS.test(text)) {
+    AUTH_HEADER_CREDENTIALS.lastIndex = 0;
+    return 'an authorization header token';
   }
   return null;
 }
 
-/** `text` on one line with anything secret-shaped, and the given secrets, removed. */
+function isMostlyPrintableUtf8(str) {
+  if (!str) return false;
+  let bad = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c === 0xfffd || (c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d)) bad++;
+  }
+  return bad / str.length <= 0.1;
+}
+
+function decodeBase64Safe(token) {
+  try {
+    const std = token.includes('-') || token.includes('_')
+      ? token.replace(/-/g, '+').replace(/_/g, '/')
+      : token;
+    const padded = std.length % 4 === 0 ? std : std + '='.repeat(4 - (std.length % 4));
+    const buf = Buffer.from(padded, 'base64');
+    if (buf.length < 12) return null;
+    const decoded = buf.toString('utf8');
+    return isMostlyPrintableUtf8(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeHexSafe(token) {
+  if (token.length % 2 !== 0) return null;
+  try {
+    const buf = Buffer.from(token, 'hex');
+    if (buf.length < 16) return null;
+    const decoded = buf.toString('utf8');
+    return isMostlyPrintableUtf8(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodePercentSafe(token) {
+  try {
+    const decoded = decodeURIComponent(token);
+    return decoded === token ? null : decoded;
+  } catch {
+    return null;
+  }
+}
+
+function containsKnownSecret(text, known) {
+  for (const s of known) {
+    if (text.includes(s)) return true;
+  }
+  return false;
+}
+
+function decodedContainsSecret(text, known, depth = 0) {
+  if (!text || text.length > MAX_DECODE_TOKEN_CHARS) return false;
+  if (matchRawLookalike(text) !== null || containsKnownSecret(text, known)) return true;
+  if (depth >= MAX_DECODE_PASSES - 1) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/%[0-9A-Fa-f]{2}/.test(trimmed)) {
+    const next = decodePercentSafe(trimmed);
+    if (next && decodedContainsSecret(next, known, depth + 1)) return true;
+  }
+  if (/^[A-Za-z0-9+/_-]{24,}={0,2}$/.test(trimmed)) {
+    const next = decodeBase64Safe(trimmed);
+    if (next && decodedContainsSecret(next, known, depth + 1)) return true;
+  }
+  if (/^(?:[A-Fa-f0-9]{2}){16,}$/.test(trimmed)) {
+    const next = decodeHexSafe(trimmed);
+    if (next && decodedContainsSecret(next, known, depth + 1)) return true;
+  }
+  return false;
+}
+
+function scrubEncodedChunk(chunk, known) {
+  let s = chunk;
+
+  if (/%[0-9A-Fa-f]{2}/.test(s)) {
+    s = s.replace(/([^\s"'`<>]{6,8192})/g, (tok) => {
+      if (!/%[0-9A-Fa-f]{2}/.test(tok)) return tok;
+      let replacedAny = false;
+      const scrubbedSegments = tok.replace(/[^/?&#=]{6,8192}/g, (seg) => {
+        if (!/%[0-9A-Fa-f]{2}/.test(seg)) return seg;
+        const dec = decodePercentSafe(seg);
+        if (dec && decodedContainsSecret(dec, known)) {
+          replacedAny = true;
+          return HIDDEN;
+        }
+        return seg;
+      });
+      if (replacedAny) return scrubbedSegments;
+      const wholeDec = decodePercentSafe(tok);
+      return wholeDec && decodedContainsSecret(wholeDec, known) ? HIDDEN : tok;
+    });
+  }
+
+  // Whole standard Base64 segments (may contain '/' inside payload).
+  s = s.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{24,8192}={0,2}(?![A-Za-z0-9+/=_-])/g, (tok) => {
+    const dec = decodeBase64Safe(tok);
+    return dec && decodedContainsSecret(dec, known) ? HIDDEN : tok;
+  });
+
+  // Path- or prefix-delimited Base64 / Base64url segments (linear on long hyphen runs).
+  s = s.replace(/(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-]{24,8192}={0,2}(?![A-Za-z0-9+=_-])/g, (tok) => {
+    const dec = decodeBase64Safe(tok);
+    if (dec && decodedContainsSecret(dec, known)) return HIDDEN;
+    if (tok.includes('-')) {
+      return tok.replace(/[A-Za-z0-9+_]{24,8192}={0,2}/g, (part) => {
+        const pDec = decodeBase64Safe(part);
+        return pDec && decodedContainsSecret(pDec, known) ? HIDDEN : part;
+      });
+    }
+    return tok;
+  });
+
+  // Hex-encoded segments (32+ hex chars, even length; ordinary git SHAs fail printable UTF-8 + secret shape).
+  s = s.replace(/(?<![A-Fa-f0-9])(?:[A-Fa-f0-9]{2}){16,4096}(?![A-Fa-f0-9])/g, (tok) => {
+    const dec = decodeHexSafe(tok);
+    return dec && decodedContainsSecret(dec, known) ? HIDDEN : tok;
+  });
+
+  return s;
+}
+
+function isTokenChar(ch) {
+  return !/[\s"'`<>]/.test(ch);
+}
+
+/**
+ * Split long inputs strictly on whitespace, quote, or angle-bracket boundaries (matching
+ * scrubEncodedChunk's broadest token class) so no encoded secret or URL is ever bisected.
+ */
+function scrubEncodedText(text, known) {
+  if (text.length <= ENCODED_CHUNK_CHARS) return scrubEncodedChunk(text, known);
+  const parts = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + ENCODED_CHUNK_CHARS);
+    if (end < text.length) {
+      const minEnd = Math.max(start + 1, end - ENCODED_SPLIT_SCAN);
+      let snapped = -1;
+      for (let i = end; i > minEnd; i--) {
+        if (!isTokenChar(text[i - 1])) {
+          snapped = i;
+          break;
+        }
+      }
+      if (snapped === -1) {
+        const maxEnd = Math.min(text.length, end + ENCODED_SPLIT_SCAN);
+        for (let i = end; i < maxEnd; i++) {
+          if (!isTokenChar(text[i])) {
+            snapped = i + 1;
+            break;
+          }
+        }
+      }
+      if (snapped !== -1) end = snapped;
+    }
+    parts.push(scrubEncodedChunk(text.slice(start, end), known));
+    start = end;
+  }
+  return parts.join('');
+}
+
+/** What `text` holds that looks like a secret (raw or encoded), or null. */
+export function secretLookalike(text) {
+  const s = String(text ?? '');
+  if (!s) return null;
+  const raw = matchRawLookalike(s);
+  if (raw) return raw;
+  if (scrubEncodedText(s, []) !== s) return 'an encoded secret';
+  return null;
+}
+
+/** `text` on one line with anything secret-shaped (raw or encoded), and the given secrets, removed. */
 export function scrub(text, secrets = []) {
   let out = String(text ?? '');
-  for (const secret of secrets) if (secret) out = out.split(secret).join('[hidden]');
-  for (const [pattern] of LOOKALIKES) out = out.replace(pattern, '[hidden]');
+  const uniqueKnown = [...new Set(secrets)]
+    .filter((s) => typeof s === 'string' && s.length > 0)
+    .sort((a, b) => b.length - a.length);
+
+  for (const secret of uniqueKnown) {
+    out = out.split(secret).join(HIDDEN);
+    if (secret.length >= 6) {
+      const pct = encodeURIComponent(secret);
+      if (pct !== secret) out = out.split(pct).join(HIDDEN);
+      const b64 = Buffer.from(secret, 'utf8').toString('base64').replace(/=+$/, '');
+      if (b64.length >= 8) out = out.split(b64).join(HIDDEN);
+      const b64u = Buffer.from(secret, 'utf8').toString('base64url');
+      if (b64u.length >= 8) out = out.split(b64u).join(HIDDEN);
+      const hex = Buffer.from(secret, 'utf8').toString('hex');
+      if (hex.length >= 12) {
+        out = out.split(hex).join(HIDDEN);
+        out = out.split(hex.toUpperCase()).join(HIDDEN);
+      }
+    }
+  }
+
+  for (const [pattern] of LOOKALIKES) out = out.replace(pattern, HIDDEN);
+  out = out.replace(URL_CREDENTIALS, `$1$2:${HIDDEN}@`);
+  out = out.replace(AUTH_HEADER_CREDENTIALS, `$1${HIDDEN}`);
+  out = scrubEncodedText(out, uniqueKnown.filter((s) => s.length >= 6));
   return out.replace(/\s+/g, ' ').trim();
 }

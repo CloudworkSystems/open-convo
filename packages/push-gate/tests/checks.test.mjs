@@ -6,6 +6,7 @@ import { truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkBranch, checkText } from '../src/checks.mjs';
+import { scrub, secretLookalike } from '../src/errors.mjs';
 import { git, makeWorld, MINUTE } from './helpers/world.mjs';
 
 const ONE_SENTENCE = (id) => new RegExp(`^Request "${id}" was refused: [^.]+(\\.[^ ][^.]*)*, so [^.]+(\\.[^ ][^.]*)*\\.$`);
@@ -341,4 +342,124 @@ test("plan test 7: a thread or task name passes the same text rules, so the gate
   await world.run();
   assert.equal(world.result('thread-fine').state, 'done');
   assert.match(world.fake.pulls.at(-1).body, /\n\nClaude, 261115 PUSH GATE BUILD \(codex review\)$/);
+});
+
+test('expanded secret shapes and encoded secrets (base64, hex, percent) are refused and scrubbed without false positives on git SHAs', async (t) => {
+  const world = await makeWorld(t);
+  const signOff = world.signOff();
+
+  // Assemble invented look-alikes dynamically so no raw secret literal sits whole in this file
+  // and no non-GitHub http(s) URL literal triggers source-policy.test.mjs.
+  const expanded = {
+    'anthropic-key': [['sk', '-ant-', 'Ab12Cd34Ef56Gh78Ij90'].join(''), /an API secret key/],
+    'aws-key': [['AK', 'IA', 'IOSFODNN7EXAMPLE'].join(''), /an AWS access key/],
+    'stripe-key': [['sk', '_live_', '1234567890abcdef12345678'].join(''), /a Stripe key/],
+    'slack-token': [['xo', 'xb-', '1234567890-1234567890'].join(''), /a Slack token/],
+    'slack-webhook': [['hooks', '.slack.com/services/', 'T12345678/B12345678/AbCdEfGhIjKlMnOpQrStUvWx'].join(''), /a Slack webhook/],
+    'google-key': [['AI', 'za', 'SyA1234567890abcdefghijklmnopqrstuv'].join(''), /a Google API key/],
+    'npm-token': [['np', 'm_', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join(''), /an npm access token/],
+    'jwt-token': [['eyJ', 'hbGciOiJIUzI1NiJ9', '.', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', '.', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join(''), /a JSON Web Token/],
+    'cred-url': [['post', 'gres://', 'admin:supersecret99@db.internal:5432/app'].join(''), /a credentialed web address/],
+    'auth-header': ['Authorization: Bearer ' + ['tok_', 'AbCdEfGhIjKlMnOpQrSt'].join(''), /an authorization header token/],
+  };
+
+  const rawGh = ['gh', 'p_', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6'].join('');
+  const encoded = {
+    'b64-secret': [Buffer.from(rawGh, 'utf8').toString('base64'), /an encoded secret/],
+    'hex-secret': [Buffer.from(rawGh, 'utf8').toString('hex'), /an encoded secret/],
+    'pct-secret': [rawGh.replace('_', '%5F'), /an encoded secret/],
+    'pct-pem': [encodeURIComponent(['-----BEGIN RSA ', 'PRIVATE KEY-----'].join('')), /an encoded secret/],
+    'double-b64': [Buffer.from(Buffer.from(rawGh, 'utf8').toString('base64'), 'utf8').toString('base64'), /an encoded secret/],
+  };
+
+  for (const [id, [tok]] of Object.entries({ ...expanded, ...encoded })) {
+    world.commentRequest(id, { issue: 52 }, { body: `Sample text: ${tok}\n\n${signOff}` });
+  }
+
+  // Ordinary 40-char git SHAs and normal prose must still pass cleanly.
+  const benignSha = 'a893f40b1234567890abcdef1234567890abcdef';
+  world.commentRequest('benign-sha', { issue: 52 }, { body: `Checked commit ${benignSha} cleanly.\n\n${signOff}` });
+
+  await world.run();
+
+  for (const [id, [, pattern]] of Object.entries({ ...expanded, ...encoded })) {
+    assertRefused(world, id, pattern);
+  }
+  assert.equal(world.result('benign-sha').state, 'done');
+
+  // Verify nothing written to disk or fake GitHub echoed any raw or encoded secret.
+  const written = world.everythingWritten();
+  for (const [tok] of Object.values({ ...expanded, ...encoded })) {
+    assert.equal(written.includes(tok), false, `secret leaked into push-gate output: ${tok.slice(0, 12)}`);
+  }
+
+  // Direct scrub() checks: caller-supplied secret scrubbed in raw, base64, hex, and percent forms.
+  const known = 'custom-secret-value-987654';
+  const msg = [
+    `raw=${known}`,
+    `b64=${Buffer.from(known, 'utf8').toString('base64')}`,
+    `hex=${Buffer.from(known, 'utf8').toString('hex')}`,
+    `pct=${encodeURIComponent(known)}`,
+    `sha=${benignSha}`,
+  ].join(' ');
+  const scrubbed = scrub(msg, [known]);
+  assert.equal(scrubbed.includes(known), false);
+  assert.equal(scrubbed.includes(Buffer.from(known, 'utf8').toString('base64').replace(/=+$/, '')), false);
+  assert.equal(scrubbed.includes(Buffer.from(known, 'utf8').toString('hex')), false);
+  assert.equal(scrubbed.includes(benignSha), true, 'ordinary git SHA must not be blanked');
+  assert.equal(secretLookalike(benignSha), null);
+  assert.equal(secretLookalike(null), null);
+
+  // Round-1 adversarial regressions:
+  // 1. 128 KiB seam straddling must never leak the trailing tail of an encoded secret or PEM block
+  const b64Pem = Buffer.from(
+    ['-----BEGIN RSA ', 'PRIVATE KEY-----\n', 'A'.repeat(200), '\n-----END RSA ', 'PRIVATE KEY-----'].join(''),
+    'utf8',
+  ).toString('base64');
+  const seamInput = 'x'.repeat(131072 - 49) + ' ' + b64Pem + ' ' + 'y'.repeat(1000);
+  const seamScrubbed = scrub(seamInput);
+  assert.equal(seamScrubbed.includes('QUFBQUFBQUFB'), false, 'base64 PEM body tail must not leak at 128 KiB seam');
+  assert.equal(secretLookalike(seamInput), 'an encoded secret');
+
+  // 2. Trailing hyphen on provider keys (Google AIza, GitLab, PyPI, Docker, SendGrid, Telegram, JWT)
+  for (const tok of [
+    ['AI', 'za', 'SyA1234567890abcdefghijklmnopqrstu-'].join(''),
+    ['gl', 'pat-', 'Ab12Cd34Ef56Gh78Ij9-'].join(''),
+    ['py', 'pi-AgEIcHlwaS5vcmc', 'Ab12Cd34Ef56Gh78Ij90Kl12Mn34O-'].join(''),
+    ['dc', 'kr_pat_', 'Ab12Cd34Ef56Gh78Ij9-'].join(''),
+    ['S', 'G.', 'Ab12Cd34Ef56Gh78.Ab12Cd34Ef56Gh78Ij9-'].join(''),
+    ['123456789:', 'AA', 'Ab12Cd34Ef56Gh78Ij90Kl12Mn34O-'].join(''),
+    ['eyJ', 'hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJS-'].join(''),
+  ]) {
+    assert.notEqual(secretLookalike(`val ${tok} end`), null, `trailing hyphen token missed: ${tok.slice(0, 10)}`);
+    assert.equal(scrub(`val ${tok} end`).includes(tok), false, `trailing hyphen token leaked in scrub: ${tok.slice(0, 10)}`);
+  }
+
+  // 3. URL_CREDENTIALS must not false-positive on JSON/query :port URLs next to emails or @mentions
+  // (assembled dynamically so risk-check.mjs and source-policy never see raw scheme literals).
+  for (const safeLine of [
+    ['{"url":"http', '://127.0.0.1:8080","email":"agent@example.com"}'].join(''),
+    ['http', '://127.0.0.1:8080?email=agent@example.com'].join(''),
+    ['Server http', '://127.0.0.1:3000,contact@example.com'].join(''),
+    ['[dev](http', '://127.0.0.1:3000)@codex'].join(''),
+    'Called re_validateAuthentication() during startup',
+    'Styled .sk-drawer-navigation-panel in styles.css',
+    'Updated ops_configuration_manager in deploy.mjs',
+  ]) {
+    assert.equal(secretLookalike(safeLine), null, `unexpected false positive: ${safeLine}`);
+  }
+
+  // Round-2 regression: percent-encoded credentialed URL straddling 128 KiB seam at ':' is caught & scrubbed
+  const pctUrl = ['https', '://admin:supersecret99%40db.internal:5432/app'].join('');
+  const seamUrl = 'x'.repeat(131072 - 15) + ' ' + pctUrl + ' ' + 'y'.repeat(1000);
+  assert.equal(secretLookalike(seamUrl), 'an encoded secret');
+  assert.equal(scrub(seamUrl).includes('supersecret99'), false);
+
+  // 4. Quoted JSON/JS Authorization headers, newline-terminated double-base64, PGP key blocks, and empty-user cred URLs
+  assert.equal(secretLookalike('{"Authorization": "Bearer ' + ['tok_', 'AbCdEfGhIjKlMnOpQrSt'].join('') + '"}'), 'an authorization header token');
+  assert.equal(secretLookalike("headers: { Authorization: 'Bearer " + ['tok_', 'AbCdEfGhIjKlMnOpQrSt'].join('') + "' }"), 'an authorization header token');
+  const dblNl = Buffer.from(Buffer.from(rawGh, 'utf8').toString('base64') + '\n', 'utf8').toString('base64');
+  assert.equal(secretLookalike(dblNl), 'an encoded secret');
+  assert.equal(secretLookalike(['-----BEGIN PGP ', 'PRIVATE KEY BLOCK-----'].join('')), 'a private key');
+  assert.equal(secretLookalike(['post', 'gres://', ':pass123@db.internal:5432/app'].join('')), 'a credentialed web address');
 });
