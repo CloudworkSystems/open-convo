@@ -1187,13 +1187,35 @@ struct RoomTurnCoordinatorTests {
         // 4c. F11: Late upload approval arriving after proxy timeout MUST be finished as `.failed` (never left dangling)!
         actor SlowLateApprovingGatekeeper: RoomProxyUploadGatekeeping {
             var finished: [(String, String, RoomProxyUploadOutcome)] = []
+            private var released = false
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+            private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func releaseLateApproval() {
+                released = true
+                let list = releaseWaiters
+                releaseWaiters.removeAll()
+                for w in list { w.resume() }
+            }
+
+            func waitForFinish() async {
+                if !finished.isEmpty { return }
+                await withCheckedContinuation { finishWaiters.append($0) }
+            }
+
             func authorizeUpload(_ request: RoomProxyUploadRequest) async -> RoomProxyUploadAuthorization {
-                // Intentionally ignore cancellation and return `.approved` after proxy's 80ms timeout expires.
-                try? await Task.sleep(for: .milliseconds(160))
+                // Hold until AFTER the proxy's 60ms timeout has definitely returned 403 Forbidden (zero timing race).
+                if !released {
+                    await withCheckedContinuation { releaseWaiters.append($0) }
+                }
                 return .approved(decisionId: "late-dec", claimId: "late-claim")
             }
+
             func finishUpload(decisionId: String, claimId: String, outcome: RoomProxyUploadOutcome) async {
                 finished.append((decisionId, claimId, outcome))
+                let list = finishWaiters
+                finishWaiters.removeAll()
+                for w in list { w.resume() }
             }
         }
         let lateGate = SlowLateApprovingGatekeeper()
@@ -1222,7 +1244,8 @@ struct RoomTurnCoordinatorTests {
             let resp = n > 0 ? String(decoding: b[0..<n], as: UTF8.self) : ""
             #expect(resp.hasPrefix("HTTP/1.1 403 Forbidden"))
         }
-        try await Task.sleep(for: .milliseconds(250))
+        await lateGate.releaseLateApproval()
+        await lateGate.waitForFinish()
         let lateFinished = await lateGate.finished
         #expect(lateFinished.contains { $0.0 == "late-dec" && $0.1 == "late-claim" && $0.2 == .failed })
 
@@ -2250,15 +2273,18 @@ struct RoomTurnCoordinatorTests {
         #expect(calls.contains { $0.seat == "seat1" && $0.status == "delivered" && $0.body == "Seat 1 answer preserved across contention" })
         #expect(calls.contains { $0.seat == "seat2" && $0.status == "delivered" && $0.body == "Seat 2 answered after recovery" })
 
-        // 2. If Stop was pressed before a retained commit flushes, the retained reply still saves cleanly
-        //    but Seat 2's `nextDeliveryPlan` MUST NOT be scheduled!
+        // 2. Codex PR #379 P1: Pressing Stop while Seat 1's finished reply is retained after `rooms-busy`
+        //    returns `saved == false` while the store is still busy, keeps Seat 1 + `stopRequested` retained,
+        //    and when contention clears (via repeat Stop or recovery) saves Seat 1's reply AND durably halts
+        //    Seat 2 (`sent -> unknown(haltTurn: true)`) without ever running Seat 2!
         let stopHelper = FakeRoomsHelper()
         let stopSeat1 = Self.makeDeliveryPlan(roomId: "room-rec-stop", seat: "seat1", lane: "ollama", model: "m", deliveryRequestId: "f2222222-2222-4222-8222-222222222221", attempt: 1, transport: .localOllama, tool: .none)
         let stopSeat2 = Self.makeDeliveryPlan(roomId: "room-rec-stop", seat: "seat2", lane: "ollama", model: "m", deliveryRequestId: "f2222222-2222-4222-8222-222222222222", attempt: 1, transport: .localOllama, tool: .none)
         await stopHelper.setSayHandler { _, _, _ in Self.makeSayReply(roomRevision: 2, message: msg, nextDeliveryPlan: stopSeat1) }
         let stopAttempts = LockedCounter()
         await stopHelper.setDeliveredHandler { _, _, _, _, _, _ in
-            if stopAttempts.increment() <= 5 {
+            // 5 refusals in runPlanLoop + 1 refusal on the first Stop -> clears on the 7th attempt!
+            if stopAttempts.increment() <= 6 {
                 throw EngineHelperV4Error.refused(reason: "rooms-busy", operation: "rooms.delivery.record")
             }
             return EngineHelperRoomDeliveryRecordReply(roomRevision: 4, recorded: true, replyMessage: nil, subthreadProposed: nil, subthreadRefusedReason: nil, nextDeliveryPlan: stopSeat2, halted: nil)
@@ -2281,13 +2307,21 @@ struct RoomTurnCoordinatorTests {
         _ = try await stopCoord.say(roomId: "room-rec-stop", body: "@seat1 @seat2 go", expectedRevision: 1)
         await stopCoord.waitForRoomIdle("room-rec-stop")
         #expect(await stopCoord.hasPendingTerminalCommit(in: "room-rec-stop") == true)
-        _ = await stopCoord.stopRoomWithStatus("room-rec-stop")
-        let flushed = await stopCoord.flushPendingTerminalCommits()
+
+        // First Stop while store is still busy -> reports `hadActiveTurn: true, saved: false` and keeps pending commit!
+        let busyStop = await stopCoord.stopRoomWithStatus("room-rec-stop")
+        #expect(busyStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false))
+        #expect(await stopCoord.hasPendingTerminalCommit(in: "room-rec-stop") == true)
+
+        // Second Stop once contention clears -> flushes Seat 1 AND durably halts Seat 2 (`sent -> unknown(haltTurn: true)`)!
+        let savedStop = await stopCoord.stopRoomWithStatus("room-rec-stop")
         await stopCoord.waitForRoomIdle("room-rec-stop")
-        #expect(flushed == 1)
+        #expect(savedStop == RoomTurnCoordinator.RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true))
+        #expect(await stopCoord.hasPendingTerminalCommit(in: "room-rec-stop") == false)
         #expect(stopRuns.current == 1) // Seat 2 MUST NOT have run!
         let stopCalls = await stopHelper.recordCalls
-        #expect(!stopCalls.contains { $0.seat == "seat2" })
+        #expect(stopCalls.contains { $0.seat == "seat1" && $0.status == "delivered" && $0.body == "Seat 1 saved before stop" })
+        #expect(stopCalls.contains { $0.seat == "seat2" && $0.status == "unknown" && $0.deliveryRequestId == stopSeat2.deliveryRequestId && $0.haltTurn == true })
     }
 
     private final class LockedCounter: @unchecked Sendable {

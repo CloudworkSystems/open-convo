@@ -1472,7 +1472,13 @@ public actor RoomTurnCoordinator {
         let attempt: Int
         let startStopEpoch: UInt64
         let startTeardownEpoch: UInt64
+        var stopRequested: Bool = false
         let payload: Payload
+    }
+
+    private struct PendingFlushOutcome: Sendable {
+        let flushed: Bool
+        let haltSaved: Bool
     }
 
     private static let roomWorkerStdoutLimitBytes = 256 * 1024
@@ -1498,7 +1504,7 @@ public actor RoomTurnCoordinator {
     private var activeDeliveries: [String: ActiveDelivery] = [:]
     /// Uncommitted terminal replies/failures retained across transient `rooms-busy` errors (F7).
     private var pendingTerminalCommits: [String: PendingTerminalCommit] = [:]
-    private var inFlightFlushRooms: Set<String> = []
+    private var inFlightFlushTasks: [String: Task<PendingFlushOutcome, Never>] = [:]
     private var pendingCommitFlushTask: Task<Void, Never>?
     private var pendingCommitRecoveryGen: UInt64 = 0
     private var roomTasks: [String: Task<Void, Never>] = [:]
@@ -1600,78 +1606,119 @@ public actor RoomTurnCoordinator {
 
     /// Attempts to flush all retained uncommitted terminal replies/failures without re-running workers (F7).
     /// - Schedules any returned `nextDeliveryPlan` under the same Stop/supersession/teardown guards used by `runPlanLoop`.
+    /// - When Stop was requested for the room while the reply was awaiting recovery, durably halts any returned
+    ///   `nextDeliveryPlan` via `persistDurableHaltForUnstartedPlan` so remaining seats never stay stuck pending (Codex PR #379 P1).
     /// - Drops entries on permanent contract refusals (`invalid-transition`, `room-not-found`, etc.) while
     ///   retaining only transient busy/helper-disconnected failures (Proof Check Round 4 P2 #2).
     @discardableResult
     public func flushPendingTerminalCommits() async -> Int {
         var flushed = 0
-        let snapshot = Array(pendingTerminalCommits)
-        for (roomId, commit) in snapshot {
-            if inFlightFlushRooms.contains(roomId) { continue }
-            guard let current = pendingTerminalCommits[roomId],
-                  current.deliveryRequestId == commit.deliveryRequestId,
-                  current.attempt == commit.attempt else {
-                continue
-            }
-            inFlightFlushRooms.insert(roomId)
-            defer { inFlightFlushRooms.remove(roomId) }
-            do {
-                let reply: EngineHelperRoomDeliveryRecordReply
-                let isHaltingUnknown: Bool
-                switch commit.payload {
-                case .delivered(let body):
-                    isHaltingUnknown = false
-                    reply = try await helper.recordRoomDeliveryDelivered(
-                        roomId: commit.roomId,
-                        deliveryRequestId: commit.deliveryRequestId,
-                        messageSeq: commit.messageSeq,
-                        seat: commit.seat,
-                        body: body,
-                        attempt: commit.attempt
-                    )
-                case .unknown(let errorCode, let haltTurn):
-                    isHaltingUnknown = haltTurn
-                    reply = try await helper.recordRoomDeliveryUnknown(
-                        roomId: commit.roomId,
-                        deliveryRequestId: commit.deliveryRequestId,
-                        messageSeq: commit.messageSeq,
-                        seat: commit.seat,
-                        attempt: commit.attempt,
-                        error: errorCode,
-                        haltTurn: haltTurn
-                    )
-                }
-                if pendingTerminalCommits[roomId]?.deliveryRequestId == commit.deliveryRequestId,
-                   pendingTerminalCommits[roomId]?.attempt == commit.attempt {
-                    pendingTerminalCommits.removeValue(forKey: roomId)
-                }
+        let roomIds = Array(pendingTerminalCommits.keys)
+        for roomId in roomIds {
+            let outcome = await flushPendingTerminalCommit(roomId: roomId)
+            if outcome.flushed {
                 flushed += 1
-                let key = Self.attemptKey(deliveryRequestId: commit.deliveryRequestId, attempt: commit.attempt)
-                if !isHaltingUnknown,
-                   reply.recorded,
-                   let nextPlan = reply.nextDeliveryPlan,
-                   activeDeliveries[roomId] == nil,
-                   (roomStopEpoch[roomId] ?? 0) == commit.startStopEpoch,
-                   teardownEpoch == commit.startTeardownEpoch,
-                   !haltedAttempts.contains(key),
-                   !supersededAttempts.contains(key) {
-                    schedulePlanLoop(
-                        nextPlan,
-                        isRetry: false,
-                        startStopEpoch: commit.startStopEpoch,
-                        startTeardownEpoch: commit.startTeardownEpoch
-                    )
-                }
-            } catch {
-                if !Self.isRetainableTransientCommitError(error),
-                   pendingTerminalCommits[roomId]?.deliveryRequestId == commit.deliveryRequestId,
-                   pendingTerminalCommits[roomId]?.attempt == commit.attempt {
-                    // Permanent contract refusal (e.g. already closed by another window/removal): drop stale entry.
-                    pendingTerminalCommits.removeValue(forKey: roomId)
-                }
             }
         }
         return flushed
+    }
+
+    private func flushPendingTerminalCommit(roomId: String) async -> PendingFlushOutcome {
+        if let existingTask = inFlightFlushTasks[roomId] {
+            return await existingTask.value
+        }
+        guard let commit = pendingTerminalCommits[roomId] else {
+            return PendingFlushOutcome(flushed: false, haltSaved: true)
+        }
+        let task = Task<PendingFlushOutcome, Never> {
+            await self.performFlushPendingTerminalCommit(roomId: roomId, commit: commit)
+        }
+        inFlightFlushTasks[roomId] = task
+        let outcome = await task.value
+        if inFlightFlushTasks[roomId] == task {
+            inFlightFlushTasks.removeValue(forKey: roomId)
+        }
+        return outcome
+    }
+
+    private func performFlushPendingTerminalCommit(roomId: String,
+                                                   commit: PendingTerminalCommit) async -> PendingFlushOutcome {
+        do {
+            let reply: EngineHelperRoomDeliveryRecordReply
+            let isHaltingUnknown: Bool
+            switch commit.payload {
+            case .delivered(let body):
+                isHaltingUnknown = false
+                reply = try await helper.recordRoomDeliveryDelivered(
+                    roomId: commit.roomId,
+                    deliveryRequestId: commit.deliveryRequestId,
+                    messageSeq: commit.messageSeq,
+                    seat: commit.seat,
+                    body: body,
+                    attempt: commit.attempt
+                )
+            case .unknown(let errorCode, let haltTurn):
+                isHaltingUnknown = haltTurn
+                reply = try await helper.recordRoomDeliveryUnknown(
+                    roomId: commit.roomId,
+                    deliveryRequestId: commit.deliveryRequestId,
+                    messageSeq: commit.messageSeq,
+                    seat: commit.seat,
+                    attempt: commit.attempt,
+                    error: errorCode,
+                    haltTurn: haltTurn
+                )
+            }
+            let latestPending = pendingTerminalCommits[roomId]
+            let stopRequested = commit.stopRequested
+                || (latestPending?.deliveryRequestId == commit.deliveryRequestId
+                    && latestPending?.attempt == commit.attempt
+                    && (latestPending?.stopRequested ?? false))
+                || (roomStopEpoch[roomId] ?? 0) != commit.startStopEpoch
+            if latestPending?.deliveryRequestId == commit.deliveryRequestId,
+               latestPending?.attempt == commit.attempt {
+                pendingTerminalCommits.removeValue(forKey: roomId)
+            }
+
+            let key = Self.attemptKey(deliveryRequestId: commit.deliveryRequestId, attempt: commit.attempt)
+            guard !isHaltingUnknown, reply.recorded, let nextPlan = reply.nextDeliveryPlan else {
+                return PendingFlushOutcome(flushed: true, haltSaved: true)
+            }
+
+            // Codex PR #379 P1: If Stop was requested while this finished reply was awaiting recovery
+            // (and the turn was not superseded by a newer owner message or torn down), durably halt
+            // the returned next-seat plan instead of silently discarding it!
+            if stopRequested {
+                if !supersededAttempts.contains(key),
+                   teardownEpoch == commit.startTeardownEpoch,
+                   activeDeliveries[roomId] == nil {
+                    let haltSaved = await persistDurableHaltForUnstartedPlan(nextPlan)
+                    return PendingFlushOutcome(flushed: true, haltSaved: haltSaved)
+                }
+                return PendingFlushOutcome(flushed: true, haltSaved: true)
+            }
+
+            if activeDeliveries[roomId] == nil,
+               teardownEpoch == commit.startTeardownEpoch,
+               !haltedAttempts.contains(key),
+               !supersededAttempts.contains(key) {
+                schedulePlanLoop(
+                    nextPlan,
+                    isRetry: false,
+                    startStopEpoch: commit.startStopEpoch,
+                    startTeardownEpoch: commit.startTeardownEpoch
+                )
+            }
+            return PendingFlushOutcome(flushed: true, haltSaved: true)
+        } catch {
+            if !Self.isRetainableTransientCommitError(error),
+               pendingTerminalCommits[roomId]?.deliveryRequestId == commit.deliveryRequestId,
+               pendingTerminalCommits[roomId]?.attempt == commit.attempt {
+                // Permanent contract refusal (e.g. already closed by another window/removal): drop stale entry.
+                pendingTerminalCommits.removeValue(forKey: roomId)
+            }
+            return PendingFlushOutcome(flushed: false, haltSaved: false)
+        }
     }
 
     private func retainPendingTerminalCommit(_ commit: PendingTerminalCommit) {
@@ -1912,6 +1959,18 @@ public actor RoomTurnCoordinator {
     public func stopRoomWithStatus(_ roomId: String) async -> RoomStopResult {
         roomStopEpoch[roomId] = (roomStopEpoch[roomId] ?? 0) &+ 1
         guard let active = activeDeliveries[roomId] else {
+            // Codex PR #379 P1: A finished seat reply retained after `rooms-busy` still owns an
+            // unpersisted multi-seat turn. Mark stopRequested, attempt to flush and durably halt
+            // any returned next-seat plan immediately, and return `saved: false` while retained
+            // so either background recovery or repeating Stop finishes saving the durable halt!
+            if pendingTerminalCommits[roomId] != nil || inFlightFlushTasks[roomId] != nil {
+                pendingTerminalCommits[roomId]?.stopRequested = true
+                let outcome = await flushPendingTerminalCommit(roomId: roomId)
+                if outcome.flushed && outcome.haltSaved {
+                    return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: true)
+                }
+                return RoomStopResult(hadActiveTurn: true, localStopped: true, saved: false)
+            }
             return RoomStopResult(hadActiveTurn: false, localStopped: false, saved: true)
         }
         let key = Self.attemptKey(deliveryRequestId: active.deliveryRequestId, attempt: active.attempt)
