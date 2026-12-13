@@ -176,7 +176,8 @@ struct EngineJoinRoomsTests {
         let listed = await joined.roomsManager.listRooms(afterCursor: nil)
         #expect(listed == .failure(.notSet))
 
-        // P1 #2: WebView rooms.list also returns "not-set" when EngineHelperRoomsDir is unset.
+        // P1 #2: WebView rooms.list also returns "not-set" when EngineHelperRoomsDir is unset,
+        // including when explicit `retryConnection: true` is requested, and refuses non-boolean retryConnection.
         let webListReq = DeskRoomsWebViewRequest(
             requestId: UUID(),
             connectionId: "conn-1",
@@ -187,6 +188,28 @@ struct EngineJoinRoomsTests {
         let webListReply = await joined.roomsWebViewLane.handle(webListReq)
         #expect(webListReply.outcome == HostOutcome.refused)
         #expect(webListReply.fields["reason"] == .string("not-set"))
+
+        let retryReq = DeskRoomsWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .list,
+            payload: ["retryConnection": .bool(true)]
+        )
+        let retryReply = await joined.roomsWebViewLane.handle(retryReq)
+        #expect(retryReply.outcome == HostOutcome.refused)
+        #expect(retryReply.fields["reason"] == .string("not-set"))
+
+        let badRetryReq = DeskRoomsWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .list,
+            payload: ["retryConnection": .string("yes")]
+        )
+        let badRetryReply = await joined.roomsWebViewLane.handle(badRetryReq)
+        #expect(badRetryReply.outcome == HostOutcome.refused)
+        #expect(badRetryReply.fields["reason"] == .string("malformed-envelope"))
 
         // P1 #1: Error mapper preserves connection.status (.stopped, .versionMismatch, .roomsRefused)
         // and maps rooms-not-set on a v1-v3 running helper to .disconnected (Retry-capable) once v4 is configured.

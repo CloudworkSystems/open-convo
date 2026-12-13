@@ -135,19 +135,23 @@ public final class EngineJoin {
             await nativeGateBroker.handleNativeApproval(decisionId: decisionId)
         }
         self.roomCoordinator = coordinator
-        self.roomsManager = EngineJoinRoomsManager(
+        let roomsManager = EngineJoinRoomsManager(
             connection: connection,
             coordinator: coordinator,
             controls: controls,
             currentSettings: currentSettings
         )
+        self.roomsManager = roomsManager
         let openManagerBox = OpenManagerBox()
         self.openManagerBox = openManagerBox
         self.roomsWebViewLane = EngineJoinRoomsWebViewLane(
             connection: connection,
             coordinator: coordinator,
             openManagerBox: openManagerBox,
-            currentSettings: currentSettings
+            currentSettings: currentSettings,
+            onRetryConnection: { [weak roomsManager] in
+                await roomsManager?.retryConnection()
+            }
         )
         // Fire dead-PID crash recovery, 30-day prune loop, screen-lock teardown, and rooms reconciliation
         // whenever the helper reaches `.running` — whether from launch `start()` OR a later owner `retry()`!
@@ -372,15 +376,18 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
     private let coordinator: RoomTurnCoordinator
     private let openManagerBox: OpenManagerBox
     private let currentSettings: @Sendable () -> EngineHelperSettings
+    private let onRetryConnection: @Sendable () async -> Void
 
     init(connection: EngineHelperConnection,
          coordinator: RoomTurnCoordinator,
          openManagerBox: OpenManagerBox,
-         currentSettings: @escaping @Sendable () -> EngineHelperSettings) {
+         currentSettings: @escaping @Sendable () -> EngineHelperSettings,
+         onRetryConnection: @escaping @Sendable () async -> Void) {
         self.connection = connection
         self.coordinator = coordinator
         self.openManagerBox = openManagerBox
         self.currentSettings = currentSettings
+        self.onRetryConnection = onRetryConnection
     }
 
     func handleWindowClosed() async {
@@ -417,12 +424,20 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
         do {
             switch request.operation {
             case .list:
-                let allowedKeys: Set<String> = ["domain", "parent", "cursor", "limit"]
+                let allowedKeys: Set<String> = ["domain", "parent", "cursor", "limit", "retryConnection"]
                 guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
                     return .refused(.unknownField, echo: request.echo)
                 }
+                var shouldRetryConnection = false
+                if let raw = request.payload["retryConnection"] {
+                    guard case .bool(let flag) = raw else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    shouldRetryConnection = flag
+                }
                 if let setupRefusal = roomsSetupRefusal(echo: request.echo) {
                     return setupRefusal
+                }
+                if shouldRetryConnection {
+                    await onRetryConnection()
                 }
                 var domain: String? = nil
                 if let raw = request.payload["domain"] {

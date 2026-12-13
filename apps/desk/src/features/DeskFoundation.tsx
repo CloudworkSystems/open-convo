@@ -80,6 +80,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const runtime = useDeskRuntime();
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [roomsViewOpen, setRoomsViewOpen] = useState(false);
+  const [roomsVisited, setRoomsVisited] = useState(false);
   const [newDomainOpen, setNewDomainOpen] = useState(false);
   const [domainTitle, setDomainTitle] = useState('');
   const [parentId, setParentId] = useState<string | null>(null);
@@ -475,7 +476,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
                   })}
                   {runtime.rooms && <button type="button" key="rooms" aria-current={roomsViewOpen ? 'page' : undefined}
                     aria-label="Meeting Rooms" title="Meeting Rooms"
-                    className={roomsViewOpen ? 'selected' : ''} onClick={() => setRoomsViewOpen(true)}>
+                    className={roomsViewOpen ? 'selected' : ''} onClick={() => { setRoomsVisited(true); setRoomsViewOpen(true); }}>
                     <Icon name="side-chat" size={16} />
                     Rooms
                   </button>}
@@ -497,7 +498,11 @@ export function DeskFoundation(props: DeskFoundationProps) {
           </div>
           {layoutWarning && <p role="status" className="layout-warning">{layoutWarning}</p>}
           <main id="desk-main" tabIndex={-1} className={`desk-main route-${state.selection.route}`}>
-            {nexusActive && roomsViewOpen && runtime.rooms && <RoomsWorkspace port={runtime.rooms} />}
+            {runtime.rooms && roomsVisited && (
+              <div className="rooms-module-mount" hidden={!(nexusActive && roomsViewOpen)}>
+                <RoomsWorkspace port={runtime.rooms} active={nexusActive && roomsViewOpen} />
+              </div>
+            )}
             {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'navigator' && <div className="conversation-layout">
               <Conversation goal={goal} session={session} messages={messages} draft={session ? state.drafts[session.id] ?? '' : ''}
                 onDraftChange={props.onDraftChange} onSend={props.onSend} readOnly={readOnly}

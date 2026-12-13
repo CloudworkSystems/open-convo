@@ -181,7 +181,10 @@ export async function initializeNativeProof(
     if (hasAnyRoomsOp) {
       const ctx = selected.context;
       const roomsTimeoutMs = options.timeoutMs ?? 15_000;
-      rooms = createValidatedRoomsPort(async (operation, payload): Promise<RawRoomDispatchReply> => {
+      const dispatchRoom = async (
+        operation: Parameters<Parameters<typeof createValidatedRoomsPort>[0]>[0],
+        payload: Record<string, unknown>,
+      ): Promise<RawRoomDispatchReply> => {
         if (!active) return { ok: false, reason: 'disconnected' };
         const reqId = requestId();
         const envelope: Record<string, unknown> = {
@@ -248,6 +251,14 @@ export async function initializeNativeProof(
           detail: typeof rec.detail === 'string' ? rec.detail : undefined,
           seenVersion: typeof rec.seenVersion === 'number' ? rec.seenVersion : undefined,
         };
+      };
+      rooms = createValidatedRoomsPort(dispatchRoom, {
+        retryConnection: async () => {
+          // Explicit owner Retry on the Rooms banner asks the native Test host lane
+          // (still strictly via the allowed `rooms.list` op) to run `retryConnection()`
+          // so a stopped or v1–v3 helper reconnects/upgrades to Contract v4.
+          await dispatchRoom('rooms.list', { retryConnection: true });
+        },
       });
     }
     repository = new NativeProofRepository(client, capabilities.workspaceHandle, requestId, () => lifecycle.revoke(),

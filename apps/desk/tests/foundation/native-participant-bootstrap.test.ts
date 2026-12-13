@@ -422,6 +422,11 @@ test('PR 4 native bootstrap wires runtime.rooms only when rooms ops are advertis
     assert.equal(opened.ok, true);
     if (opened.ok) assert.equal(opened.value.opened, true);
 
+    assert.equal(typeof initialized.runtime.rooms!.retryConnection, 'function', 'rooms port must wire native retryConnection');
+    await initialized.runtime.rooms!.retryConnection!();
+    const retrySent = sent.filter((req) => req.operation === 'rooms.list' && req.payload?.retryConnection === true);
+    assert.equal(retrySent.length, 1, 'retryConnection must dispatch rooms.list with retryConnection: true');
+
     nextRefusal = { reason: 'rooms-busy', detail: 'Already answering.' };
     const busy = await initialized.runtime.rooms!.listRooms();
     assert.equal(busy.ok, false);
