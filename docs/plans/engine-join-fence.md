@@ -1,6 +1,6 @@
 # Engine Join, Slice 4: One Front Door (Fenced Agents & Unified Decision Inbox)
 
-Status: Draft (Dec 7, 2026): proposed, not approved.
+Status: Built (Dec 9, 2026): approved by the owner ("1: yes. 2: start. 3: yes" in Antigravity thread "Multi-harness orchestration & Join Slice 4", Dec 7–8, 2026; PR #364 CODEOWNERS approved on GitHub, Dec 9, 2026). All code PRs (#361, #362, #363, #364, #365) are merged to `main` (`9b2a8b3`), and the owner's trial passed all 10 checks in True Convo Test on December 9, 2026 ([results](engine-join-fence-owner-trial.md)).
 
 Builder: an Antigravity building session from the owner's CONVO-CORE project
 (`cloudwork-agents[bot]` through `packages/push-gate`), starting code pull

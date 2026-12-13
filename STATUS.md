@@ -93,16 +93,12 @@ chats only). Scope:
   [docs/plans/engine-join-memory.md](docs/plans/engine-join-memory.md),
   contract: [docs/engine-helper-contract-v2.md](docs/engine-helper-contract-v2.md).
 - Engine join, slice 4 (one front door — fenced agents and unified Decision
-  Inbox): built in True Convo Test only (the real app is unchanged). Engine
-  phases A1 to A6 are merged in CONVO-CORE (`e3ab6b6`); app-side PRs 1 to 4
-  are wired (#361 plan, Contract v3, 64 pinned shared vectors and 4 Seatbelt
-  SBPL parity vectors; #362 Contract v3 Swift client and isolated settings
-  guards; #363 native AppKit Decision Inbox and Fence Inspector; #364
-  consolidated `CODEOWNERS` supervisor, Swift SBPL verifier, Mach-O Homebrew
-  dylib resolver, dead-PID/PGID crash recovery, spend gate, and `EngineJoin`
-  wiring; PR 4 switches on the native **Decisions…** button and live Decision
-  Inbox bridge in True Convo Test only). Waiting on the owner's trial against
-  an isolated invented workspace and local mock vendor server. Plan:
+  Inbox): built. True Convo Test starts the Contract v3 engine helper against
+  isolated invented test stores and opens the native AppKit Decision Inbox
+  (#361, #362, #363, #364, #365; engine phases A1 to A6 are merged in
+  CONVO-CORE); the real app is unchanged. The owner's trial passed all 10
+  checks on December 9, 2026 on `9b2a8b3`
+  ([results](docs/plans/engine-join-fence-owner-trial.md)). Plan:
   [docs/plans/engine-join-fence.md](docs/plans/engine-join-fence.md),
   contract: [docs/engine-helper-contract-v3.md](docs/engine-helper-contract-v3.md).
 - Engine join, slice 5 (one set of meeting rooms — Desk sessions and engine
