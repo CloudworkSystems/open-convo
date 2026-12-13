@@ -11,7 +11,8 @@ import Testing
 /// - Refusal of silently changed model digest BEFORE sending `/api/chat`.
 /// - Prompt budgeting inside `LocalChatCore`'s 262,144-byte limit reserving output headroom while preserving the addressed tail.
 /// - 20,000-character reply cap (`replyTooLong`) and Stop cancellation (`stopped`).
-@Suite("LocalOllamaRoomDriver loopback HTTP tests (Requirements #4 & #6)")
+extension ProcessSuites {
+@Suite("LocalOllamaRoomDriver loopback HTTP tests (Requirements #4 & #6)", .serialized)
 struct LocalOllamaRoomDriverTests {
     private static let goodDigest = String(repeating: "a", count: 64)
     private static let otherDigest = String(repeating: "b", count: 64)
@@ -555,4 +556,5 @@ struct LocalOllamaRoomDriverTests {
         #expect(sweepServer.deletedAliases.contains(staleAlias))
         #expect(!sweepServer.deletedAliases.contains(activeRoomAlias))
     }
+}
 }

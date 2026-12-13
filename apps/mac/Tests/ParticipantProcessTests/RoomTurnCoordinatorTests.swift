@@ -13,6 +13,7 @@ import Testing
 /// - Retry through real `FencedAgentLauncher` with fresh per-attempt `jobId`, isolated empty read-only dir, verified no-history CLI flags, scratch/toolHome wipe, `--rooms-dir` in `requiredProtectedStorePaths`, D5 host & metered spend gates, and 20,000-char reply cap.
 /// - Per-job `LoopbackRoomProxySidecar` (`strictAllowedTargets`) real loopback socket forwarding & 403 refusal.
 /// - Helper-restart (`activeDeliveryRequestIds`) vs app-crash reconciliation and `willSleep` / window-close teardown.
+extension ProcessSuites {
 @Suite("RoomTurnCoordinator & Contract v4 wiring (Requirements #4, #5, #6)", .serialized)
 struct RoomTurnCoordinatorTests {
     // MARK: - Helpers & Fakes
@@ -1329,7 +1330,7 @@ struct RoomTurnCoordinatorTests {
 
     @Test("Live supervised EngineHelperConnection starts Contract v4 with --rooms-dir, runs cumulative ops, and rejects outdated v4 helpers lacking attempt/haltTurn")
     func liveEngineHelperConnectionV4HandshakeAndCumulativeOps() async throws {
-        guard let nodePath = Node.path else { return }
+        guard let nodePath = InventedHelper.node else { return }
         let root = try Self.makeTempRoot("live-v4-conn")
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -1421,7 +1422,7 @@ struct RoomTurnCoordinatorTests {
 
         let conn = EngineHelperConnection(
             settings: settings,
-            supervisorPath: Built.supervisor,
+            supervisorPath: Products.supervisor,
             workParent: workParent,
             home: fakeHome.path
         )
@@ -1447,7 +1448,7 @@ struct RoomTurnCoordinatorTests {
         outdatedSettings.helperPath = outdatedHelperScript.path
         let outdatedConn = EngineHelperConnection(
             settings: outdatedSettings,
-            supervisorPath: Built.supervisor,
+            supervisorPath: Products.supervisor,
             workParent: workParent,
             home: fakeHome.path
         )
@@ -1640,7 +1641,7 @@ struct RoomTurnCoordinatorTests {
         let workspaceCenter = NotificationCenter()
         let meteredSpend = MeteredRouteSpendConfirmationOwner(workspaceCenter: workspaceCenter)
         let fenceHelper = FakeFenceHelperForLauncher(protectedDirs: [roomsStore.path], fenceCode: fenceCode.path, home: fakeHome.path)
-        let realSpawner = SupervisedFencedAgentSpawner(supervisorPath: Built.supervisor, home: fakeHome.path)
+        let realSpawner = SupervisedFencedAgentSpawner(supervisorPath: Products.supervisor, home: fakeHome.path)
         let binPath = binDir.path
         let launcher = FencedAgentLauncher(
             helper: fenceHelper,
@@ -2416,4 +2417,5 @@ struct RoomTurnCoordinatorTests {
         var current: Int { lock.withLock { count } }
         func increment() -> Int { lock.withLock { count += 1; return count } }
     }
+}
 }

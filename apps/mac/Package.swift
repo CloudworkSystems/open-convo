@@ -244,7 +244,7 @@ let package = Package(
             // check the app's lane and run the opt-in end-to-end check (4b).
             dependencies: ["ParticipantProcess", "ParticipantSupervisorCore", "DeskHost", "ParticipantCoordinator",
                            "DeskHostWebKit", "DeskWindowKit", "ParticipantDeskControls", "LocalModelRoute",
-                           "ParticipantAppWiring"],
+                           "ParticipantAppWiring", "EngineHelperClient"],
             // Byte copies of the shared participant vectors (apps/desk/tests/fixtures);
             // ParticipantVectorTests, LocalVectorTests and ClaudeVectorTests fail
             // if a copy ever differs. cli-2.1.319:
