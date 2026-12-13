@@ -1,3 +1,5 @@
+import AppKit
+import DeskHost
 import DeskWindowKit
 import EngineHelperClient
 import EngineHelperDeskControls
@@ -35,19 +37,41 @@ public final class EngineJoin {
         public static let snapshotsDir = "EngineHelperSnapshotsDir"
         /// Optional isolated invented provider settings home for fenced workers in True Convo Test.
         public static let toolHome = "EngineHelperToolHome"
+        /// An isolated invented test meeting rooms folder (`--rooms-dir`), absolute; never `~/.tca/*` or `~/.dpi/*`.
+        public static let roomsDir = "EngineHelperRoomsDir"
+        /// Optional verified Claude CLI path for fenced room seats in True Convo Test.
+        public static let claudeBinary = "EngineHelperClaudeBinary"
+        /// Optional verified Codex CLI path for fenced room seats in True Convo Test.
+        public static let codexBinary = "EngineHelperCodexBinary"
+        /// Optional strict local mock proxy target host (e.g. `127.0.0.1`) for True Convo Test cloud seats.
+        public static let testProxyTargetHost = "EngineHelperTestProxyTargetHost"
+        /// Optional strict local mock proxy target port for True Convo Test cloud seats.
+        public static let testProxyTargetPort = "EngineHelperTestProxyTargetPort"
         /// Owner trial only: start the helper so it never answers.
         public static let stopAnswering = "EngineHelperStopAnswering"
     }
 
     /// The window's status line and the Runs screen's jobs.
     public let controls: EngineHelperDeskControls
-    /// Concrete Contract v3 helper bridge for `FencedAgentLauncher` (Test only).
+    /// Concrete Contract v3/v4 helper bridge for `FencedAgentLauncher` (Test only).
     public let fenceBridge: EngineHelperConnectionFenceBridge
     /// Startup crash-recovery & 24-hour 30-day APFS snapshot prune lifecycle (Test only).
     public let fenceMaintenance: EngineHelperFenceMaintenance
+    /// Test-only D5 provider host approvals & in-memory per-launch metered spend consent gates.
+    public let roomGates: EngineHelperTestRoomGates
+    /// Single-use Decision Inbox upload gatekeeper enforced by per-job loopback proxy sidecars (F2).
+    public let roomUploadGatekeeper: EngineHelperRoomUploadGatekeeper
+    /// Per-room multi-seat turn coordinator (Test only).
+    public let roomCoordinator: RoomTurnCoordinator
+    /// Gated WebView lane admitting ONLY the 6 non-authority room operations (Test only; nil in real app).
+    public let roomsWebViewLane: any DeskRoomsWebViewLane
+    /// Invoked on the main actor when the Desk WebView sends zero-arg `rooms.manageOpen`
+    /// so True Convo Test focuses `DeskRoomManageWindowController` (wired in PR 3 / PR 4).
+    public var onOpenRoomManager: (@MainActor () -> Void)?
     private let connection: EngineHelperConnection
     private let currentSettings: @Sendable () -> EngineHelperSettings
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
+    private var hasCompletedRoomsStartup = false
 
     init(connection: EngineHelperConnection,
          currentSettings: @escaping @Sendable () -> EngineHelperSettings = {
@@ -55,6 +79,9 @@ public final class EngineJoin {
          },
          supervisorPath: String? = nil,
          workParent: URL? = nil,
+         localModelRunner: (any RoomLocalModelDispatching)? = nil,
+         cliPolicy: RoomCLILanePolicy = RoomCLILanePolicy(),
+         strictProxyTargets: [RoomAllowedProxyTarget] = [],
          log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
         self.connection = connection
         self.currentSettings = currentSettings
@@ -69,10 +96,86 @@ public final class EngineJoin {
         )
         fenceMaintenance = maintenance
         fenceBridge = maintenance.helperBridge ?? EngineHelperConnectionFenceBridge(connection: connection)
-        // Fire dead-PID crash recovery, 30-day prune loop, and screen-lock teardown whenever the
-        // helper reaches `.running` — whether from launch `start()` OR a later owner `retry()`!
+        let baseWork = workParent ?? FileManager.default.temporaryDirectory
+        let gates = EngineHelperTestRoomGates(
+            hostApprovalsFileURL: baseWork.appendingPathComponent("provider-host-approvals.json"),
+            workspaceCenter: NSWorkspace.shared.notificationCenter
+        )
+        self.roomGates = gates
+        let uploadGatekeeper = EngineHelperRoomUploadGatekeeper(bridge: fenceBridge)
+        self.roomUploadGatekeeper = uploadGatekeeper
+        let nativeGateBroker = NativeRoomGateDecisionBroker(bridge: fenceBridge, gates: gates)
+        let scratchRoot = baseWork.appendingPathComponent("room-jobs", isDirectory: true)
+        let coordinator = RoomTurnCoordinator(
+            helper: EngineHelperConnectionRoomsBridge(connection: connection),
+            fencedLauncherProvider: {
+                await maintenance.makeRoomFencedLauncher(
+                    gates: gates,
+                    workspaceCenter: NSWorkspace.shared.notificationCenter
+                )
+            },
+            localModelRunner: localModelRunner,
+            cliPolicy: cliPolicy,
+            scratchParent: scratchRoot,
+            strictProxyTargets: strictProxyTargets,
+            uploadGatekeeper: uploadGatekeeper,
+            nativeGateApprovalHandler: { request in
+                await nativeGateBroker.requestApproval(request)
+            },
+            workspaceCenter: NSWorkspace.shared.notificationCenter,
+            log: log
+        )
+        // F3: Connect native AppKit Decision Inbox approvals directly to `roomGates` so approving a
+        // provider-host or metered-spend card in the native Decision Inbox unblocks waiting room turns!
+        controls.onDecisionApproved = { decisionId in
+            await nativeGateBroker.handleNativeApproval(decisionId: decisionId)
+        }
+        self.roomCoordinator = coordinator
+        let openManagerBox = OpenManagerBox()
+        self.openManagerBox = openManagerBox
+        self.roomsWebViewLane = EngineJoinRoomsWebViewLane(
+            connection: connection,
+            coordinator: coordinator,
+            openManagerBox: openManagerBox
+        )
+        // Fire dead-PID crash recovery, 30-day prune loop, screen-lock teardown, and rooms reconciliation
+        // whenever the helper reaches `.running` — whether from launch `start()` OR a later owner `retry()`!
         controls.onRunning = { [weak self] in
             self?.startFenceMaintenanceIfConfigured()
+            self?.reconcileRoomsIfConfigured()
+        }
+    }
+
+    private let openManagerBox: OpenManagerBox
+
+    /// Registers the native Room Manager opener called by zero-arg `rooms.manageOpen`.
+    public func setRoomManagerOpener(_ opener: (@MainActor () -> Void)?) {
+        onOpenRoomManager = opener
+        openManagerBox.set(opener)
+    }
+
+    /// Configures verified no-history CLI lanes for fenced room seats in True Convo Test (PR 4 / trial).
+    public func configureRoomsCLI(policy: RoomCLILanePolicy) async {
+        await roomCoordinator.configureCLI(policy: policy)
+    }
+
+    /// Configures strict allowed loopback proxy targets for proxied room seats in True Convo Test (PR 4 / trial).
+    public func configureRoomsProxyTargets(_ targets: [RoomAllowedProxyTarget]) async {
+        await roomCoordinator.configureStrictProxyTargets(targets)
+    }
+
+    private func reconcileRoomsIfConfigured() {
+        guard currentSettings().rooms != nil else { return }
+        let isRestart = hasCompletedRoomsStartup
+        hasCompletedRoomsStartup = true
+        let coordinator = self.roomCoordinator
+        let log = self.log
+        Task {
+            await coordinator.startSleepObserver()
+            if let result = try? await coordinator.reconcileOnHelperStart(isHelperRestart: isRestart),
+               !result.reconciled.isEmpty {
+                log("engine.rooms.reconciled", "count=\(result.reconciled.count) restart=\(isRestart)")
+            }
         }
     }
 
@@ -129,8 +232,13 @@ public final class EngineJoin {
                 keysMode: .testKeychain,
                 toolHome: rawToolHome.isEmpty ? nil : rawToolHome
             )
+        let rawRoomsDir = path(SettingsKey.roomsDir)
+        let rooms: EngineHelperRoomsSettings? = rawRoomsDir.isEmpty
+            ? nil
+            : EngineHelperRoomsSettings(roomsDir: rawRoomsDir, keysMode: .testKeychain)
         return EngineHelperSettings(nodePath: path(SettingsKey.node), helperPath: path(SettingsKey.helper),
                                     logbookPath: path(SettingsKey.logbook), memory: memory, fence: fence,
+                                    rooms: rooms,
                                     stopAnswering: defaults.bool(forKey: SettingsKey.stopAnswering))
     }
 
@@ -140,6 +248,7 @@ public final class EngineJoin {
     /// The supervisor is the one bundled beside `executable`. `defaults` is
     /// True Convo Test's settings domain.
     public static func make(for identity: AppIdentity, paths: DeskPaths, executable: URL?, defaults: UserDefaults,
+                            localModelRunner: (any RoomLocalModelDispatching)? = nil,
                             log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) -> EngineJoin? {
         guard turnsOn(for: identity) else { return nil }
         guard let executable else {
@@ -156,11 +265,27 @@ public final class EngineJoin {
         let connection = EngineHelperConnection(currentSettings: readSettings,
                                                 supervisorPath: supervisorPath,
                                                 workParent: parent)
+        let claudeBin = (defaults.string(forKey: SettingsKey.claudeBinary) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let codexBin = (defaults.string(forKey: SettingsKey.codexBinary) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let proxyHost = (defaults.string(forKey: SettingsKey.testProxyTargetHost) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let proxyPort = defaults.integer(forKey: SettingsKey.testProxyTargetPort)
+        let isValidLoopbackProxy = LoopbackRoomProxySidecar.isNumericLoopbackHost(proxyHost) && (1...65535).contains(proxyPort)
+        let proxyTargets: [RoomAllowedProxyTarget] = isValidLoopbackProxy
+            ? [RoomAllowedProxyTarget(host: proxyHost, port: proxyPort)]
+            : []
+        let cliPolicy = RoomCLILanePolicy.defaultVerified(
+            claudeBinary: claudeBin.isEmpty ? nil : claudeBin,
+            codexBinary: codexBin.isEmpty ? nil : codexBin,
+            providerHostOverride: isValidLoopbackProxy ? proxyHost : nil
+        )
         log("engine.wiring.on", "")
         return EngineJoin(connection: connection,
                           currentSettings: readSettings,
                           supervisorPath: supervisorPath,
                           workParent: parent,
+                          localModelRunner: localModelRunner,
+                          cliPolicy: cliPolicy,
+                          strictProxyTargets: proxyTargets,
                           log: log)
     }
 
@@ -185,7 +310,12 @@ public final class EngineJoin {
         let done = DispatchSemaphore(value: 0)
         let connection = self.connection
         let maintenance = self.fenceMaintenance
+        let coordinator = self.roomCoordinator
+        let gates = self.roomGates
         Task.detached {
+            gates.stopEndSignals()
+            await coordinator.stopSleepObserver()
+            await coordinator.tearDownAllWorkers(reason: "app-quit")
             await maintenance.stopMaintenance()
             await connection.stop()
             done.signal()
@@ -200,11 +330,550 @@ public final class EngineJoin {
         case .notSet: return "not-set"
         case .memorySettingsRefused: return "memory-settings-refused"
         case .fenceSettingsRefused: return "fence-settings-refused"
+        case .roomsSettingsRefused: return "rooms-settings-refused"
         case .notFound: return "not-found"
         case .starting: return "starting"
         case .running: return "running"
         case .versionMismatch: return "version-mismatch"
         case .stopped: return "stopped"
+        }
+    }
+}
+
+/// Thread-safe holder for the native Room Manager opener closure.
+private final class OpenManagerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opener: (@MainActor () -> Void)?
+
+    func set(_ next: (@MainActor () -> Void)?) {
+        lock.withLock { opener = next }
+    }
+
+    func get() -> (@MainActor () -> Void)? {
+        lock.withLock { opener }
+    }
+}
+
+/// Gated WebView lane for True Convo Test meeting rooms.
+/// Admits ONLY the 6 non-authority operations (`rooms.list`, `rooms.get`, `rooms.say`,
+/// `rooms.stop`, `rooms.delivery.retry`, zero-arg `rooms.manageOpen`).
+private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked Sendable {
+    private let connection: EngineHelperConnection
+    private let coordinator: RoomTurnCoordinator
+    private let openManagerBox: OpenManagerBox
+
+    init(connection: EngineHelperConnection,
+         coordinator: RoomTurnCoordinator,
+         openManagerBox: OpenManagerBox) {
+        self.connection = connection
+        self.coordinator = coordinator
+        self.openManagerBox = openManagerBox
+    }
+
+    func handleWindowClosed() async {
+        await coordinator.tearDownAllWorkers(reason: "window-closed")
+    }
+
+    func handle(_ request: DeskRoomsWebViewRequest) async -> HostResponse {
+        do {
+            switch request.operation {
+            case .list:
+                let allowedKeys: Set<String> = ["domain", "parent", "cursor", "limit"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                var domain: String? = nil
+                if let raw = request.payload["domain"] {
+                    guard let s = raw.stringValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    domain = s
+                }
+                var parentFilter: String?? = nil
+                if let raw = request.payload["parent"] {
+                    switch raw {
+                    case .null: parentFilter = .some(nil)
+                    case .string(let s): parentFilter = .some(s)
+                    default: return .refused(.malformedEnvelope, echo: request.echo)
+                    }
+                }
+                var cursor: String? = nil
+                if let raw = request.payload["cursor"] {
+                    guard let s = raw.stringValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    cursor = s
+                }
+                var limit: Int? = nil
+                if let raw = request.payload["limit"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    limit = n
+                }
+                let reply = try await connection.runRooms {
+                    try await $0.listRooms(domain: domain, parent: parentFilter, cursor: cursor, limit: limit)
+                }
+                let roomsJSON: [JSONValue] = reply.rooms.map { room in
+                    var obj: [String: JSONValue] = [
+                        "roomId": .string(room.roomId),
+                        "roomRevision": .number(Double(room.roomRevision)),
+                        "title": .string(room.title),
+                        "memberCount": .number(Double(room.memberCount)),
+                        "domains": .array(room.domains.map(JSONValue.string)),
+                        "hasFolder": .bool(room.hasFolder),
+                        "pendingSubthread": .bool(room.pendingSubthread),
+                    ]
+                    if let lead = room.lead { obj["lead"] = .string(lead) }
+                    if let parent = room.parent { obj["parent"] = .string(parent) }
+                    return .object(obj)
+                }
+                var fields: [String: JSONValue] = [
+                    "rooms": .array(roomsJSON),
+                    "truncated": .bool(reply.truncated),
+                ]
+                if let nextCursor = reply.nextCursor {
+                    fields["nextCursor"] = .string(nextCursor)
+                }
+                return .ok(request.echo, fields)
+
+            case .get:
+                let allowedKeys: Set<String> = ["roomId", "afterSeq", "limit"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty else {
+                    return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                var afterSeq: Int? = nil
+                if let raw = request.payload["afterSeq"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    afterSeq = n
+                }
+                var limit: Int? = nil
+                if let raw = request.payload["limit"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    limit = n
+                }
+                let reply = try await connection.runRooms {
+                    try await $0.getRoom(roomId: roomId, afterSeq: afterSeq, limit: limit)
+                }
+                return .ok(request.echo, Self.encodeRoomGet(reply))
+
+            case .say:
+                let allowedKeys: Set<String> = ["roomId", "body", "expectedRevision"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty,
+                      let body = request.payload["body"]?.stringValue,
+                      let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
+                    return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                let reply = try await coordinator.say(roomId: roomId, body: body, expectedRevision: expectedRevision)
+                var fields: [String: JSONValue] = [
+                    "roomRevision": .number(Double(reply.roomRevision)),
+                    "message": Self.encodeRoomMessage(reply.message),
+                    "unavailable": .array(reply.unavailable.map(JSONValue.string)),
+                    "unrouted": .bool(reply.unrouted),
+                ]
+                if let halted = reply.halted {
+                    fields["halted"] = .array(halted.map(JSONValue.string))
+                }
+                if let nextSeat = reply.nextDeliveryPlan?.seat {
+                    fields["nextSeat"] = .string(nextSeat)
+                }
+                return .ok(request.echo, fields)
+
+            case .stop:
+                let allowedKeys: Set<String> = ["roomId"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty else {
+                    return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                let stopResult = await coordinator.stopRoomWithStatus(roomId)
+                if stopResult.hadActiveTurn && !stopResult.saved {
+                    return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                        "reason": .string("rooms-stop-not-saved"),
+                        "detail": .string("Stopped the active participant locally, but could not save the stop yet. Press Stop again to save it."),
+                    ])
+                }
+                return .ok(request.echo, ["stopped": .bool(stopResult.hadActiveTurn && stopResult.saved)])
+
+            case .deliveryRetry:
+                let allowedKeys: Set<String> = ["roomId", "deliveryRequestId", "expectedRevision"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty,
+                      let deliveryRequestId = request.payload["deliveryRequestId"]?.stringValue, !deliveryRequestId.isEmpty,
+                      let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
+                    return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                let reply = try await coordinator.retryDelivery(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    expectedRevision: expectedRevision
+                )
+                return .ok(request.echo, [
+                    "roomRevision": .number(Double(reply.roomRevision)),
+                    "deliveryRequestId": .string(reply.nextDeliveryPlan.deliveryRequestId),
+                    "attempt": .number(Double(reply.nextDeliveryPlan.attempt)),
+                ])
+
+            case .manageOpen:
+                guard request.payload.isEmpty else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                let opener = openManagerBox.get()
+                await MainActor.run { opener?() }
+                return .ok(request.echo, ["opened": .bool(opener != nil)])
+            }
+        } catch let coordErr as RoomTurnCoordinatorError {
+            if case .roomTurnBusy = coordErr {
+                return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                    "reason": .string("rooms-busy"),
+                    "detail": .string("A participant is already answering in this room. Wait for it to finish or press Stop first."),
+                ])
+            }
+            return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                "reason": .string("engine-stopped"),
+            ])
+        } catch let v4Err as EngineHelperV4Error {
+            switch v4Err {
+            case .refused(let reason, _):
+                return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                    "reason": .string(reason),
+                    "detail": .string(EngineHelperRefusalReasonV4.plainWords(for: reason, operation: request.operation.rawValue)),
+                ])
+            case .helper(let helperErr):
+                return Self.mapHelperError(helperErr, echo: request.echo)
+            case .undoConflict:
+                return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                    "reason": .string("undo-conflict"),
+                ])
+            }
+        } catch let helperErr as EngineHelperError {
+            return Self.mapHelperError(helperErr, echo: request.echo)
+        } catch {
+            return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                "reason": .string("engine-stopped"),
+            ])
+        }
+    }
+
+    private static func mapHelperError(_ err: EngineHelperError, echo: HostEcho) -> HostResponse {
+        switch err {
+        case .refused(let reason):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string(reason),
+                "detail": .string(EngineHelperRefusalReasonV4.plainWords(for: reason, operation: echo.operation)),
+            ])
+        case .notRunning, .stopped, .stuck, .badReply:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("engine-not-running"),
+            ])
+        }
+    }
+
+    private static func encodeRoomMessage(_ msg: EngineHelperRoomMessage) -> JSONValue {
+        var fromObj: [String: JSONValue] = [
+            "name": .string(msg.from.name),
+            "kind": .string(msg.from.kind.rawValue),
+        ]
+        if let lane = msg.from.lane { fromObj["lane"] = .string(lane) }
+        var obj: [String: JSONValue] = [
+            "seq": .number(Double(msg.seq)),
+            "id": .string(msg.id),
+            "at": .string(msg.at),
+            "type": .string(msg.type),
+            "from": .object(fromObj),
+            "to": .array(msg.to.map(JSONValue.string)),
+            "body": .string(msg.body),
+        ]
+        if let replyTo = msg.replyTo { obj["replyTo"] = .number(Double(replyTo)) }
+        if let unavailable = msg.unavailable { obj["unavailable"] = .array(unavailable.map(JSONValue.string)) }
+        if let lead = msg.lead { obj["lead"] = .string(lead) }
+        return .object(obj)
+    }
+
+    private static func encodeRoomMember(_ m: EngineHelperRoomMember) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "name": .string(m.name),
+            "kind": .string(m.kind.rawValue),
+        ]
+        if let lane = m.lane { obj["lane"] = .string(lane) }
+        if let model = m.model { obj["model"] = .string(model) }
+        if let folder = m.folder { obj["folder"] = .string(folder) }
+        if let speaksFor = m.speaksFor { obj["speaksFor"] = .string(speaksFor) }
+        if let generation = m.generation { obj["generation"] = .number(Double(generation)) }
+        if let joinedSeq = m.joinedSeq { obj["joinedSeq"] = .number(Double(joinedSeq)) }
+        return .object(obj)
+    }
+
+    private static func encodeRoomGet(_ reply: EngineHelperRoomGetReply) -> [String: JSONValue] {
+        let membersJSON: [JSONValue] = reply.members.map(Self.encodeRoomMember)
+        let pendingJSON: [JSONValue] = reply.pendingDeliveries.map { p in
+            .object([
+                "messageSeq": .number(Double(p.messageSeq)),
+                "seat": .string(p.seat),
+                "deliveryRequestId": .string(p.deliveryRequestId),
+                "status": .string(p.status.rawValue),
+            ])
+        }
+        let unknownJSON: [JSONValue] = reply.unknownDeliveries.map { u in
+            var obj: [String: JSONValue] = [
+                "messageSeq": .number(Double(u.messageSeq)),
+                "seat": .string(u.seat),
+                "deliveryRequestId": .string(u.deliveryRequestId),
+            ]
+            if let error = u.error { obj["error"] = .string(error) }
+            return .object(obj)
+        }
+        let pendingSubthreadsJSON: [JSONValue] = reply.pendingSubthreads.map { s in
+            .object([
+                "roomId": .string(s.roomId),
+                "title": .string(s.title),
+                "by": .string(s.by),
+            ])
+        }
+        let eventsJSON: [JSONValue] = reply.events.map { ev in
+            var obj: [String: JSONValue] = [
+                "seq": .number(Double(ev.seq)),
+                "id": .string(ev.id),
+                "at": .string(ev.at),
+                "type": .string(ev.type),
+            ]
+            if let title = ev.title { obj["title"] = .string(title) }
+            if let agentsMayAddress = ev.agentsMayAddress { obj["agentsMayAddress"] = .bool(agentsMayAddress) }
+            if let turnBudget = ev.turnBudget { obj["turnBudget"] = .number(Double(turnBudget)) }
+            if let member = ev.member { obj["member"] = Self.encodeRoomMember(member) }
+            if let name = ev.name { obj["name"] = .string(name) }
+            if let folder = ev.folder { obj["folder"] = .string(folder) }
+            if let domains = ev.domains { obj["domains"] = .array(domains.map(JSONValue.string)) }
+            if let files = ev.files { obj["files"] = .array(files.map(JSONValue.string)) }
+            if let parent = ev.parent { obj["parent"] = .string(parent) }
+            if let from = ev.from {
+                var f: [String: JSONValue] = ["name": .string(from.name), "kind": .string(from.kind.rawValue)]
+                if let lane = from.lane { f["lane"] = .string(lane) }
+                obj["from"] = .object(f)
+            }
+            if let to = ev.to { obj["to"] = .array(to.map(JSONValue.string)) }
+            if let body = ev.body { obj["body"] = .string(body) }
+            if let replyTo = ev.replyTo { obj["replyTo"] = .number(Double(replyTo)) }
+            if let unavailable = ev.unavailable { obj["unavailable"] = .array(unavailable.map(JSONValue.string)) }
+            if let lead = ev.lead { obj["lead"] = .string(lead) }
+            if let message = ev.message { obj["message"] = .number(Double(message)) }
+            if let status = ev.status { obj["status"] = .string(status) }
+            if let requestId = ev.requestId { obj["requestId"] = .string(requestId) }
+            if let error = ev.error { obj["error"] = .string(error) }
+            if let reason = ev.reason { obj["reason"] = .string(reason) }
+            if let pending = ev.pending { obj["pending"] = .array(pending.map(JSONValue.string)) }
+            if let child = ev.child { obj["child"] = .string(child) }
+            if let by = ev.by { obj["by"] = .string(by) }
+            if let verdict = ev.verdict { obj["verdict"] = .string(verdict.rawValue) }
+            if let note = ev.note { obj["note"] = .string(note) }
+            return .object(obj)
+        }
+        var fields: [String: JSONValue] = [
+            "roomId": .string(reply.roomId),
+            "roomRevision": .number(Double(reply.roomRevision)),
+            "title": .string(reply.title),
+            "agentsMayAddress": .bool(reply.agentsMayAddress),
+            "turnBudget": .number(Double(reply.turnBudget)),
+            "turnsUsed": .number(Double(reply.turnsUsed)),
+            "members": .array(membersJSON),
+            "domains": .array(reply.domains.map(JSONValue.string)),
+            "readFirst": .array(reply.readFirst.map(JSONValue.string)),
+            "pendingDeliveries": .array(pendingJSON),
+            "unknownDeliveries": .array(unknownJSON),
+            "pendingSubthreads": .array(pendingSubthreadsJSON),
+            "events": .array(eventsJSON),
+            "truncated": .bool(reply.truncated),
+        ]
+        if let lead = reply.lead { fields["lead"] = .string(lead) }
+        if let folder = reply.folder { fields["folder"] = .string(folder) }
+        if let parent = reply.parent { fields["parent"] = .string(parent) }
+        if let origin = reply.origin {
+            fields["origin"] = .object([
+                "parent": .string(origin.parent),
+                "message": .number(Double(origin.message)),
+                "by": .string(origin.by),
+            ])
+        }
+        if let intent = reply.intent {
+            var intentObj: [String: JSONValue] = ["verdict": .string(intent.verdict.rawValue)]
+            if let note = intent.note { intentObj["note"] = .string(note) }
+            fields["intent"] = .object(intentObj)
+        }
+        if let halted = reply.halted { fields["halted"] = .array(halted.map(JSONValue.string)) }
+        if let nextAfterSeq = reply.nextAfterSeq { fields["nextAfterSeq"] = .number(Double(nextAfterSeq)) }
+        return fields
+    }
+}
+
+/// Plain local-model room turn outcome bridged from `ParticipantRoomBridge` into `EngineJoin`
+/// without requiring `VoiceCursorMac` to import `EngineHelperClient` directly.
+public enum EngineJoinLocalRoomOutcome: Equatable, Sendable {
+    case replied(String)
+    case replyTooLong
+    case stopped
+    case refused(String)
+    case failed(String)
+}
+
+/// Closure adapter passed from `VoiceCursorMac` in True Convo Test only (`nil` in the real app).
+public struct EngineJoinLocalRoomBridge: Sendable {
+    public let run: @Sendable (String, String, String?, String) async -> EngineJoinLocalRoomOutcome
+    public let cancel: @Sendable (String) async -> Void
+    public let cancelAll: @Sendable () async -> Void
+
+    public init(run: @escaping @Sendable (String, String, String?, String) async -> EngineJoinLocalRoomOutcome,
+                cancel: @escaping @Sendable (String) async -> Void,
+                cancelAll: @escaping @Sendable () async -> Void) {
+        self.run = run
+        self.cancel = cancel
+        self.cancelAll = cancelAll
+    }
+
+    func toDispatcher() -> ClosureRoomLocalModelDispatcher {
+        let run = self.run
+        return ClosureRoomLocalModelDispatcher(
+            run: { runId, sessionId, model, prompt in
+                switch await run(runId, sessionId, model, prompt) {
+                case .replied(let body): return .replied(body)
+                case .replyTooLong: return .replyTooLong
+                case .stopped: return .stopped
+                case .refused(let reason): return .refused(reason)
+                case .failed(let reason): return .failed(reason)
+                }
+            },
+            cancel: cancel,
+            cancelAll: cancelAll
+        )
+    }
+}
+
+/// True Convo Test's engine join; nil for every other identity, the real
+/// app included.
+extension EngineJoin {
+    public static func make(for identity: AppIdentity,
+                            paths: DeskPaths,
+                            executable: URL?,
+                            defaults: UserDefaults,
+                            localRoomBridge: EngineJoinLocalRoomBridge?,
+                            log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) -> EngineJoin? {
+        make(
+            for: identity,
+            paths: paths,
+            executable: executable,
+            defaults: defaults,
+            localModelRunner: localRoomBridge?.toDispatcher(),
+            log: log
+        )
+    }
+}
+
+/// Bridges `RoomTurnCoordinator` provider-host & metered-spend gates directly into the native
+/// AppKit Decision Inbox (`decisions.ask(fenceKind: .keyBrokerFirstUse)` -> owner clicks Approve in
+/// `EngineHelperDeskControls.decide(...)` -> persists/confirms in `EngineHelperTestRoomGates` -> claims & finishes) (F3).
+actor NativeRoomGateDecisionBroker {
+    private let bridge: any RoomUploadDecisionBridging
+    private let gates: EngineHelperTestRoomGates
+    private var pendingByDecisionId: [String: RoomNativeGateRequest] = [:]
+
+    init(bridge: any RoomUploadDecisionBridging, gates: EngineHelperTestRoomGates) {
+        self.bridge = bridge
+        self.gates = gates
+    }
+
+    /// Sanitizes an arbitrary host/route into a valid `ENV_KEY_NAME_RE` (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+    /// accepted by CONVO-CORE `decisions.ts` for `key-broker-first-use`, while keeping the readable
+    /// host/route in `description` (Proof Check Round 4 P1 #1).
+    nonisolated static func sanitizeEnvKeyName(prefix: String, raw: String) -> String {
+        let cleanPrefix = prefix.uppercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_")) ? ch : "_"
+        }
+        let mappedRaw = raw.uppercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_")) ? ch : "_"
+        }
+        var combined = String(cleanPrefix) + "_" + String(mappedRaw)
+        if combined.isEmpty || !(combined.first!.isASCII && (combined.first!.isLetter || combined.first! == "_")) {
+            combined = "_" + combined
+        }
+        if combined.count > 128 {
+            combined = String(combined.prefix(128))
+        }
+        return combined
+    }
+
+    func handleNativeApproval(decisionId: String) async {
+        guard let req = pendingByDecisionId[decisionId] else { return }
+        applyApproval(req)
+    }
+
+    func requestApproval(_ request: RoomNativeGateRequest) async -> Bool {
+        let decisionId = "roomgate-\(UUID().uuidString.lowercased())"
+        let actionId = "act-\(UUID().uuidString.lowercased())"
+        let (service, keyName, description, jobId): (String, String, String, String)
+        switch request {
+        case .providerHost(let providerId, let host, let jid):
+            service = providerId
+            keyName = Self.sanitizeEnvKeyName(prefix: "PROVIDER_HOST", raw: host)
+            description = "Approve provider host \(host) for \(providerId) room seat"
+            jobId = jid
+        case .meteredSpend(let providerId, let route, let jid):
+            service = providerId
+            keyName = Self.sanitizeEnvKeyName(prefix: "METERED_ROUTE", raw: route)
+            description = "Confirm metered route \(route) spend for \(providerId) room seat"
+            jobId = jid
+        }
+        guard let asked = try? await bridge.askDecision(
+            decisionId: decisionId,
+            actionId: actionId,
+            description: description,
+            details: .keyBrokerFirstUse(service: service, keyName: keyName, jobId: jobId)
+        ) else {
+            return false
+        }
+        pendingByDecisionId[asked.decisionId] = request
+        defer { pendingByDecisionId.removeValue(forKey: asked.decisionId) }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            if let status = try? await bridge.decisionStatus(decisionId: asked.decisionId) {
+                let card = status.decision
+                if card.state == "approved" {
+                    guard !Task.isCancelled,
+                          let digest = card.digest, !digest.isEmpty,
+                          let claimId = try? await bridge.claimDecision(
+                              decisionId: card.decisionId,
+                              actionId: card.actionId,
+                              digest: digest
+                          ) else {
+                        return false
+                    }
+                    let applied = applyApproval(request)
+                    _ = try? await bridge.finishDecision(
+                        decisionId: card.decisionId,
+                        claimId: claimId,
+                        outcome: applied ? "done" : "failed"
+                    )
+                    return applied
+                }
+                if card.state != "pending" {
+                    return false
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    @discardableResult
+    private func applyApproval(_ request: RoomNativeGateRequest) -> Bool {
+        switch request {
+        case .providerHost(let providerId, let host, _):
+            return (try? gates.approveProviderHost(providerId: providerId, host: host)) != nil
+        case .meteredSpend(let providerId, let route, _):
+            gates.confirmMeteredSpend(providerId: providerId, chargeableRoute: route)
+            return true
         }
     }
 }

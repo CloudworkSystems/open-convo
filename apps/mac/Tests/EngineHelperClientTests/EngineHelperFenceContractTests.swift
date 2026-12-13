@@ -740,9 +740,27 @@ struct EngineHelperFenceContractTests {
 
     @Test("EngineHelperFenceClient propagates CancellationError cleanly and keeps turn gate healthy")
     func cancellationPropagatesWithoutFalseStopped() async throws {
-        final class SlowTransport: EngineHelperV3Transport, @unchecked Sendable {
+        actor GatedSlowTransport: EngineHelperV3Transport {
+            private var callCount = 0
+            private var firstEntered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+
+            func waitUntilFirstEntered() async {
+                if firstEntered { return }
+                await withCheckedContinuation { cont in
+                    enteredContinuation = cont
+                }
+            }
+
             func exchange(_ requestLine: Data, timeout: Duration) async throws -> Data {
-                try await Task.sleep(for: .milliseconds(250))
+                callCount += 1
+                if callCount == 1 {
+                    firstEntered = true
+                    enteredContinuation?.resume()
+                    enteredContinuation = nil
+                    // Block until cancelled by the test (no wall-clock race under CI load).
+                    try await Task.sleep(for: .seconds(30))
+                }
                 let trimmed = requestLine.last == 0x0A ? Data(requestLine.dropLast()) : requestLine
                 let req = try JSONSerialization.jsonObject(with: trimmed) as! [String: Any]
                 return try JSONSerialization.data(withJSONObject: [
@@ -750,9 +768,10 @@ struct EngineHelperFenceContractTests {
                 ])
             }
         }
-        let client = EngineHelperFenceClient(transport: SlowTransport())
+        let transport = GatedSlowTransport()
+        let client = EngineHelperFenceClient(transport: transport)
         let cancelledTask = Task { try await client.bye() }
-        try await Task.sleep(for: .milliseconds(30))
+        await transport.waitUntilFirstEntered()
         cancelledTask.cancel()
         do {
             _ = try await cancelledTask.value

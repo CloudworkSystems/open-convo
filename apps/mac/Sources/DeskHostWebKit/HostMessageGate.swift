@@ -78,7 +78,29 @@ public enum HostRequestPipeline {
         case refused(HostResponse)
     }
 
+    public enum DecodedWithRooms: Equatable, Sendable {
+        case request(HostRequest)
+        case roomsRequest(DeskRoomsWebViewRequest)
+        case refused(HostResponse)
+    }
+
     public static func decode(_ body: NSDictionary, acceptsParticipant: Bool = false) -> Decoded {
+        switch decodeWithRooms(body, acceptsParticipant: acceptsParticipant, acceptsRooms: false) {
+        case .request(let req): return .request(req)
+        case .refused(let resp): return .refused(resp)
+        case .roomsRequest(let roomReq):
+            return .refused(.refused(.unknownOperation, echo: roomReq.echo))
+        }
+    }
+
+    /// Decodes an admitted WebKit message object, additionally admitting ONLY the 6
+    /// WebView meeting-room operations when `acceptsRooms == true` (True Convo Test only).
+    /// When `acceptsRooms == false` (the real shipping app), EVERY `rooms.*` operation
+    /// returns `.refused(unknown-operation)`. Native-only `rooms.*` operations ALWAYS
+    /// return `.refused(unknown-operation)` regardless of `acceptsRooms`.
+    public static func decodeWithRooms(_ body: NSDictionary,
+                                       acceptsParticipant: Bool = false,
+                                       acceptsRooms: Bool = false) -> DecodedWithRooms {
         let value: JSONValue
         do {
             value = try JSONBridge.jsonValue(from: body, byteBudget: ProofLimits.envelopeBytes)
@@ -89,6 +111,14 @@ public enum HostRequestPipeline {
         }
         guard value.canonicalData().count <= ProofLimits.envelopeBytes else {
             return .refused(.refused(.payloadTooLarge, echo: HostEcho()))
+        }
+        if acceptsRooms, let roomOutcome = DeskRoomsWebViewRequestDecoder.decodeIfAllowedRoomOperation(value) {
+            switch roomOutcome {
+            case .request(let roomRequest):
+                return .roomsRequest(roomRequest)
+            case .rejected(let rejection):
+                return .refused(.refused(rejection.refusal, echo: rejection.echo))
+            }
         }
         do {
             return .request(try HostRequest(validating: value, acceptsParticipant: acceptsParticipant))

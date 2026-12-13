@@ -214,11 +214,11 @@ let package = Package(
         // True Convo Test only (nil for the real app).
         .target(
             name: "EngineHelperAppWiring",
-            dependencies: ["DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "TrueConvoIdentity"]
+            dependencies: ["DeskHost", "DeskWindowKit", "EngineHelperClient", "EngineHelperDeskControls", "TrueConvoIdentity"]
         ),
         .testTarget(
             name: "EngineHelperAppWiringTests",
-            dependencies: ["EngineHelperAppWiring", "EngineHelperClient", "EngineHelperDeskControls", "DeskWindowKit",
+            dependencies: ["DeskHost", "EngineHelperAppWiring", "EngineHelperClient", "EngineHelperDeskControls", "DeskWindowKit",
                            "TrueConvoIdentity"]
         ),
         // Test-only, never bundled: plays the app so the kill proof can SIGKILL it.
@@ -244,7 +244,7 @@ let package = Package(
             // check the app's lane and run the opt-in end-to-end check (4b).
             dependencies: ["ParticipantProcess", "ParticipantSupervisorCore", "DeskHost", "ParticipantCoordinator",
                            "DeskHostWebKit", "DeskWindowKit", "ParticipantDeskControls", "LocalModelRoute",
-                           "ParticipantAppWiring"],
+                           "ParticipantAppWiring", "EngineHelperClient"],
             // Byte copies of the shared participant vectors (apps/desk/tests/fixtures);
             // ParticipantVectorTests, LocalVectorTests and ClaudeVectorTests fail
             // if a copy ever differs. cli-2.1.319:

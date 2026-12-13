@@ -56,6 +56,8 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
     private let hostProtocol: DeskHostProtocol
     /// Given exactly when `hostProtocol` is a participant host.
     private let participantLane: (any ParticipantLane)?
+    /// Given ONLY in True Convo Test when `EngineJoin` is active (always `nil` in the real app).
+    private let roomsLane: (any DeskRoomsWebViewLane)?
     private let expectedScheme: String
     private let expectedHost: String
     private weak var expectedWebView: WKWebView?
@@ -77,11 +79,13 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
     /// participant host, so the capabilities list, the decoder and the lane
     /// always agree; anything else is a wiring mistake and stops here.
     public init(hostProtocol: DeskHostProtocol, expectedScheme: String, expectedHost: String,
-                participantLane: (any ParticipantLane)? = nil) {
+                participantLane: (any ParticipantLane)? = nil,
+                roomsLane: (any DeskRoomsWebViewLane)? = nil) {
         precondition((participantLane != nil) == hostProtocol.acceptsParticipant,
                      "a participant lane goes with a participant host, and only with one")
         self.hostProtocol = hostProtocol
         self.participantLane = participantLane
+        self.roomsLane = roomsLane
         self.expectedScheme = expectedScheme.lowercased()
         self.expectedHost = expectedHost.lowercased()
     }
@@ -120,10 +124,17 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
         }
 
         let request: HostRequest
-        switch HostRequestPipeline.decode(body, acceptsParticipant: hostProtocol.acceptsParticipant) {
+        switch HostRequestPipeline.decodeWithRooms(
+            body,
+            acceptsParticipant: hostProtocol.acceptsParticipant,
+            acceptsRooms: roomsLane != nil
+        ) {
         case .refused(let refusal):
             observer?(.replied(refusal))
             replyHandler(JSONBridge.foundationObject(from: refusal.jsonValue), nil)
+            return
+        case .roomsRequest(let roomRequest):
+            dispatchRoomsRequest(roomRequest, replyHandler: replyHandler)
             return
         case .request(let validated):
             request = validated
@@ -147,7 +158,12 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
                 if let participantLane, request.operation.waitsForOwedParticipantWrites {
                     await participantLane.reconcileBeforeStoreWork(ahead: request, host: hostProtocol)
                 }
-                response = await hostProtocol.handle(request)
+                let rawResponse = await hostProtocol.handle(request)
+                if request.operation == .capabilities, self?.roomsLane != nil {
+                    response = Self.augmentCapabilitiesWithRooms(rawResponse)
+                } else {
+                    response = rawResponse
+                }
             }
             if let hold = self?.answerWillBeChecked { await hold(request) }
             guard let self, !self.isShutDown else {
@@ -168,6 +184,94 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
             self.observer?(.replied(response))
             replyHandler(JSONBridge.foundationObject(from: response.jsonValue), nil)
         }
+    }
+
+    /// Handles one of the 6 WebView meeting-room operations with the exact same connection,
+    /// generation, lock, shutdown, and stale-reply checks as standard host operations.
+    /// Internal for unit-testing every state transition (`unknownConnection`, `staleGeneration`, `locked`, `shutDown`).
+    func dispatchRoomsRequest(_ roomRequest: DeskRoomsWebViewRequest,
+                              replyHandler: @escaping (Any?, String?) -> Void) {
+        guard !isShutDown else {
+            observer?(.transportFailure(.handlerShutDown))
+            replyHandler(nil, Self.transportError)
+            return
+        }
+        guard let roomsLane else {
+            let refused = HostResponse.refused(.unknownOperation, echo: roomRequest.echo)
+            observer?(.replied(refused))
+            replyHandler(JSONBridge.foundationObject(from: refused.jsonValue), nil)
+            return
+        }
+        let hostProtocol = self.hostProtocol
+        let connectionCheck = hostProtocol.checkConnection(roomRequest.connectionId, generation: roomRequest.generation)
+        switch connectionCheck {
+        case .unknownConnection:
+            let refused = HostResponse.refused(.unknownConnection, echo: roomRequest.echo)
+            observer?(.replied(refused))
+            replyHandler(JSONBridge.foundationObject(from: refused.jsonValue), nil)
+            return
+        case .staleGeneration:
+            let refused = HostResponse.refused(.staleGeneration, echo: roomRequest.echo)
+            observer?(.replied(refused))
+            replyHandler(JSONBridge.foundationObject(from: refused.jsonValue), nil)
+            return
+        case .valid:
+            break
+        }
+        let admittedEpoch = participantLane?.lifecycleEpoch
+        Task { @MainActor [weak self] in
+            guard let self, !self.isShutDown else {
+                replyHandler(nil, Self.transportError)
+                return
+            }
+            // Re-verify connection validity, lifecycle epoch, and lock/close state BEFORE invoking
+            // `roomsLane.handle` so side-effecting `rooms.say` / `rooms.delivery.retry` never run
+            // on a shut-down, locked, or stale document!
+            guard hostProtocol.checkConnection(roomRequest.connectionId, generation: roomRequest.generation) == .valid,
+                  self.participantLane?.lifecycleEpoch == admittedEpoch else {
+                self.observer?(.transportFailure(.staleReply))
+                replyHandler(nil, Self.transportError)
+                return
+            }
+            if !(self.deliversAnswers?() ?? true) {
+                let locked = HostResponse.refused(.locked, echo: roomRequest.echo)
+                self.observer?(.replied(locked))
+                replyHandler(JSONBridge.foundationObject(from: locked.jsonValue), nil)
+                return
+            }
+            let response = await roomsLane.handle(roomRequest)
+            guard !self.isShutDown else {
+                replyHandler(nil, Self.transportError)
+                return
+            }
+            guard hostProtocol.checkConnection(roomRequest.connectionId, generation: roomRequest.generation) == .valid,
+                  self.participantLane?.lifecycleEpoch == admittedEpoch,
+                  (self.deliversAnswers?() ?? true) else {
+                self.observer?(.transportFailure(.staleReply))
+                replyHandler(nil, Self.transportError)
+                return
+            }
+            self.observer?(.replied(response))
+            replyHandler(JSONBridge.foundationObject(from: response.jsonValue), nil)
+        }
+    }
+
+    /// Appends the exact 6 WebView-allowed meeting-room operations to `host.capabilities.operations`
+    /// when a rooms lane is attached (True Convo Test only; real app leaves `capabilities` unchanged).
+    static func augmentCapabilitiesWithRooms(_ response: HostResponse) -> HostResponse {
+        guard response.outcome == .ok,
+              case .object(var caps)? = response.fields["capabilities"],
+              case .array(var ops)? = caps["operations"] else {
+            return response
+        }
+        let existing = Set(ops.compactMap(\.stringValue))
+        for op in DeskRoomsWebViewOperation.allCases where !existing.contains(op.rawValue) {
+            ops.append(.string(op.rawValue))
+        }
+        caps["operations"] = .array(ops)
+        var fields = response.fields
+        fields["capabilities"] = .object(caps)
+        return HostResponse(echo: response.echo, outcome: response.outcome, fields: fields)
     }
 
     /// On the main thread when an answer is ready: whether its request's

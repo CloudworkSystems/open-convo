@@ -1,6 +1,6 @@
 import type { StorageLike } from '../adapters/browser-repository';
 import { NativeHostClient, type NativeHostTransport } from '../adapters/native-host-client';
-import { NativeProofCodec, NATIVE_PROOF_LIMITS, NATIVE_PROOF_OPERATIONS, type NativeProofRequest, type NativeProofResult } from '../adapters/native-host-codec';
+import { NativeProofCodec, NATIVE_PROOF_LIMITS, NATIVE_PROOF_OPERATIONS, NATIVE_ROOMS_OPERATIONS, type NativeProofRequest, type NativeProofResult } from '../adapters/native-host-codec';
 import { NativeProofRepository } from '../adapters/native-proof-repository';
 import { createWKHostTransport } from '../adapters/wk-host-transport';
 import { NativeParticipantConnection } from '../adapters/native-participant-port';
@@ -8,8 +8,17 @@ import { NATIVE_PARTICIPANT_OPERATIONS } from '../adapters/native-participant-co
 import { NativeDictationLane } from '../adapters/native-dictation';
 import { createNativeProofRuntime, type DeskRuntime, type RuntimeLifecycle } from './runtime';
 
+const standardHostOperations = [
+  ...NATIVE_PROOF_OPERATIONS, 'workspace.reconcile', 'dictation.receipt',
+];
 const participantHostOperations = [
-  ...NATIVE_PROOF_OPERATIONS, 'workspace.reconcile', 'dictation.receipt', ...NATIVE_PARTICIPANT_OPERATIONS,
+  ...standardHostOperations, ...NATIVE_PARTICIPANT_OPERATIONS,
+];
+const standardRoomsHostOperations = [
+  ...standardHostOperations, ...NATIVE_ROOMS_OPERATIONS,
+];
+const participantRoomsHostOperations = [
+  ...participantHostOperations, ...NATIVE_ROOMS_OPERATIONS,
 ];
 
 export interface NativeProofEnvironment {
@@ -117,8 +126,16 @@ export async function initializeNativeProof(
     }
     const capabilities = reply.result.capabilities;
     const supportsParticipants = NATIVE_PARTICIPANT_OPERATIONS.every((name) => capabilities.operations.includes(name));
-    if (supportsParticipants && (capabilities.operations.length !== participantHostOperations.length
-      || participantHostOperations.some((name, index) => capabilities.operations[index] !== name))) {
+    const hasAnyRoomsOp = NATIVE_ROOMS_OPERATIONS.some((name) => capabilities.operations.includes(name));
+    const exactMatch = (expected: readonly string[]) => capabilities.operations.length === expected.length
+      && expected.every((name, index) => capabilities.operations[index] === name);
+    if (hasAnyRoomsOp) {
+      const expected = supportsParticipants ? participantRoomsHostOperations : standardRoomsHostOperations;
+      if (!exactMatch(expected)) {
+        lifecycle.revoke();
+        return unavailable();
+      }
+    } else if (supportsParticipants && !exactMatch(participantHostOperations)) {
       lifecycle.revoke();
       return unavailable();
     }

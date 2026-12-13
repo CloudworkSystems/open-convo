@@ -9104,8 +9104,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The engine join's pull request 6: the engine's read-only helper,
             // started once at launch with no network. True Convo Test only;
             // nil in the real app, where nothing is started or shown.
+            let pinnedOllamaDigestsURL: URL? = AppIdentity.current.kind == .test
+                ? (try? paths.prepareBase())?.appendingPathComponent("ollama-room-digests.json")
+                : nil
+            let localRoomBridge: EngineJoinLocalRoomBridge? = ParticipantRoomBridge.makeLocalRunner(
+                for: AppIdentity.current,
+                pinnedDigestsFileURL: pinnedOllamaDigestsURL
+            ).map { bridge in
+                EngineJoinLocalRoomBridge(
+                    run: { runId, sessionId, model, prompt in
+                        switch await bridge.runTurn(runId: runId, sessionId: sessionId, requestedModel: model, prompt: prompt) {
+                        case .replied(let body): return .replied(body)
+                        case .replyTooLong: return .replyTooLong
+                        case .stopped: return .stopped
+                        case .refused(let reason): return .refused(reason)
+                        case .failed(let reason): return .failed(reason)
+                        }
+                    },
+                    cancel: { await bridge.cancel(runId: $0) },
+                    cancelAll: { await bridge.cancelAll() }
+                )
+            }
             engineJoin = EngineJoin.make(for: AppIdentity.current, paths: paths, executable: Bundle.main.executableURL,
                                          defaults: UserDefaults(suiteName: AppIdentity.current.settingsDomain) ?? .standard,
+                                         localRoomBridge: localRoomBridge,
                                          log: { RunLog.write($0, $1) })
             engineJoin?.start()
         }
@@ -11474,6 +11496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let session = DeskSession(paths: paths, bundle: deskBundle, info: DeskSession.hostInfo(), storage: .keychain(identity: .current),
                                   recoveryCompanion: Archive.recovery,
                                   log: { RunLog.write($0, $1) },
+                                  roomsLane: engineJoin?.roomsWebViewLane,
                                   makeParticipantLane: LocalConversationLane.factory(for: AppIdentity.current, claude: claudeConversation))
         claudeConversation?.follow(session)
         deskSessionStorage = session

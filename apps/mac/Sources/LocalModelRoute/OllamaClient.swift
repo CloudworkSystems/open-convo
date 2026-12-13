@@ -118,12 +118,13 @@ public final class OllamaClient: @unchecked Sendable {
     }
 
     /// Deletes every alias in the exact generated format that no live run
-    /// owns (at launch and before a start). Never any other name.
+    /// (single-chat OR active meeting-room turn, F13) owns. Never any other name.
     public func sweepAliases(keeping liveRunIds: Set<String>) async {
         guard case .ok(let data) = await send(method: "GET", path: "api/tags", body: nil),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let models = root["models"] as? [[String: Any]] else { return }
-        let keep = Set(liveRunIds.compactMap(OllamaAlias.name(forRunId:)))
+        let combined = liveRunIds.union(OllamaLiveRoomAliases.activeRunIds())
+        let keep = Set(combined.compactMap(OllamaAlias.name(forRunId:)))
         for case let name as String in models.map({ $0["name"] }) where OllamaAlias.isAlias(name) && !keep.contains(name) {
             await deleteAlias(name)
         }
@@ -220,5 +221,24 @@ public struct LocalChatRequest: Sendable {
         messages.append(["role": "user", "content": inputChunks.joined()])
         let object: [String: Any] = ["model": alias, "stream": true, "think": false, "messages": messages]
         return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+}
+
+/// Process-wide live room alias ownership registry so single-chat `ParticipantCoordinator.sweepAliases`
+/// never deletes an in-flight meeting-room Ollama alias between verification and `/api/chat` (F13).
+enum OllamaLiveRoomAliases {
+    private static let lock = NSLock()
+    private static var runIds: Set<String> = []
+
+    static func register(_ runId: String) {
+        lock.withLock { _ = runIds.insert(runId) }
+    }
+
+    static func unregister(_ runId: String) {
+        lock.withLock { _ = runIds.remove(runId) }
+    }
+
+    static func activeRunIds() -> Set<String> {
+        lock.withLock { runIds }
     }
 }
