@@ -22,6 +22,7 @@ import { Data, Setup, Work, type SaveStatus } from './Modules';
 import { HistoryReader } from './HistoryReader';
 import { MemoryPage } from './MemoryPage';
 import { SyntacticIndexPage, type SyntacticIndexCommandResult, type SyntacticIndexFormState } from './SyntacticIndexPage';
+import { RoomsWorkspace } from './RoomsWorkspace';
 import { SI_CONTINUITY_SCOPE, type SyntacticIndexState } from '../domain/syntactic-index';
 import './workspace-layout.css';
 import { useDeskRuntime } from '../app/runtime';
@@ -78,6 +79,8 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const { state, saveStatus, theme, readOnly = false } = props;
   const runtime = useDeskRuntime();
   const [navigationOpen, setNavigationOpen] = useState(false);
+  const [roomsViewOpen, setRoomsViewOpen] = useState(false);
+  const [roomsVisited, setRoomsVisited] = useState(false);
   const [newDomainOpen, setNewDomainOpen] = useState(false);
   const [domainTitle, setDomainTitle] = useState('');
   const [parentId, setParentId] = useState<string | null>(null);
@@ -199,7 +202,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const railSlot = expandedRail ? layout.railWidth : layout.mode === 'hidden' ? 0 : 64;
   const inspectorMax = Math.max(220, Math.min(1100, workspaceWidth - railSlot - 360));
   const inspectorWidth = Math.min(layout.inspectorWidth, inspectorMax);
-  const detailsAvailable = state.selection.route === 'sessions' && nexusView === 'navigator';
+  const detailsAvailable = state.selection.route === 'sessions' && nexusView === 'navigator' && !roomsViewOpen;
   const desktopDetails = detailsAvailable && inspectorOpen && !narrow;
   const changeLayout = (value: Partial<LayoutPreferences>) => {
     const next = { ...layout, ...value };
@@ -218,7 +221,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
       if (!navigationCovered()) rail.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
     });
   };
-  const openDomain = (id: string) => { props.onGoalSelect(id); props.onRouteChange('sessions'); props.onNexusViewChange('navigator'); };
+  const openDomain = (id: string) => { setRoomsViewOpen(false); props.onGoalSelect(id); props.onRouteChange('sessions'); props.onNexusViewChange('navigator'); };
   const restoreFocus = (origin: HTMLElement | null, fallback?: string) => {
     if (origin && rail.current?.contains(origin) && (layout.mode === 'hover' || layout.mode === 'hidden')) setRailRevealed(true);
     const focus = (retry: boolean) => {
@@ -360,14 +363,15 @@ export function DeskFoundation(props: DeskFoundationProps) {
   const navigationProps = {
     state, readOnly,
     onRouteChange: (route: DeskRoute) => {
+      setRoomsViewOpen(false);
       if (route === 'sessions' && state.selection.route === 'work') props.onNexusViewChange('roadmap');
       else props.onRouteChange(route);
       setNavigationOpen(false);
     },
-    onGoalSelect: (id: string) => { props.onGoalSelect(id); setNavigationOpen(false); },
-    onUngroupedSelect: () => { props.onUngroupedSelect(); setNavigationOpen(false); },
-    onSessionSelect: (id: string) => { props.onSessionSelect(id); setNavigationOpen(false); },
-    onSessionCreate: (goalId: string | null) => { props.onSessionCreate(goalId); setNavigationOpen(false); focusComposer(); },
+    onGoalSelect: (id: string) => { setRoomsViewOpen(false); props.onGoalSelect(id); setNavigationOpen(false); },
+    onUngroupedSelect: () => { setRoomsViewOpen(false); props.onUngroupedSelect(); setNavigationOpen(false); },
+    onSessionSelect: (id: string) => { setRoomsViewOpen(false); props.onSessionSelect(id); setNavigationOpen(false); },
+    onSessionCreate: (goalId: string | null) => { setRoomsViewOpen(false); props.onSessionCreate(goalId); setNavigationOpen(false); focusComposer(); },
     onDomainRenameRequest: openRename,
     onFolderIconRequest: (domainId: string, origin: HTMLElement) => {
       const item = state.goals.find((value) => value.id === domainId);
@@ -388,7 +392,8 @@ export function DeskFoundation(props: DeskFoundationProps) {
     onOptions: (page: 'help' | 'appearance' | 'user') => { setOptionsPage(page); setNavigationOpen(false); },
   };
   const routeTitle = nexusActive
-    ? nexusView === 'navigator' ? 'Nexus Navigator' : nexusView === 'canvas' ? 'Cloudwork Canvas' : nexusView === 'atlas' ? 'Cloudwork Atlas' : nexusView === 'railmap' ? 'Cloudwork Rail Map' : 'Roadmap'
+    ? (roomsViewOpen && runtime.rooms) ? 'Meeting Rooms'
+      : nexusView === 'navigator' ? 'Nexus Navigator' : nexusView === 'canvas' ? 'Cloudwork Canvas' : nexusView === 'atlas' ? 'Cloudwork Atlas' : nexusView === 'railmap' ? 'Cloudwork Rail Map' : 'Roadmap'
     : state.selection.route === 'memory' ? (continuityTab === 'syntactic-index' ? 'Syntactic Index' : 'Memories')
       : state.selection.route === 'setup' ? 'Workspace setup' : 'DATA';
   const moduleTitle = state.selection.route === 'memory' ? (continuityTab === 'syntactic-index' ? 'Syntactic Index' : 'Memories') : 'Cloudwork Data';
@@ -462,12 +467,19 @@ export function DeskFoundation(props: DeskFoundationProps) {
                   {(['navigator', 'canvas', 'atlas', 'railmap', 'roadmap'] as const).map((view) => {
                     // Short names on screen keep the views to one row; the full names stay for screen readers and on hover.
                     const name = view === 'navigator' ? 'Nexus Navigator' : view === 'canvas' ? 'Cloudwork Canvas' : view === 'atlas' ? 'Cloudwork Atlas' : view === 'railmap' ? 'Cloudwork Rail Map' : 'Roadmap';
-                    return <button type="button" key={view} aria-current={view === nexusView ? 'page' : undefined} aria-label={name} title={name}
-                      className={view === nexusView ? 'selected' : ''} onClick={() => props.onNexusViewChange(view)}>
+                    const isCurrent = !roomsViewOpen && view === nexusView;
+                    return <button type="button" key={view} aria-current={isCurrent ? 'page' : undefined} aria-label={name} title={name}
+                      className={isCurrent ? 'selected' : ''} onClick={() => { setRoomsViewOpen(false); props.onNexusViewChange(view); }}>
                       <Icon name={view === 'navigator' ? 'folder' : view === 'roadmap' ? 'work' : view} size={16} />
                       {name.replace(/^(Nexus|Cloudwork) /, '')}
                     </button>;
                   })}
+                  {runtime.rooms && <button type="button" key="rooms" aria-current={roomsViewOpen ? 'page' : undefined}
+                    aria-label="Meeting Rooms" title="Meeting Rooms"
+                    className={roomsViewOpen ? 'selected' : ''} onClick={() => { setRoomsVisited(true); setRoomsViewOpen(true); }}>
+                    <Icon name="side-chat" size={16} />
+                    Rooms
+                  </button>}
                 </nav>}
               </div>
             </div>
@@ -486,7 +498,12 @@ export function DeskFoundation(props: DeskFoundationProps) {
           </div>
           {layoutWarning && <p role="status" className="layout-warning">{layoutWarning}</p>}
           <main id="desk-main" tabIndex={-1} className={`desk-main route-${state.selection.route}`}>
-            {state.selection.route === 'sessions' && nexusView === 'navigator' && <div className="conversation-layout">
+            {runtime.rooms && roomsVisited && (
+              <div className="rooms-module-mount" hidden={!(nexusActive && roomsViewOpen)}>
+                <RoomsWorkspace port={runtime.rooms} active={nexusActive && roomsViewOpen} />
+              </div>
+            )}
+            {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'navigator' && <div className="conversation-layout">
               <Conversation goal={goal} session={session} messages={messages} draft={session ? state.drafts[session.id] ?? '' : ''}
                 onDraftChange={props.onDraftChange} onSend={props.onSend} readOnly={readOnly}
                 runContent={props.runContent} participantLabel={props.participantLabel}
@@ -511,12 +528,12 @@ export function DeskFoundation(props: DeskFoundationProps) {
                   </div>
                 </div>} />
             </div>}
-            {state.selection.route === 'sessions' && nexusView === 'canvas' && <Canvas state={state} onDomain={openDomain} onSession={props.onSessionSelect}
+            {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'canvas' && <Canvas state={state} onDomain={openDomain} onSession={props.onSessionSelect}
               onDomainRenameRequest={openRename} onSessionRenameRequest={openSessionRename} />}
-            {state.selection.route === 'sessions' && nexusView === 'atlas' && <Atlas state={state} onDomain={openDomain} onSession={props.onSessionSelect} />}
-            {state.selection.route === 'sessions' && nexusView === 'railmap' && <RailMap />}
-            <div className="work-module-mount" hidden={!roadmapActive}>
-              <Work state={state} active={roadmapActive} onWorkCreate={props.onWorkCreate} onDraftChange={(goalId, value) => props.onGoalDraftChange(goalId, 'workTitle', value)} readOnly={readOnly} />
+            {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'atlas' && <Atlas state={state} onDomain={openDomain} onSession={props.onSessionSelect} />}
+            {state.selection.route === 'sessions' && !roomsViewOpen && nexusView === 'railmap' && <RailMap />}
+            <div className="work-module-mount" hidden={!roadmapActive || roomsViewOpen}>
+              <Work state={state} active={roadmapActive && !roomsViewOpen} onWorkCreate={props.onWorkCreate} onDraftChange={(goalId, value) => props.onGoalDraftChange(goalId, 'workTitle', value)} readOnly={readOnly} />
             </div>
             {state.selection.route === 'memory' && <div className="continuity-view">
               <div className="continuity-tabs" role="tablist" aria-label="Continuity views">
@@ -548,7 +565,7 @@ export function DeskFoundation(props: DeskFoundationProps) {
       {inspectorOpen && narrow && detailsAvailable && <Modal title="Session details" onClose={() => { setInspectorOpen(false); restoreFocus(null, '.right-rail-toggle'); }}>
         <GoalPanel {...panelProps} />
       </Modal>}
-      {primitivesOpen && <NexusPrimitives onClose={() => setPrimitivesOpen(false)} onOpenRoadmap={() => { setPrimitivesOpen(false); props.onNexusViewChange('roadmap'); }} />}
+      {primitivesOpen && <NexusPrimitives onClose={() => setPrimitivesOpen(false)} onOpenRoadmap={() => { setRoomsViewOpen(false); setPrimitivesOpen(false); props.onNexusViewChange('roadmap'); }} />}
       {newDomainOpen && <Modal title="Create folder" onClose={closeNewDomain}>
         <form className="new-goal-form" onSubmit={(event) => { event.preventDefault(); if (!readOnly && domainTitle.trim()) { props.onGoalCreate(domainTitle.trim(), parentId); closeNewDomain(); } }}>
           <p>Name a topic, project, goal or area of interest. A folder can start empty and take shape later.</p>

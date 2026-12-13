@@ -336,4 +336,127 @@ test('rooms-enabled test host capabilities are accepted in exact order and rejec
   const reorderedRooms = host([...fullOperations, ...[...roomOps].reverse()]);
   const rejectedReordered = await initializeNativeProof(reorderedRooms.environment, { requestId: nextIds(), timeoutMs: 100 });
   assert.equal(rejectedReordered.kind, 'unavailable');
+
+  if (ready.kind === 'ready') ready.runtime.revoke();
+  if (readyStandard.kind === 'ready') readyStandard.runtime.revoke();
+});
+
+test('PR 4 native bootstrap wires runtime.rooms only when rooms ops are advertised and enforces correlation + revocation', async () => {
+  const withoutRooms = host(fullOperations);
+  const plainInit = await initializeNativeProof(withoutRooms.environment, { requestId: nextIds(), timeoutMs: 100 });
+  assert.equal(plainInit.kind, 'ready');
+  if (plainInit.kind === 'ready') {
+    assert.equal(plainInit.runtime.rooms, undefined);
+    plainInit.runtime.revoke();
+  }
+
+  const roomOps = ['rooms.list', 'rooms.get', 'rooms.say', 'rooms.stop', 'rooms.delivery.retry', 'rooms.manageOpen'];
+  const events = new TrackedEvents();
+  const sent: Wire[] = [];
+  let tamperNextReply = false;
+  let nextRefusal: { reason: string; detail: string } | null = null;
+  const environment = {
+    bootstrap,
+    events,
+    postMessage: async (request: Wire) => {
+      sent.push(structuredClone(request));
+      const base = {
+        v: 1,
+        requestId: request.requestId,
+        connectionId: request.connectionId,
+        generation: request.generation,
+        operation: request.operation,
+      };
+      if (request.operation === 'host.capabilities') {
+        const capabilities = sample('host.capabilities on a participant host').reply.capabilities;
+        capabilities.operations = [...fullOperations.slice(0, 7), ...roomOps];
+        return { ...base, outcome: 'ok', capabilities };
+      }
+      if (tamperNextReply) {
+        tamperNextReply = false;
+        return { ...base, requestId: 'wrong-id', outcome: 'ok', rooms: [], truncated: false };
+      }
+      if (nextRefusal) {
+        const refusal = nextRefusal;
+        nextRefusal = null;
+        return { ...base, outcome: 'refused', reason: refusal.reason, detail: refusal.detail };
+      }
+      if (request.operation === 'rooms.list') {
+        return {
+          ...base,
+          outcome: 'ok',
+          rooms: [{
+            roomId: 'room-alpha',
+            roomRevision: 2,
+            title: 'Alpha Room',
+            memberCount: 2,
+            domains: ['domain-a'],
+            hasFolder: true,
+            pendingSubthread: false,
+          }],
+          truncated: false,
+        };
+      }
+      if (request.operation === 'rooms.manageOpen') {
+        assert.deepEqual(request.payload, {});
+        return { ...base, outcome: 'ok', opened: true };
+      }
+      throw new Error(`Unexpected op ${request.operation}`);
+    },
+  };
+
+  const initialized = await initializeNativeProof(environment, { requestId: nextIds(), timeoutMs: 100 });
+  assert.equal(initialized.kind, 'ready');
+  if (initialized.kind !== 'ready') return;
+  try {
+    assert.ok(initialized.runtime.rooms, 'rooms-enabled test host must attach runtime.rooms');
+    const listed = await initialized.runtime.rooms!.listRooms();
+    assert.equal(listed.ok, true);
+    if (listed.ok) {
+      assert.equal(listed.value.rooms.length, 1);
+      assert.equal(listed.value.rooms[0]!.roomId, 'room-alpha');
+      assert.equal((listed.value as unknown as Record<string, unknown>).outcome, undefined);
+    }
+
+    const opened = await initialized.runtime.rooms!.openManager();
+    assert.equal(opened.ok, true);
+    if (opened.ok) assert.equal(opened.value.opened, true);
+
+    assert.equal(typeof initialized.runtime.rooms!.retryConnection, 'function', 'rooms port must wire native retryConnection');
+    await initialized.runtime.rooms!.retryConnection!();
+    const retrySent = sent.filter((req) => req.operation === 'rooms.list' && req.payload?.retryConnection === true);
+    assert.equal(retrySent.length, 1, 'retryConnection must dispatch rooms.list with retryConnection: true');
+
+    nextRefusal = { reason: 'rooms-busy', detail: 'Already answering.' };
+    const busy = await initialized.runtime.rooms!.listRooms();
+    assert.equal(busy.ok, false);
+    if (!busy.ok) assert.equal(busy.error.code, 'rooms-busy');
+
+    nextRefusal = { reason: 'not-set', detail: '' };
+    const notSet = await initialized.runtime.rooms!.listRooms();
+    assert.equal(notSet.ok, false);
+    if (!notSet.ok) {
+      assert.equal(notSet.error.code, 'not-set');
+      assert.equal(notSet.error.disablesWrites, true);
+    }
+
+    nextRefusal = { reason: 'locked', detail: '' };
+    const locked = await initialized.runtime.rooms!.listRooms();
+    assert.equal(locked.ok, false);
+    if (!locked.ok) {
+      assert.equal(locked.error.code, 'disconnected');
+      assert.equal(locked.error.offersRetry, true);
+    }
+
+    tamperNextReply = true;
+    const tampered = await initialized.runtime.rooms!.listRooms();
+    assert.equal(tampered.ok, false);
+    if (!tampered.ok) assert.equal(tampered.error.code, 'disconnected');
+  } finally {
+    initialized.runtime.revoke();
+  }
+
+  const afterRevoke = await initialized.runtime.rooms!.listRooms();
+  assert.equal(afterRevoke.ok, false);
+  if (!afterRevoke.ok) assert.equal(afterRevoke.error.code, 'disconnected');
 });

@@ -37,6 +37,8 @@ export interface RoomsWorkspaceProps {
   readonly initialRoom?: RoomDetail | null;
   readonly initialError?: RoomsViewError | null;
   readonly autoLoad?: boolean;
+  /** When false (e.g. hidden while viewing another Desk tab), preserves drafts/state without polling or focus-refreshing. */
+  readonly active?: boolean;
 }
 
 export function RoomsWorkspace({
@@ -47,7 +49,9 @@ export function RoomsWorkspace({
   initialRoom = null,
   initialError = null,
   autoLoad = true,
+  active = true,
 }: RoomsWorkspaceProps) {
+  const loadActive = autoLoad && active;
   const [rooms, setRooms] = useState<readonly RoomSummary[]>(initialRooms);
   const [roomsTruncated, setRoomsTruncated] = useState(initialRoomsTruncated);
   const [roomsNextCursor, setRoomsNextCursor] = useState<string | null>(initialRoomsNextCursor);
@@ -205,13 +209,13 @@ export function RoomsWorkspace({
   };
 
   useEffect(() => {
-    if (!autoLoad) return;
+    if (!loadActive) return;
     void refreshRooms(selectedRoomIdRef.current);
-  }, [autoLoad]);
+  }, [loadActive]);
 
   // F2: Refresh room list & selected room when Desk regains focus after native Room Manager edits.
   useEffect(() => {
-    if (!autoLoad || typeof window === 'undefined') return;
+    if (!loadActive || typeof window === 'undefined') return;
     const onFocus = () => { void refreshRooms(selectedRoomIdRef.current); };
     const onVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
@@ -228,7 +232,7 @@ export function RoomsWorkspace({
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [autoLoad]);
+  }, [loadActive]);
 
   const tree = buildRoomTree(rooms);
   const agentMembers = activeRoom ? activeRoom.members.filter((m) => m.kind === 'lane') : [];
@@ -241,7 +245,7 @@ export function RoomsWorkspace({
   // room reads (>1.5s) are never cancelled by an overlapping interval tick and timeouts land cleanly
   // with the manual Retry control.
   useEffect(() => {
-    if (!autoLoad || !activeRoom || !activeDelivery || error?.offersRetry) return;
+    if (!loadActive || !activeRoom || !activeDelivery || error?.offersRetry) return;
     const targetId = activeRoom.roomId;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -264,7 +268,7 @@ export function RoomsWorkspace({
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [autoLoad, activeRoom?.roomId, activeDelivery, error?.offersRetry]);
+  }, [loadActive, activeRoom?.roomId, activeDelivery, error?.offersRetry]);
 
   const rawMentionMatch = activeRoom ? findMentionAutocomplete(draft, caretIndex, activeRoom.members) : null;
   const rawMentionKey = rawMentionMatch

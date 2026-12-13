@@ -63,11 +63,15 @@ public final class EngineJoin {
     public let roomUploadGatekeeper: EngineHelperRoomUploadGatekeeper
     /// Per-room multi-seat turn coordinator (Test only).
     public let roomCoordinator: RoomTurnCoordinator
+    /// Native AppKit Meeting Rooms Manager provider (Test only; nil in real app).
+    public let roomsManager: any DeskEngineRoomsProviding
     /// Gated WebView lane admitting ONLY the 6 non-authority room operations (Test only; nil in real app).
     public let roomsWebViewLane: any DeskRoomsWebViewLane
     /// Invoked on the main actor when the Desk WebView sends zero-arg `rooms.manageOpen`
     /// so True Convo Test focuses `DeskRoomManageWindowController` (wired in PR 3 / PR 4).
-    public var onOpenRoomManager: (@MainActor () -> Void)?
+    public var onOpenRoomManager: (@MainActor () -> Void)? {
+        didSet { openManagerBox.set(onOpenRoomManager) }
+    }
     private let connection: EngineHelperConnection
     private let currentSettings: @Sendable () -> EngineHelperSettings
     private let log: @Sendable (_ event: String, _ detail: String) -> Void
@@ -131,12 +135,23 @@ public final class EngineJoin {
             await nativeGateBroker.handleNativeApproval(decisionId: decisionId)
         }
         self.roomCoordinator = coordinator
+        let roomsManager = EngineJoinRoomsManager(
+            connection: connection,
+            coordinator: coordinator,
+            controls: controls,
+            currentSettings: currentSettings
+        )
+        self.roomsManager = roomsManager
         let openManagerBox = OpenManagerBox()
         self.openManagerBox = openManagerBox
         self.roomsWebViewLane = EngineJoinRoomsWebViewLane(
             connection: connection,
             coordinator: coordinator,
-            openManagerBox: openManagerBox
+            openManagerBox: openManagerBox,
+            currentSettings: currentSettings,
+            onRetryConnection: { [weak roomsManager] in
+                await roomsManager?.retryConnection()
+            }
         )
         // Fire dead-PID crash recovery, 30-day prune loop, screen-lock teardown, and rooms reconciliation
         // whenever the helper reaches `.running` — whether from launch `start()` OR a later owner `retry()`!
@@ -151,7 +166,6 @@ public final class EngineJoin {
     /// Registers the native Room Manager opener called by zero-arg `rooms.manageOpen`.
     public func setRoomManagerOpener(_ opener: (@MainActor () -> Void)?) {
         onOpenRoomManager = opener
-        openManagerBox.set(opener)
     }
 
     /// Configures verified no-history CLI lanes for fenced room seats in True Convo Test (PR 4 / trial).
@@ -361,26 +375,69 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
     private let connection: EngineHelperConnection
     private let coordinator: RoomTurnCoordinator
     private let openManagerBox: OpenManagerBox
+    private let currentSettings: @Sendable () -> EngineHelperSettings
+    private let onRetryConnection: @Sendable () async -> Void
 
     init(connection: EngineHelperConnection,
          coordinator: RoomTurnCoordinator,
-         openManagerBox: OpenManagerBox) {
+         openManagerBox: OpenManagerBox,
+         currentSettings: @escaping @Sendable () -> EngineHelperSettings,
+         onRetryConnection: @escaping @Sendable () async -> Void) {
         self.connection = connection
         self.coordinator = coordinator
         self.openManagerBox = openManagerBox
+        self.currentSettings = currentSettings
+        self.onRetryConnection = onRetryConnection
     }
 
     func handleWindowClosed() async {
         await coordinator.tearDownAllWorkers(reason: "window-closed")
     }
 
+    private func roomsSetupRefusal(echo: HostEcho) -> HostResponse? {
+        let settings = currentSettings()
+        guard let rooms = settings.rooms else {
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("not-set"),
+            ])
+        }
+        guard let refusal = rooms.validateCumulativeV4Startup(
+            memorySettings: settings.memory,
+            fenceSettings: settings.fence,
+            logbookPath: settings.logbookPath,
+            allowRealKeychain: false
+        ) else {
+            return nil
+        }
+        if refusal == .notSet {
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("not-set"),
+            ])
+        }
+        return HostResponse(echo: echo, outcome: .refused, fields: [
+            "reason": .string("half-configured"),
+            "detail": .string(refusal.plainWords),
+        ])
+    }
+
     func handle(_ request: DeskRoomsWebViewRequest) async -> HostResponse {
         do {
             switch request.operation {
             case .list:
-                let allowedKeys: Set<String> = ["domain", "parent", "cursor", "limit"]
+                let allowedKeys: Set<String> = ["domain", "parent", "cursor", "limit", "retryConnection"]
                 guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
                     return .refused(.unknownField, echo: request.echo)
+                }
+                var shouldRetryConnection = false
+                if let raw = request.payload["retryConnection"] {
+                    guard case .bool(let flag) = raw else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    shouldRetryConnection = flag
+                }
+                if let setupRefusal = roomsSetupRefusal(echo: request.echo) {
+                    return setupRefusal
+                }
+                if shouldRetryConnection {
+                    await onRetryConnection()
                 }
                 var domain: String? = nil
                 if let raw = request.payload["domain"] {
@@ -439,6 +496,9 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 guard let roomId = request.payload["roomId"]?.stringValue, !roomId.isEmpty else {
                     return .refused(.malformedEnvelope, echo: request.echo)
                 }
+                if let setupRefusal = roomsSetupRefusal(echo: request.echo) {
+                    return setupRefusal
+                }
                 var afterSeq: Int? = nil
                 if let raw = request.payload["afterSeq"] {
                     guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
@@ -463,6 +523,9 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                       let body = request.payload["body"]?.stringValue,
                       let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
                     return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                if let setupRefusal = roomsSetupRefusal(echo: request.echo) {
+                    return setupRefusal
                 }
                 let reply = try await coordinator.say(roomId: roomId, body: body, expectedRevision: expectedRevision)
                 var fields: [String: JSONValue] = [
@@ -506,6 +569,9 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                       let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
                     return .refused(.malformedEnvelope, echo: request.echo)
                 }
+                if let setupRefusal = roomsSetupRefusal(echo: request.echo) {
+                    return setupRefusal
+                }
                 let reply = try await coordinator.retryDelivery(
                     roomId: roomId,
                     deliveryRequestId: deliveryRequestId,
@@ -532,43 +598,104 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                     "detail": .string("A participant is already answering in this room. Wait for it to finish or press Stop first."),
                 ])
             }
-            return HostResponse(echo: request.echo, outcome: .refused, fields: [
-                "reason": .string("engine-stopped"),
-            ])
+            let status = await connection.status
+            return Self.mapStatusFallback(status, echo: request.echo)
         } catch let v4Err as EngineHelperV4Error {
+            let status = await connection.status
             switch v4Err {
             case .refused(let reason, _):
-                return HostResponse(echo: request.echo, outcome: .refused, fields: [
-                    "reason": .string(reason),
-                    "detail": .string(EngineHelperRefusalReasonV4.plainWords(for: reason, operation: request.operation.rawValue)),
-                ])
+                return mapRefusalReason(reason, echo: request.echo, status: status)
             case .helper(let helperErr):
-                return Self.mapHelperError(helperErr, echo: request.echo)
+                return mapHelperError(helperErr, echo: request.echo, status: status)
             case .undoConflict:
                 return HostResponse(echo: request.echo, outcome: .refused, fields: [
                     "reason": .string("undo-conflict"),
                 ])
             }
         } catch let helperErr as EngineHelperError {
-            return Self.mapHelperError(helperErr, echo: request.echo)
+            let status = await connection.status
+            return mapHelperError(helperErr, echo: request.echo, status: status)
         } catch {
-            return HostResponse(echo: request.echo, outcome: .refused, fields: [
-                "reason": .string("engine-stopped"),
+            let status = await connection.status
+            return Self.mapStatusFallback(status, echo: request.echo)
+        }
+    }
+
+    private func mapRefusalReason(_ reason: String, echo: HostEcho, status: EngineHelperStatus) -> HostResponse {
+        if reason == "rooms-not-set" {
+            if let setupRefusal = roomsSetupRefusal(echo: echo) {
+                return setupRefusal
+            }
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("disconnected"),
+            ])
+        }
+        if reason == "unsupported-version" {
+            let seen: Int
+            if case .versionMismatch(let s) = status { seen = s } else { seen = 3 }
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("version-mismatch"),
+                "seenVersion": .number(Double(seen)),
+            ])
+        }
+        return HostResponse(echo: echo, outcome: .refused, fields: [
+            "reason": .string(reason),
+            "detail": .string(EngineHelperRefusalReasonV4.plainWords(for: reason, operation: echo.operation)),
+        ])
+    }
+
+    private func mapHelperError(_ err: EngineHelperError, echo: HostEcho, status: EngineHelperStatus) -> HostResponse {
+        switch err {
+        case .refused(let reason):
+            return mapRefusalReason(reason, echo: echo, status: status)
+        case .stuck:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("timeout"),
+            ])
+        case .stopped:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("stopped"),
+            ])
+        case .notRunning:
+            return Self.mapStatusFallback(status, echo: echo)
+        case .badReply:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("disconnected"),
             ])
         }
     }
 
-    private static func mapHelperError(_ err: EngineHelperError, echo: HostEcho) -> HostResponse {
-        switch err {
-        case .refused(let reason):
+    private static func mapStatusFallback(_ status: EngineHelperStatus, echo: HostEcho) -> HostResponse {
+        switch status {
+        case .stopped:
+            return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("stopped")])
+        case .versionMismatch(let seen):
             return HostResponse(echo: echo, outcome: .refused, fields: [
-                "reason": .string(reason),
-                "detail": .string(EngineHelperRefusalReasonV4.plainWords(for: reason, operation: echo.operation)),
+                "reason": .string("version-mismatch"),
+                "seenVersion": .number(Double(seen)),
             ])
-        case .notRunning, .stopped, .stuck, .badReply:
+        case .roomsRefused(let refusal):
+            if refusal == .notSet {
+                return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("not-set")])
+            }
             return HostResponse(echo: echo, outcome: .refused, fields: [
-                "reason": .string("engine-not-running"),
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
             ])
+        case .fenceRefused(let refusal):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
+        case .memoryRefused(let refusal):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
+        case .notSet:
+            return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("not-set")])
+        case .notStarted, .notFound, .starting, .running:
+            return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("disconnected")])
         }
     }
 
