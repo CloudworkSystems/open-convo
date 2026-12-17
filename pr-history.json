@@ -1,7 +1,7 @@
 {
  "schemaVersion": 1,
  "repository": "CloudworkSystems/open-convo",
- "takenAt": "2026-12-14T01:54:11.717Z",
+ "takenAt": "2026-12-17T10:19:43.595Z",
  "pulls": [
   {
    "number": 1,
@@ -11074,6 +11074,38 @@
    "headHash": "67970a0a0f54940d2670ebfc3b72ddfa0233dce7",
    "updatedAt": "2026-12-13T16:01:35Z",
    "link": "https://github.com/CloudworkSystems/open-convo/pull/384"
+  },
+  {
+   "number": 385,
+   "title": "Bump vite from 8.3.5 to 8.4.4 in /apps/desk",
+   "agent": "dependabot",
+   "state": "open",
+   "draft": "",
+   "branch": "dependabot/npm_and_yarn/apps/desk/vite-8.4.4",
+   "createdAt": "2026-12-17T00:55:44Z",
+   "endedAt": "",
+   "daysOpen": "",
+   "commits": 1,
+   "filesChanged": 2,
+   "additions": 139,
+   "deletions": 84,
+   "areas": "apps/desk",
+   "labels": "dependencies; javascript; needs-owner: risk",
+   "codexRounds": 0,
+   "codexLatest": "clean",
+   "codexP0": 0,
+   "codexP1": 0,
+   "codexP2": 0,
+   "codexP3": 0,
+   "outsideReviewer": "",
+   "outsideRounds": 0,
+   "outsideLatest": "",
+   "outsideCommit": "",
+   "outsideOnHead": "",
+   "ownerApproved": "",
+   "headHash": "70de43bd1f0dd48dd98f65a4db344cbc286474a3",
+   "updatedAt": "2026-12-17T00:57:13Z",
+   "link": "https://github.com/CloudworkSystems/open-convo/pull/385"
   }
  ]
 }
