@@ -69,17 +69,19 @@ public enum EngineHelperContractV5 {
     public static let maxDiffLimit = 200
     /// Maximum length for pagination cursors.
     public static let maxCursorLength = 512
+    /// Maximum requestId length accepted by `protocol-v5.ts`.
+    public static let maxRequestIdLength = 128
     /// Maximum worker PIDs accepted in one `factory.phase.claim` registration call.
     public static let maxWorkerPids = 100
     /// Pinned SHA-256 of `docs/engine-helper-v5.json` (120 invented shared test cases).
     public static let pinnedVectorsSHA256 = "3986f692ae6e6cae93a87a8d98d003fa9574fb3a9918f44f24ba3ef5d291d6d4"
 
     /// Exact saved-requirement ID format enforced by `factory.phase.record` checker findings and disputes.
-    public static let reqIdRegex = try! NSRegularExpression(pattern: #"^req-[1-9][0-9]{0,4}$"#)
+    public static let reqIdRegex = try! NSRegularExpression(pattern: #"\Areq-[1-9][0-9]{0,4}\z"#)
     /// Exact job ID format (`job-` + 24 lowercase hex digits).
-    public static let jobIdRegex = try! NSRegularExpression(pattern: #"^job-[0-9a-f]{24}$"#)
+    public static let jobIdRegex = try! NSRegularExpression(pattern: #"\Ajob-[0-9a-f]{24}\z"#)
     /// Exact SHA-256 hex digest format.
-    public static let digestRegex = try! NSRegularExpression(pattern: #"^[0-9a-f]{64}$"#)
+    public static let digestRegex = try! NSRegularExpression(pattern: #"\A[0-9a-f]{64}\z"#)
 
     /// Returns the bounded deadline for `operation`: 60s for the five filesystem-scanning
     /// snapshot ops, and 5s for all standard, `rooms.*`, and `factory.*` operations.
@@ -317,8 +319,12 @@ public enum EngineHelperRefusalReasonV5: String, Equatable, Sendable, Decodable,
 /// every returned `reqId` before enabling Start Build.
 public enum EngineHelperFactoryRequirementValidator {
     public static func isValidReqId(_ value: String) -> Bool {
+        guard !value.isEmpty, !value.contains("\n"), !value.contains("\r") else { return false }
         let range = NSRange(value.startIndex..., in: value)
-        return EngineHelperContractV5.reqIdRegex.firstMatch(in: value, options: [], range: range) != nil
+        guard let match = EngineHelperContractV5.reqIdRegex.firstMatch(in: value, options: [], range: range) else {
+            return false
+        }
+        return match.range.location == 0 && match.range.length == range.length
     }
 
     public static func hasValidRequirementIds(_ requirements: [EngineHelperFactoryRequirement]) -> Bool {
@@ -331,13 +337,13 @@ public enum EngineHelperFactoryRequirementValidator {
     }
 
     /// Prepares submission items for `factory.prepare`: echoes a prior `reqId` ONLY when
-    /// the statement text is verbatim unchanged from `previous`, omitting `reqId` for all
-    /// new or edited lines.
+    /// the statement text is UTF-8 byte-for-byte unchanged from `previous`, omitting `reqId`
+    /// for all new or edited lines.
     public static func submissionItems(texts: [String],
                                        previous: [EngineHelperFactoryRequirement] = []) -> [EngineHelperFactoryRequirementInput] {
         var used = Set<String>()
         return texts.map { text in
-            if let match = previous.first(where: { $0.text == text && !used.contains($0.reqId) && isValidReqId($0.reqId) }) {
+            if let match = previous.first(where: { $0.text.utf8.elementsEqual(text.utf8) && !used.contains($0.reqId) && isValidReqId($0.reqId) }) {
                 used.insert(match.reqId)
                 return EngineHelperFactoryRequirementInput(text: text, reqId: match.reqId)
             }
@@ -581,6 +587,7 @@ public struct EngineHelperFactoryFileMeta: Equatable, Sendable, Decodable {
 
 public struct EngineHelperFactoryDiffEntry: Equatable, Sendable, Decodable {
     public let path: String
+    public let previousPath: String?
     public let change: String
     public let kind: String
     public let before: EngineHelperFactoryFileMeta?
@@ -1205,6 +1212,9 @@ public enum EngineHelperCodecV5 {
     public static func encodeRequestLine(id: String,
                                          operation: String,
                                          payload: [String: Any]) -> Result<Data, EngineHelperV5Error> {
+        guard !id.isEmpty, id.utf16.count <= EngineHelperContractV5.maxRequestIdLength else {
+            return .failure(.refused(reason: EngineHelperRefusalReasonV5.malformedEnvelope.rawValue, operation: operation, details: nil))
+        }
         let envelope: [String: Any] = [
             "v": EngineHelperContractV5.version,
             "requestId": id,
@@ -1233,10 +1243,10 @@ public enum EngineHelperCodecV5 {
               head.requestId == nil,
               head.operation == nil,
               head.outcome == "refused",
-              let reason = head.reason else {
+              head.reason == EngineHelperRefusalReasonV5.malformedEnvelope.rawValue else {
             return nil
         }
-        return EngineHelperRefusalReasonV5(rawValue: reason)
+        return .malformedEnvelope
     }
 
     public static func decodeHead(_ line: Data,
@@ -1319,15 +1329,12 @@ public actor EngineHelperFactoryClient {
 
     public func sayInRoomV5(roomId: String,
                             expectedRevision: Int,
-                            text: String,
-                            targets: [String]? = nil) async throws -> EngineHelperRoomsSayReplyV5 {
-        var payload: [String: Any] = [
+                            body: String) async throws -> EngineHelperRoomsSayReplyV5 {
+        try await ask(EngineHelperRoomsSayReplyV5.self, "rooms.say", [
             "roomId": roomId,
             "expectedRevision": expectedRevision,
-            "text": text,
-        ]
-        if let targets { payload["targets"] = targets }
-        return try await ask(EngineHelperRoomsSayReplyV5.self, "rooms.say", payload)
+            "body": body,
+        ])
     }
 
     public func recordRoomDeliveryDeliveredV5(roomId: String,
@@ -1414,7 +1421,8 @@ public actor EngineHelperFactoryClient {
                            drafter: EngineHelperFactoryDrafter? = nil,
                            ownerAdopted: Bool? = nil,
                            seeders: [EngineHelperFactorySeat]? = nil) async throws -> EngineHelperFactoryDraftResult {
-        guard (jobId == nil) == (expectedRevision == nil) else {
+        guard (jobId == nil) == (expectedRevision == nil),
+              jobId != nil || proposal != nil || drafter != nil else {
             throw EngineHelperV5Error.refused(reason: EngineHelperRefusalReasonV5.invalidPayload.rawValue, operation: "factory.prepare", details: nil)
         }
         var payload: [String: Any] = [

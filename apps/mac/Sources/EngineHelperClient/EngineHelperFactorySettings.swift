@@ -31,8 +31,10 @@ public enum EngineHelperFactorySettingsRefusal: Error, Equatable, Sendable {
     /// `--factory-dir` overlaps a sensitive protected home directory.
     case refusedProtectedHomeDir
     /// `--factory-dir` overlaps another protected app store (`trace.db`, `vault`, `memory.db`,
-    /// `decisions`, `snapshots`, `rooms`, `toolHome`, or SQLite/journal sidecars).
+    /// `decisions`, `snapshots`, `rooms`, `toolHome`, coordination folder, or SQLite/journal sidecars).
     case overlappingStores
+    /// An earlier store (`logbook`, `memory`, `safety-fence`, or `rooms`) failed its own check.
+    case earlierStoreInvalid(EngineHelperRoomsSettingsRefusal)
     /// Real key custody mode (`--keys keychain`) was requested in Test mode.
     case refusedRealKeyMode
     /// Factory, rooms, memory, and safety-fence settings disagree on `--keys` custody mode.
@@ -70,6 +72,8 @@ public enum EngineHelperFactorySettingsRefusal: Error, Equatable, Sendable {
             return "The build safe cannot use protected personal or credential folders inside your home directory."
         case .overlappingStores:
             return "The build safe folder must not overlap the app's logbook, memory, approval, snapshot, rooms, or tool-settings folders."
+        case .earlierStoreInvalid(let refusal):
+            return refusal.plainWords
         case .refusedRealKeyMode:
             return "True Convo Test cannot use the real Keychain key mode."
         case .conflictingKeysMode:
@@ -99,43 +103,142 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
         self.factoryKeyServiceName = factoryKeyServiceName
     }
 
-    /// Returns all canonical protected store paths including `--factory-dir` and companion
-    /// SQLite/journal sidecars for all earlier stores so Seatbelt `protectedDirs` and overlap
-    /// guards stay complete. Intentionally excludes `fenceSettings.toolHome`.
+    private func isEnforcingTestMode(allowRealKeychain: Bool) -> Bool {
+        !allowRealKeychain || keysMode == .testKeychain
+    }
+
+    /// Returns the shared cross-store build coordination folder named by `CONVO-CORE`.
+    public static func sharedCoordinationDir(home: String = NSHomeDirectory(),
+                                             testMode: Bool = true) -> String? {
+        guard let canonicalHome = EngineHelperMemorySettings.resolveCanonical(home) else {
+            return nil
+        }
+        let name = testMode ? ".convo-core-factory-coord-test" : ".convo-core-factory-coord"
+        return (canonicalHome as NSString).appendingPathComponent(name)
+    }
+
+    private static func coordinationDirsForOverlapCheck(home: String) -> [String] {
+        var dirs: [String] = []
+        var seen = Set<String>()
+        let names = [".convo-core-factory-coord", ".convo-core-factory-coord-test"]
+        for base in [home, EngineHelperMemorySettings.resolveCanonical(home)] {
+            guard let base else { continue }
+            for name in names {
+                let candidate = (base as NSString).appendingPathComponent(name)
+                if seen.insert(candidate).inserted {
+                    dirs.append(candidate)
+                }
+                if let resolved = EngineHelperMemorySettings.resolveCanonical(candidate),
+                   seen.insert(resolved).inserted {
+                    dirs.append(resolved)
+                }
+            }
+        }
+        return dirs
+    }
+
+    /// Strict Contract v5 expansion: returns `nil` if ANY required store path is empty,
+    /// untrimmed, or unresolvable, and includes SQLite `-journal` alongside `-wal`/`-shm`.
+    private static func expandedRequiredV5StoreGroups(_ specs: [EngineHelperProtectedStoreSpec]) -> [[String]]? {
+        var groups: [[String]] = []
+        for spec in specs {
+            let trimmed = spec.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, spec.path == trimmed,
+                  let canonical = EngineHelperMemorySettings.resolveCanonical(trimmed) else {
+                return nil
+            }
+            switch spec.role {
+            case .sqliteDatabase:
+                groups.append([canonical, canonical + "-wal", canonical + "-shm", canonical + "-journal"])
+            case .decisionsStore:
+                groups.append([canonical, canonical + ".journal.json"])
+            case .directory:
+                groups.append([canonical])
+            }
+        }
+        return groups
+    }
+
+    private static func expandedOtherProtectedStorePathsV5(_ paths: [String]) -> [String]? {
+        var expanded: [String] = []
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard let canonical = EngineHelperMemorySettings.resolveCanonical(trimmed) else { return nil }
+            expanded.append(canonical)
+            let lower = canonical.lowercased()
+            if lower.hasSuffix(".db") || lower.hasSuffix(".sqlite") || lower.hasSuffix(".sqlite3") {
+                expanded.append(canonical + "-wal")
+                expanded.append(canonical + "-shm")
+                expanded.append(canonical + "-journal")
+            } else if lower.hasSuffix(".json") {
+                expanded.append(canonical + ".journal.json")
+            }
+        }
+        return expanded
+    }
+
+    /// Returns all canonical protected store paths including `--factory-dir`, its lock and
+    /// reservation metadata, the shared coordination folder and files, and companion
+    /// SQLite/journal sidecars (`-wal`, `-shm`, `-journal`, `.journal.json`) for all earlier
+    /// stores so Seatbelt `protectedDirs` and overlap guards stay complete. Intentionally
+    /// excludes `fenceSettings.toolHome`.
     public func requiredProtectedStorePaths(memorySettings: EngineHelperMemorySettings,
                                             fenceSettings: EngineHelperFenceSettings,
                                             roomsSettings: EngineHelperRoomsSettings,
                                             logbookPath: String,
+                                            allowRealKeychain: Bool = false,
+                                            home: String = NSHomeDirectory(),
                                             otherProtectedStorePaths: [String] = []) -> [String]? {
-        let trimmedFactory = factoryDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedLogbook = logbookPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedFactory.isEmpty, !trimmedLogbook.isEmpty else { return nil }
+        let enforceTestMode = isEnforcingTestMode(allowRealKeychain: allowRealKeychain)
         let specs: [EngineHelperProtectedStoreSpec] = [
-            EngineHelperProtectedStoreSpec(path: trimmedFactory, role: .directory),
+            EngineHelperProtectedStoreSpec(path: factoryDir, role: .directory),
             EngineHelperProtectedStoreSpec(path: roomsSettings.roomsDir, role: .directory),
             EngineHelperProtectedStoreSpec(path: memorySettings.vaultDir, role: .directory),
             EngineHelperProtectedStoreSpec(path: memorySettings.memoryDbPath, role: .sqliteDatabase),
-            EngineHelperProtectedStoreSpec(path: trimmedLogbook, role: .sqliteDatabase),
+            EngineHelperProtectedStoreSpec(path: logbookPath, role: .sqliteDatabase),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsDir, role: .directory),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsStorePath, role: .decisionsStore),
             EngineHelperProtectedStoreSpec(path: fenceSettings.snapshotsDir, role: .directory),
         ]
-        guard let groups = EngineHelperRoomsSettings.expandedProtectedStoreGroups(specs),
-              let expandedOthers = EngineHelperRoomsSettings.expandedOtherProtectedStorePaths(otherProtectedStorePaths) else {
+        guard let groups = Self.expandedRequiredV5StoreGroups(specs),
+              let canonicalFactory = groups.first?.first,
+              let sharedDir = Self.sharedCoordinationDir(home: home, testMode: enforceTestMode),
+              let expandedOthers = Self.expandedOtherProtectedStorePathsV5(otherProtectedStorePaths) else {
             return nil
         }
-        return groups.flatMap { $0 } + expandedOthers
+        let factoryFiles = [
+            (canonicalFactory as NSString).appendingPathComponent("factory.lock"),
+            (canonicalFactory as NSString).appendingPathComponent("_reservations.sealed"),
+        ]
+        let coordFiles = [
+            sharedDir,
+            (sharedDir as NSString).appendingPathComponent("active-job.lock"),
+            (sharedDir as NSString).appendingPathComponent("coordination.lock"),
+            (sharedDir as NSString).appendingPathComponent("reservations.json"),
+            (sharedDir as NSString).appendingPathComponent("external-holds.json"),
+        ]
+        var result: [String] = []
+        var seen = Set<String>()
+        for path in groups.flatMap({ $0 }) + factoryFiles + coordFiles + expandedOthers {
+            if seen.insert(path).inserted {
+                result.append(path)
+            }
+        }
+        return result
     }
 
     /// Validates `--factory-dir` and `--keys` independently against Test isolation, symlinks,
-    /// broad roots, cloud sync, protected home directories, and optional other protected paths.
+    /// broad roots, cloud sync, protected home directories, shared coordination folders,
+    /// and optional other protected paths.
     public func refusal(allowRealKeychain: Bool = false,
                         home: String = NSHomeDirectory(),
                         otherProtectedStorePaths: [String] = []) -> EngineHelperFactorySettingsRefusal? {
-        if !allowRealKeychain && keysMode == .keychain {
+        let enforceTestMode = isEnforcingTestMode(allowRealKeychain: allowRealKeychain)
+        if enforceTestMode && keysMode == .keychain {
             return .refusedRealKeyMode
         }
-        if !allowRealKeychain && !EngineHelperFenceSettings.isValidTestKeyService(factoryKeyServiceName) {
+        if enforceTestMode && !EngineHelperFenceSettings.isValidTestKeyService(factoryKeyServiceName) {
             return .refusedInvalidTestKeyService
         }
 
@@ -164,10 +267,10 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
         if EngineHelperRoomsSettings.isBroadRoot(canonicalFactory, canonicalHome: canonicalHome) {
             return .refusedBroadFactoryRoot
         }
-        if !allowRealKeychain && EngineHelperFenceSettings.overlapsRealTca(trimmed, home: home) {
+        if enforceTestMode && EngineHelperFenceSettings.overlapsRealTca(trimmed, home: home) {
             return .refusedRealTcaPath
         }
-        if !allowRealKeychain && EngineHelperRoomsSettings.overlapsRealDpi(trimmed, home: home) {
+        if enforceTestMode && EngineHelperRoomsSettings.overlapsRealDpi(trimmed, home: home) {
             return .refusedRealDpiPath
         }
         if EngineHelperRoomsSettings.isCloudSyncedPath(trimmed) || EngineHelperRoomsSettings.isCloudSyncedPath(canonicalFactory) {
@@ -177,7 +280,13 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
             || EngineHelperRoomsSettings.overlapsProtectedHomeDir(canonicalFactory, home: home) {
             return .refusedProtectedHomeDir
         }
-        guard let expandedOthers = EngineHelperRoomsSettings.expandedOtherProtectedStorePaths(otherProtectedStorePaths) else {
+        for coordDir in Self.coordinationDirsForOverlapCheck(home: home) {
+            if EngineHelperFenceSettings.pathsOverlap(trimmed, coordDir)
+                || EngineHelperFenceSettings.pathsOverlap(canonicalFactory, coordDir) {
+                return .overlappingStores
+            }
+        }
+        guard let expandedOthers = Self.expandedOtherProtectedStorePathsV5(otherProtectedStorePaths) else {
             return .invalidPath
         }
         for other in expandedOthers where EngineHelperFenceSettings.pathsOverlap(canonicalFactory, other) {
@@ -189,7 +298,8 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
     /// Cumulative Contract v5 startup validation:
     /// - When `--factory-dir` is empty (`.notSet`), returns `.notSet` so callers preserve v1 to v4 startup.
     /// - When `--factory-dir` is set, requires valid logbook, memory, safety-fence, and rooms settings
-    ///   with matching `--keys` mode and pairwise non-overlap across every store, sidecar, and `toolHome`.
+    ///   with matching `--keys` mode and pairwise non-overlap across every store, sidecar (`-wal`, `-shm`,
+    ///   `-journal`, `.journal.json`), shared coordination folder, and `toolHome`.
     public func validateCumulativeV5Startup(logbookPath: String?,
                                             memorySettings: EngineHelperMemorySettings?,
                                             fenceSettings: EngineHelperFenceSettings?,
@@ -197,11 +307,13 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
                                             allowRealKeychain: Bool = false,
                                             home: String = NSHomeDirectory(),
                                             otherProtectedStorePaths: [String] = []) -> EngineHelperFactorySettingsRefusal? {
+        let enforceTestMode = isEnforcingTestMode(allowRealKeychain: allowRealKeychain)
         if let baseRefusal = refusal(allowRealKeychain: allowRealKeychain, home: home, otherProtectedStorePaths: otherProtectedStorePaths) {
             return baseRefusal
         }
 
-        let trimmedLogbook = logbookPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawLogbook = logbookPath ?? ""
+        let trimmedLogbook = rawLogbook.trimmingCharacters(in: .whitespacesAndNewlines)
         let missingLogbook = trimmedLogbook.isEmpty
         let missingMemory = memorySettings == nil
         let missingFence = fenceSettings == nil
@@ -224,30 +336,21 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
         }
 
         // Delegate cumulative v1 to v4 store, sidecar, file-type, real-~/.tca, real-~/.dpi,
-        // broad-root, cloud-sync, protected-home, and pairwise overlap checks to v4.
+        // broad-root, cloud-sync, protected-home, and pairwise overlap checks to v4, passing the
+        // untrimmed logbook path and preserving Test-mode enforcement for `.testKeychain`.
         if let v4Refusal = roomsSettings.validateCumulativeV4Startup(
             memorySettings: memorySettings,
             fenceSettings: fenceSettings,
-            logbookPath: trimmedLogbook,
-            allowRealKeychain: allowRealKeychain,
+            logbookPath: rawLogbook,
+            allowRealKeychain: !enforceTestMode,
             home: home
         ) {
             return Self.mapV4Refusal(v4Refusal)
         }
 
-        guard let canonicalFactory = EngineHelperMemorySettings.resolveCanonical(factoryDir) else {
-            return .invalidPath
-        }
-        var toolHomePaths: [String] = []
-        if let rawToolHome = fenceSettings.toolHome?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawToolHome.isEmpty {
-            guard let canonicalToolHome = EngineHelperMemorySettings.resolveCanonical(rawToolHome) else {
-                return .invalidPath
-            }
-            toolHomePaths.append(canonicalToolHome)
-        }
-        let specs: [EngineHelperProtectedStoreSpec] = [
-            EngineHelperProtectedStoreSpec(path: trimmedLogbook, role: .sqliteDatabase),
+        var specs: [EngineHelperProtectedStoreSpec] = [
+            EngineHelperProtectedStoreSpec(path: factoryDir, role: .directory),
+            EngineHelperProtectedStoreSpec(path: rawLogbook, role: .sqliteDatabase),
             EngineHelperProtectedStoreSpec(path: memorySettings.vaultDir, role: .directory),
             EngineHelperProtectedStoreSpec(path: memorySettings.memoryDbPath, role: .sqliteDatabase),
             EngineHelperProtectedStoreSpec(path: fenceSettings.decisionsDir, role: .directory),
@@ -255,12 +358,21 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
             EngineHelperProtectedStoreSpec(path: fenceSettings.snapshotsDir, role: .directory),
             EngineHelperProtectedStoreSpec(path: roomsSettings.roomsDir, role: .directory),
         ]
-        guard let groups = EngineHelperRoomsSettings.expandedProtectedStoreGroups(specs) else {
+        if let rawToolHome = fenceSettings.toolHome,
+           !rawToolHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(EngineHelperProtectedStoreSpec(path: rawToolHome, role: .directory))
+        }
+        guard let groups = Self.expandedRequiredV5StoreGroups(specs) else {
             return .invalidPath
         }
-        let protectedTargets = groups.flatMap { $0 } + toolHomePaths
-        for target in protectedTargets where EngineHelperFenceSettings.pathsOverlap(canonicalFactory, target) {
-            return .overlappingStores
+        for i in 0..<groups.count {
+            for j in (i + 1)..<groups.count {
+                for pathA in groups[i] {
+                    for pathB in groups[j] where EngineHelperFenceSettings.pathsOverlap(pathA, pathB) {
+                        return .overlappingStores
+                    }
+                }
+            }
         }
         return nil
     }
@@ -272,13 +384,16 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
         case .missingLogbookForV4: return .missingLogbookForV5
         case .missingMemoryForV4: return .missingMemoryForV5
         case .missingFenceForV4: return .missingFenceForV5
-        case .invalidPath, .overlappingRoomOrSeatFolders, .refusedReadFirstPath: return .invalidPath
+        case .invalidPath,
+             .refusedSymlinkStore,
+             .refusedCloudSyncedRooms,
+             .refusedBroadRoomsRoot,
+             .refusedProtectedHomeDir,
+             .overlappingRoomOrSeatFolders,
+             .refusedReadFirstPath:
+            return .earlierStoreInvalid(refusal)
         case .refusedRealTcaPath: return .refusedRealTcaPath
         case .refusedRealDpiPath: return .refusedRealDpiPath
-        case .refusedSymlinkStore: return .refusedSymlinkStore
-        case .refusedCloudSyncedRooms: return .refusedCloudSyncedFactory
-        case .refusedBroadRoomsRoot: return .refusedBroadFactoryRoot
-        case .refusedProtectedHomeDir: return .refusedProtectedHomeDir
         case .overlappingStores: return .overlappingStores
         case .refusedRealKeyMode: return .refusedRealKeyMode
         case .conflictingKeysMode: return .conflictingKeysMode

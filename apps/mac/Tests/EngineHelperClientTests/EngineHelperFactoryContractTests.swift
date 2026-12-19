@@ -116,6 +116,98 @@ private func makeIsolatedV5Stores(root: URL) -> (
 
 private struct EngineHelperV5BlankReply: Decodable {}
 
+private func decodeStrict<T: Decodable>(_ type: T.Type,
+                                        _ replyBytes: Data,
+                                        id: String,
+                                        operation: String,
+                                        caseNum: Int,
+                                        name: String) -> T? {
+    switch EngineHelperCodecV5.decode(type, replyBytes, id: id, operation: operation) {
+    case .success(let decoded):
+        return decoded
+    case .failure(let error):
+        var detail = "\(error)"
+        if case .helper(.badReply) = error {
+            do {
+                _ = try JSONDecoder().decode(type, from: replyBytes)
+                detail += " (plain JSONDecoder succeeded, envelope check rejected)"
+            } catch let decodeError {
+                detail += " (JSONDecoder: \(decodeError))"
+            }
+        }
+        Issue.record("case \(caseNum) (\(name)) \(operation) codec failure: \(detail)")
+        return nil
+    }
+}
+
+private func isJSONBool(_ value: Any) -> Bool {
+    if let number = value as? NSNumber {
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+    return false
+}
+
+private func assertJSONEqual(_ actual: Any,
+                             _ expected: Any,
+                             path: String,
+                             optionalNullKeysByPath: [String: Set<String>] = [:]) {
+    if expected is NSNull {
+        #expect(actual is NSNull, "\(path): expected null, got \(actual)")
+        return
+    }
+    if isJSONBool(expected) {
+        #expect(isJSONBool(actual) && (actual as? Bool) == (expected as? Bool),
+                "\(path): expected bool \(expected), got \(actual)")
+        return
+    }
+    if let expectedNum = expected as? NSNumber {
+        #expect(!isJSONBool(actual), "\(path): expected number \(expectedNum), got bool \(actual)")
+        if let actualNum = actual as? NSNumber {
+            #expect(actualNum == expectedNum, "\(path): expected \(expectedNum), got \(actualNum)")
+        } else {
+            Issue.record("\(path): expected number \(expectedNum), got \(actual)")
+        }
+        return
+    }
+    if let expectedStr = expected as? String {
+        #expect((actual as? String) == expectedStr, "\(path): expected \(expectedStr), got \(actual)")
+        return
+    }
+    if let expectedArr = expected as? [Any] {
+        guard let actualArr = actual as? [Any] else {
+            Issue.record("\(path): expected array, got \(actual)")
+            return
+        }
+        #expect(actualArr.count == expectedArr.count, "\(path): array count \(actualArr.count) != \(expectedArr.count)")
+        for idx in 0..<min(actualArr.count, expectedArr.count) {
+            assertJSONEqual(actualArr[idx], expectedArr[idx], path: "\(path)[\(idx)]", optionalNullKeysByPath: optionalNullKeysByPath)
+        }
+        return
+    }
+    if let expectedDict = expected as? [String: Any] {
+        guard let actualDict = actual as? [String: Any] else {
+            Issue.record("\(path): expected object, got \(actual)")
+            return
+        }
+        let allowedExtraNulls = optionalNullKeysByPath[path] ?? []
+        for (key, expectedValue) in expectedDict {
+            guard let actualValue = actualDict[key] else {
+                Issue.record("\(path).\(key): missing key")
+                continue
+            }
+            assertJSONEqual(actualValue, expectedValue, path: "\(path).\(key)", optionalNullKeysByPath: optionalNullKeysByPath)
+        }
+        for (key, actualValue) in actualDict where expectedDict[key] == nil {
+            if allowedExtraNulls.contains(key) && actualValue is NSNull {
+                continue
+            }
+            Issue.record("\(path).\(key): unexpected extra key with value \(actualValue)")
+        }
+        return
+    }
+    Issue.record("\(path): unsupported expected JSON value \(expected)")
+}
+
 @Suite("Engine helper client v5: contract types, codec, 120 pinned vectors, and factory settings guards")
 struct EngineHelperFactoryContractTests {
     @Test("docs/engine-helper-v5.json matches pinned SHA-256 and all contract inventories match")
@@ -241,34 +333,22 @@ struct EngineHelperFactoryContractTests {
             okCount += 1
             switch op {
             case "hello":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperHelloV5.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperHelloV5.self, from: replyBytes) } catch { Issue.record("case \(caseNum) hello decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperHelloV5.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.contractVersion == 5)
                 #expect(decoded.operations == EngineHelperContractV5.operations)
             case "rooms.say":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperRoomsSayReplyV5.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperRoomsSayReplyV5.self, from: replyBytes) } catch { Issue.record("case \(caseNum) rooms.say decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperRoomsSayReplyV5.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 18 {
                     #expect(decoded.proposal != nil)
                 }
             case "rooms.delivery.record":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperRoomDeliveryRecordReplyV5.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperRoomDeliveryRecordReplyV5.self, from: replyBytes) } catch { Issue.record("case \(caseNum) rooms.delivery.record decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperRoomDeliveryRecordReplyV5.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 20 {
                     #expect(decoded.proposal?.status == .ready)
                     #expect(decoded.proposal?.provenance.deliveryAttempt == 1)
                 }
             case "rooms.get":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperRoomGetReplyV5.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperRoomGetReplyV5.self, from: replyBytes) } catch { Issue.record("case \(caseNum) rooms.get decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperRoomGetReplyV5.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 21 {
                     #expect(decoded.buildProposals?.first?.task == nil)
                     #expect(decoded.buildProposals?.first?.hasTask == true)
@@ -276,71 +356,45 @@ struct EngineHelperFactoryContractTests {
                     #expect(decoded.buildProposals?.first?.task == "Add a dark theme.")
                 }
             case "decisions.status":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperDecisionStatusReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperDecisionStatusReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperDecisionStatusReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 35 {
                     #expect(decoded.decision.fenceKind == .factoryStart)
                     sawFactoryStartCard = true
                 }
             case "decisions.inbox":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperDecisionsInbox.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperDecisionsInbox.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperDecisionsInbox.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 56 {
                     #expect(decoded.pending.first?.fenceKind == .factoryExport)
                     sawFactoryExportCard = true
                 }
             case "factory.list":
-                do { _ = try EngineHelperCodecV5.decode(EngineHelperFactoryListReply.self, replyBytes, id: reqId, operation: op).get() }
-                catch { do { _ = try JSONDecoder().decode(EngineHelperFactoryListReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") } }
+                guard decodeStrict(EngineHelperFactoryListReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) != nil else { continue }
             case "factory.get":
                 if (expect["surface"] as? String) == "webview" {
-                    guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryGetWebViewReply.self, replyBytes, id: reqId, operation: op).get() else {
-                        do { _ = try JSONDecoder().decode(EngineHelperFactoryGetWebViewReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) webview decode error: \(error)") }
-                        continue
-                    }
+                    guard let decoded = decodeStrict(EngineHelperFactoryGetWebViewReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                     #expect(decoded.surface == .webview)
                     sawWebViewFactoryGet = true
                 } else if (expect["include"] as? String) == "export-files" {
-                    guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryExportFilesReply.self, replyBytes, id: reqId, operation: op).get() else {
-                        do { _ = try JSONDecoder().decode(EngineHelperFactoryExportFilesReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) export-files decode error: \(error)") }
-                        continue
-                    }
+                    guard let decoded = decodeStrict(EngineHelperFactoryExportFilesReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                     #expect(decoded.include == "export-files")
                     sawExportFilesPage = true
                 } else {
-                    guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryGetNativeReply.self, replyBytes, id: reqId, operation: op).get() else {
-                        do { _ = try JSONDecoder().decode(EngineHelperFactoryGetNativeReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) native decode error: \(error)") }
-                        continue
-                    }
+                    guard let decoded = decodeStrict(EngineHelperFactoryGetNativeReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                     #expect(decoded.surface == .native)
                     #expect(decoded.job.hasValidRequirementIds)
                     sawNativeFactoryGet = true
                 }
             case "factory.prepare":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryDraftResult.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryDraftResult.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryDraftResult.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.status == .draft)
                 #expect(decoded.hasValidRequirementIds)
             case "factory.start":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryStartReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryStartReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryStartReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.status == .running)
             case "factory.next":
-                do { _ = try EngineHelperCodecV5.decode(EngineHelperFactoryNextReply.self, replyBytes, id: reqId, operation: op).get() }
-                catch { do { _ = try JSONDecoder().decode(EngineHelperFactoryNextReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") } }
+                guard decodeStrict(EngineHelperFactoryNextReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) != nil else { continue }
             case "factory.phase.claim":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryPhaseClaimReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryPhaseClaimReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryPhaseClaimReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 95 {
                     #expect(decoded.plan?.test?.runnerId == .nodeTest)
                     #expect(decoded.plan?.seat == nil)
@@ -348,10 +402,7 @@ struct EngineHelperFactoryContractTests {
                     #expect(decoded.plan?.spend == nil)
                 }
             case "factory.phase.record":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryPhaseRecordReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryPhaseRecordReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryPhaseRecordReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 96 {
                     #expect(decoded.status == .failed && decoded.failure == .zeroTestsRan)
                     sawZeroTestsFailedOk = true
@@ -361,44 +412,28 @@ struct EngineHelperFactoryContractTests {
                     sawTestsModifiedFailedOk = true
                 }
             case "factory.stop":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryTransition.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryTransition.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryTransition.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.status == .stopped)
             case "factory.reconcile":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryReconcileReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryReconcileReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryReconcileReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 if caseNum == 119 {
                     #expect(decoded.factory == .ready)
                     #expect(decoded.ledgerPending.isEmpty)
                     sawReconcileReady = true
                 }
             case "factory.export.decide":
-                do { _ = try EngineHelperCodecV5.decode(EngineHelperFactoryTransition.self, replyBytes, id: reqId, operation: op).get() }
-                catch { do { _ = try JSONDecoder().decode(EngineHelperFactoryTransition.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") } }
+                guard decodeStrict(EngineHelperFactoryTransition.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) != nil else { continue }
             case "factory.export.begin":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryExportBeginReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryExportBeginReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryExportBeginReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.status == .exporting)
                 #expect(!decoded.tempPath.isEmpty)
                 sawExportBegin = true
             case "factory.export.finish":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryExportFinishReply.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryExportFinishReply.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryExportFinishReply.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.status == .exported)
                 #expect(decoded.ledgerOutcome == .done)
             case "factory.discard":
-                guard let decoded = try? EngineHelperCodecV5.decode(EngineHelperFactoryTransition.self, replyBytes, id: reqId, operation: op).get() else {
-                    do { _ = try JSONDecoder().decode(EngineHelperFactoryTransition.self, from: replyBytes) } catch { Issue.record("case \(caseNum) \(op) decode error: \(error)") }
-                    continue
-                }
+                guard let decoded = decodeStrict(EngineHelperFactoryTransition.self, replyBytes, id: reqId, operation: op, caseNum: caseNum, name: name) else { continue }
                 #expect(decoded.status == .discarded)
             default:
                 _ = try EngineHelperCodecV5.decodeHead(replyBytes, id: reqId, operation: op).get()
@@ -422,25 +457,229 @@ struct EngineHelperFactoryContractTests {
     func requirementValidatorBehavior() {
         #expect(EngineHelperFactoryRequirementValidator.isValidReqId("req-1"))
         #expect(EngineHelperFactoryRequirementValidator.isValidReqId("req-99999"))
+        #expect(!EngineHelperFactoryRequirementValidator.isValidReqId(""))
         #expect(!EngineHelperFactoryRequirementValidator.isValidReqId("req-0"))
         #expect(!EngineHelperFactoryRequirementValidator.isValidReqId("req-100000"))
+        #expect(!EngineHelperFactoryRequirementValidator.isValidReqId("req-1\n"))
+        #expect(!EngineHelperFactoryRequirementValidator.isValidReqId("req-1\r\n"))
+        #expect(!EngineHelperFactoryRequirementValidator.isValidReqId("req-1\r"))
+        let validJobId = "job-" + String(repeating: "a", count: 24)
+        let validDigest = String(repeating: "b", count: 64)
+        #expect(EngineHelperContractV5.jobIdRegex.firstMatch(in: validJobId + "\n", options: [], range: NSRange(location: 0, length: (validJobId + "\n").utf16.count)) == nil)
+        #expect(EngineHelperContractV5.digestRegex.firstMatch(in: validDigest + "\n", options: [], range: NSRange(location: 0, length: (validDigest + "\n").utf16.count)) == nil)
 
+        let nfcCafe = "caf\u{00E9}"
+        let nfdCafe = "cafe\u{0301}"
         let previous = [
             EngineHelperFactoryRequirement(reqId: "req-1", text: "unchanged line"),
             EngineHelperFactoryRequirement(reqId: "req-2", text: "original text"),
+            EngineHelperFactoryRequirement(reqId: "req-3", text: nfcCafe),
             EngineHelperFactoryRequirement(reqId: "req-100000", text: "overflowed line"),
         ]
         #expect(!EngineHelperFactoryRequirementValidator.hasValidRequirementIds(previous))
         #expect(EngineHelperFactoryRequirementValidator.invalidRequirements(in: previous).map(\.reqId) == ["req-100000"])
 
         let submitted = EngineHelperFactoryRequirementValidator.submissionItems(
-            texts: ["unchanged line", "edited text", "overflowed line", "brand new line"],
+            texts: ["unchanged line", "edited text", nfdCafe, nfcCafe, "overflowed line", "brand new line"],
             previous: previous
         )
         #expect(submitted[0].reqId == "req-1")
         #expect(submitted[1].reqId == nil)
         #expect(submitted[2].reqId == nil)
-        #expect(submitted[3].reqId == nil)
+        #expect(submitted[3].reqId == "req-3")
+        #expect(submitted[4].reqId == nil)
+        #expect(submitted[5].reqId == nil)
+    }
+
+    @Test("DiffEntry decodes rename previousPath and codec enforces requestId bounds and malformed reason")
+    func diffRenameAndCodecEnvelopeGuards() throws {
+        let renameJSON = Data(#"{"path":"new.txt","previousPath":"old.txt","change":"renamed","kind":"file","before":null,"after":null}"#.utf8)
+        let renamed = try JSONDecoder().decode(EngineHelperFactoryDiffEntry.self, from: renameJSON)
+        #expect(renamed.previousPath == "old.txt")
+        let addJSON = Data(#"{"path":"added.txt","change":"added","kind":"file","before":null,"after":null}"#.utf8)
+        let added = try JSONDecoder().decode(EngineHelperFactoryDiffEntry.self, from: addJSON)
+        #expect(added.previousPath == nil)
+
+        if case .failure(.refused(let reason, _, _)) = EngineHelperCodecV5.encodeRequestLine(id: "", operation: "hello", payload: [:]) {
+            #expect(reason == EngineHelperRefusalReasonV5.malformedEnvelope.rawValue)
+        } else {
+            Issue.record("expected empty requestId to fail")
+        }
+        let maxId = String(repeating: "a", count: EngineHelperContractV5.maxRequestIdLength)
+        let overId = String(repeating: "a", count: EngineHelperContractV5.maxRequestIdLength + 1)
+        #expect((try? EngineHelperCodecV5.encodeRequestLine(id: maxId, operation: "hello", payload: [:]).get()) != nil)
+        if case .failure(.refused(let reason, _, _)) = EngineHelperCodecV5.encodeRequestLine(id: overId, operation: "hello", payload: [:]) {
+            #expect(reason == EngineHelperRefusalReasonV5.malformedEnvelope.rawValue)
+        } else {
+            Issue.record("expected 129-char requestId to fail")
+        }
+
+        let wrongNullReason = Data(#"{"v":5,"requestId":null,"operation":null,"outcome":"refused","reason":"job-active"}"#.utf8)
+        #expect(EngineHelperCodecV5.decodeMalformedRefusalReason(wrongNullReason) == nil)
+        let validNullReason = Data(#"{"v":5,"requestId":null,"operation":null,"outcome":"refused","reason":"malformed-envelope"}"#.utf8)
+        #expect(EngineHelperCodecV5.decodeMalformedRefusalReason(validNullReason) == .malformedEnvelope)
+    }
+
+    @Test("Emitted Swift request payloads match pinned docs/engine-helper-v5.json send objects")
+    func clientRequestPayloadsMatchPinnedV5Cases() async throws {
+        let targetCases = [18, 20, 22, 23, 29, 31, 34, 41, 45, 49, 72, 76, 77, 84, 88, 97, 103, 105, 119, 120]
+        let replies = targetCases.map { CasesV5.expectData(CasesV5.all[$0 - 1]) }
+        let transport = RecordingV5Transport(replies: replies)
+        let client = EngineHelperFactoryClient(transport: transport)
+
+        let oc = EngineHelperFactorySeat(seatName: "oc", providerId: "claude", modelId: "model-a")
+        let tc = EngineHelperFactorySeat(seatName: "tc", providerId: "codex", modelId: "model-a")
+        let cc = EngineHelperFactorySeat(seatName: "cc", providerId: "gemini", modelId: "model-a")
+        let addReqs = [
+            EngineHelperFactoryRequirementInput(text: "add(2, 3) returns 5"),
+            EngineHelperFactoryRequirementInput(text: "docs/guide.md is unchanged"),
+        ]
+
+        _ = try await client.sayInRoomV5(roomId: "fit", expectedRevision: 5, body: "build this with a dark theme @tc")
+        _ = try await client.recordRoomDeliveryDeliveredV5(
+            roomId: "fit",
+            deliveryRequestId: "room-fit-7-oc",
+            messageSeq: 7,
+            seat: "oc",
+            attempt: 1,
+            body: "```task\nAdd a dark theme.\nProof: the settings page shows a Dark switch\n```"
+        )
+        _ = try await client.getRoomV5(roomId: "fit", afterSeq: 5, surface: .native)
+        _ = try await client.prepareJob(
+            roomId: "fit",
+            workOrder: EngineHelperFactoryWorkOrderInput(
+                outcome: "Add a dark theme.",
+                projectPath: "/INVENTED_ROOT/project",
+                allowedPaths: ["src"],
+                forbiddenPaths: ["docs"],
+                requirements: [EngineHelperFactoryRequirementInput(text: "the settings page shows a Dark switch")],
+                builder: tc,
+                checker: cc
+            ),
+            proposal: EngineHelperWorkOrderProvenanceV5(
+                proposalId: "wp-040b06afeb66ad42ed957763",
+                roomId: "fit",
+                roomRevision: 6,
+                ownerMessageSeq: 7,
+                leadSeat: "oc",
+                deliveryAttempt: 1
+            )
+        )
+        _ = try await client.prepareJob(
+            roomId: "fit",
+            workOrder: EngineHelperFactoryWorkOrderInput(
+                outcome: "Make add() add. INVENTED-V5-TASK-TEXT-NATIVE-ONLY",
+                projectPath: nil,
+                allowedPaths: ["src"],
+                forbiddenPaths: ["docs"],
+                requirements: addReqs,
+                builder: oc,
+                checker: tc
+            ),
+            drafter: .owner
+        )
+        _ = try await client.prepareJob(
+            roomId: "fit",
+            workOrder: EngineHelperFactoryWorkOrderInput(
+                outcome: "Make add() add. INVENTED-V5-TASK-TEXT-NATIVE-ONLY",
+                projectPath: "/INVENTED_ROOT/project",
+                allowedPaths: ["src"],
+                forbiddenPaths: ["docs"],
+                requirements: addReqs,
+                builder: oc,
+                checker: tc
+            ),
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 1,
+            drafter: .owner
+        )
+        _ = try await client.startJob(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 2,
+            workOrderDigest: "0000000000000000000000000000000000000000000000000000000000000003",
+            stagingRoot: "/INVENTED_ROOT/staging"
+        )
+        _ = try await client.claimPhase(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 7,
+            phase: "build",
+            attempt: 1,
+            planRevision: 7,
+            coordinatorPid: 4242
+        )
+        _ = try await client.recordPhase(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 9,
+            phase: "build",
+            attempt: 1,
+            status: .pass
+        )
+        _ = try await client.recordPhase(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 11,
+            phase: "review_1",
+            attempt: 1,
+            status: .fail,
+            findings: [
+                EngineHelperFactoryFinding(reqId: "req-1", met: false, evidence: "src/a.js line 1 subtracts the two numbers"),
+                EngineHelperFactoryFinding(reqId: "req-2", met: true, evidence: "docs/guide.md has the same digest as before"),
+            ]
+        )
+        _ = try await client.decideExport(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 20,
+            decisionId: "00000000-0000-4000-8000-000000000003",
+            manifestDigest: "d8d0dbb8929e49b88aa91b9e38e2c32494d5062c329e57fff439d776500b6ba4",
+            action: .approve,
+            diffReviewed: true
+        )
+        _ = try await client.beginExport(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 26,
+            decisionId: "00000000-0000-4000-8000-000000000006"
+        )
+        _ = try await client.getExportFiles(jobId: "job-000000000000000000000003", limit: 3)
+        _ = try await client.finishExport(
+            jobId: "job-000000000000000000000003",
+            expectedRevision: 29,
+            exportAttemptId: "00000000-0000-4000-8000-000000000007",
+            claimId: "00000000-0000-4000-8000-000000000008",
+            outcome: .done,
+            destinationManifestDigest: "d8d0dbb8929e49b88aa91b9e38e2c32494d5062c329e57fff439d776500b6ba4"
+        )
+        _ = try await client.prepareJob(
+            roomId: "fit",
+            workOrder: EngineHelperFactoryWorkOrderInput(
+                recipe: .buildTest,
+                outcome: "Make add() add. INVENTED-V5-TASK-TEXT-NATIVE-ONLY",
+                projectPath: "/INVENTED_ROOT/project",
+                allowedPaths: ["src"],
+                forbiddenPaths: ["docs"],
+                requirements: addReqs,
+                builder: oc,
+                checker: nil,
+                runnerId: "node-test"
+            ),
+            drafter: .owner
+        )
+        _ = try await client.startOver(from: "job-000000000000000000000004", expectedRevision: 13)
+        _ = try await client.stopJob(jobId: "job-000000000000000000000005", expectedRevision: 7)
+        _ = try await client.discardJob(jobId: "job-000000000000000000000005", expectedRevision: 7)
+        _ = try await client.reconcile()
+        try await client.bye()
+
+        let recorded = transport.recordedRequests
+        #expect(recorded.count == targetCases.count)
+        for (idx, caseNum) in targetCases.enumerated() {
+            let expectedSend = CasesV5.sendObject(CasesV5.all[caseNum - 1])!
+            let actualReq = recorded[idx].request
+            #expect(actualReq["v"] as? Int == expectedSend["v"] as? Int, "case \(caseNum) version mismatch")
+            #expect(actualReq["operation"] as? String == expectedSend["operation"] as? String, "case \(caseNum) op mismatch")
+            let optionalNulls: [String: Set<String>] = [23, 29, 31].contains(caseNum)
+                ? ["case\(caseNum).payload.workOrder": ["runnerId"]]
+                : [:]
+            assertJSONEqual(actualReq["payload"]!, expectedSend["payload"]!, path: "case\(caseNum).payload", optionalNullKeysByPath: optionalNulls)
+        }
     }
 
     @Test("EngineHelperFactoryClient validates preconditions, strict v5 framing, and preserves refusal details")
@@ -472,6 +711,10 @@ struct EngineHelperFactoryContractTests {
         )
         await #expect(throws: EngineHelperV5Error.refused(reason: "invalid-payload", operation: "factory.prepare", details: nil)) {
             try await client.prepareJob(roomId: "fit", workOrder: wo, jobId: "job-000000000000000000000001", expectedRevision: nil)
+        }
+        // Fresh prepareJob requires proposal or drafter so the engine can record provenance.
+        await #expect(throws: EngineHelperV5Error.refused(reason: "invalid-payload", operation: "factory.prepare", details: nil)) {
+            try await client.prepareJob(roomId: "fit", workOrder: wo)
         }
 
         // Unknown operation refused by generic send.
@@ -550,14 +793,14 @@ struct EngineHelperFactoryContractTests {
 
         do {
             _ = try await client.hello()
-            _ = try await client.sayInRoomV5(roomId: "fit", expectedRevision: 1, text: "build this")
+            _ = try await client.sayInRoomV5(roomId: "fit", expectedRevision: 1, body: "build this")
             _ = try await client.recordRoomDeliveryDeliveredV5(roomId: "fit", deliveryRequestId: "d1", messageSeq: 1, seat: "oc", attempt: 1, body: "ok")
             _ = try await client.getRoomV5(roomId: "fit", surface: .native)
             _ = try await client.listJobs(roomId: "fit", limit: 10)
             _ = try await client.getJobWebView(jobId: "job-000000000000000000000001")
             _ = try await client.getJobNative(jobId: "job-000000000000000000000001", limit: 50)
             _ = try await client.getExportFiles(jobId: "job-000000000000000000000001", limit: 50)
-            _ = try await client.prepareJob(roomId: "fit", workOrder: wo)
+            _ = try await client.prepareJob(roomId: "fit", workOrder: wo, drafter: .owner)
             _ = try await client.startJob(jobId: "job-000000000000000000000001", expectedRevision: 1, workOrderDigest: digest, stagingRoot: "/tmp/s")
             _ = try await client.nextStep(jobId: "job-000000000000000000000001", expectedRevision: 2)
             _ = try await client.claimPhase(jobId: "job-000000000000000000000001", expectedRevision: 2, phase: "build", attempt: 1, planRevision: 2, coordinatorPid: 42)
@@ -687,20 +930,99 @@ struct EngineHelperFactoryContractTests {
             logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
         ) == .overlappingStores)
 
-        // Pairwise v4 overlap and real ~/.dpi logbook are rejected via cumulative v4 delegation.
+        // Pairwise v4 overlap, -journal sidecars, and real ~/.dpi logbook are rejected.
         #expect(stores.factory.validateCumulativeV5Startup(
             logbookPath: stores.memory.memoryDbPath, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
         ) == .overlappingStores)
         #expect(stores.factory.validateCumulativeV5Startup(
             logbookPath: home.appendingPathComponent(".dpi/trace.db").path, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
         ) == .refusedRealDpiPath)
+        let overlapLogJournal = EngineHelperRoomsSettings(roomsDir: stores.logbook + "-journal", keysMode: .testKeychain)
+        #expect(stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: overlapLogJournal, home: home.path
+        ) == .overlappingStores)
+        let overlapMemJournal = EngineHelperRoomsSettings(roomsDir: stores.memory.memoryDbPath + "-journal", keysMode: .testKeychain)
+        #expect(stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: overlapMemJournal, home: home.path
+        ) == .overlappingStores)
+
+        // Required protected paths fail closed on empty required stores and include -journal, locks, and coord files.
+        let emptyRooms = EngineHelperRoomsSettings(roomsDir: "", keysMode: .testKeychain)
+        #expect(stores.factory.requiredProtectedStorePaths(
+            memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: emptyRooms, logbookPath: stores.logbook, home: home.path
+        ) == nil)
+        let protected = try #require(stores.factory.requiredProtectedStorePaths(
+            memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, logbookPath: stores.logbook, allowRealKeychain: true, home: home.path
+        ))
+        let canonicalFactory = try #require(EngineHelperMemorySettings.resolveCanonical(stores.factory.factoryDir))
+        let canonicalLogbook = try #require(EngineHelperMemorySettings.resolveCanonical(stores.logbook))
+        let canonicalMemDb = try #require(EngineHelperMemorySettings.resolveCanonical(stores.memory.memoryDbPath))
+        let testCoordDir = try #require(EngineHelperFactorySettings.sharedCoordinationDir(home: home.path, testMode: true))
+        for expected in [
+            canonicalLogbook + "-journal",
+            canonicalMemDb + "-journal",
+            (canonicalFactory as NSString).appendingPathComponent("factory.lock"),
+            (canonicalFactory as NSString).appendingPathComponent("_reservations.sealed"),
+            testCoordDir,
+            (testCoordDir as NSString).appendingPathComponent("active-job.lock"),
+            (testCoordDir as NSString).appendingPathComponent("coordination.lock"),
+            (testCoordDir as NSString).appendingPathComponent("reservations.json"),
+            (testCoordDir as NSString).appendingPathComponent("external-holds.json"),
+        ] {
+            #expect(protected.contains(expected), "missing protected path \(expected)")
+        }
+        let realCoordFactory = EngineHelperFactorySettings(factoryDir: home.appendingPathComponent(".convo-core-factory-coord").path, keysMode: .testKeychain)
+        let testCoordFactory = EngineHelperFactorySettings(factoryDir: home.appendingPathComponent(".convo-core-factory-coord-test").path, keysMode: .testKeychain)
+        #expect(realCoordFactory.refusal(allowRealKeychain: false, home: home.path) == .overlappingStores)
+        #expect(testCoordFactory.refusal(allowRealKeychain: false, home: home.path) == .overlappingStores)
+
+        // Real keychain mode with allowRealKeychain: true selects non-test coordination dir.
+        let nonTestFactory = EngineHelperFactorySettings(factoryDir: stores.factory.factoryDir, keysMode: .keychain)
+        let nonTestProtected = try #require(nonTestFactory.requiredProtectedStorePaths(
+            memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, logbookPath: stores.logbook, allowRealKeychain: true, home: home.path
+        ))
+        let nonTestCoordDir = try #require(EngineHelperFactorySettings.sharedCoordinationDir(home: home.path, testMode: false))
+        #expect(nonTestProtected.contains(nonTestCoordDir))
+
+        // F5: .testKeychain keeps Test protections even when allowRealKeychain is true.
+        #expect(realTca.refusal(allowRealKeychain: true, home: home.path) == .refusedRealTcaPath)
+        #expect(realDpi.refusal(allowRealKeychain: true, home: home.path) == .refusedRealDpiPath)
+        #expect(badSvc.refusal(allowRealKeychain: true, home: home.path) == .refusedInvalidTestKeyService)
+        let realTcaRooms = EngineHelperRoomsSettings(roomsDir: home.appendingPathComponent(".tca/rooms").path, keysMode: .testKeychain)
+        #expect(stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: realTcaRooms, allowRealKeychain: true, home: home.path
+        ) == .refusedRealTcaPath)
+        let badRoomsSvc = EngineHelperRoomsSettings(roomsDir: stores.rooms.roomsDir, keysMode: .testKeychain, roomsKeyServiceName: "convo-core.rooms-key")
+        #expect(stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: badRoomsSvc, allowRealKeychain: true, home: home.path
+        ) == .refusedInvalidTestKeyService)
+
+        // F8: Untrimmed logbookPath is rejected rather than silently trimmed.
+        #expect(stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook + " ", memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
+        ) == .earlierStoreInvalid(.invalidPath))
+
+        // F9: Earlier-store refusals keep their own plain-words message instead of blaming build safe.
+        let cloudRooms = EngineHelperRoomsSettings(roomsDir: home.appendingPathComponent("Library/Mobile Documents/rooms").path, keysMode: .testKeychain)
+        let cloudRefusal = stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: cloudRooms, home: home.path
+        )
+        #expect(cloudRefusal == .earlierStoreInvalid(.refusedCloudSyncedRooms))
+        #expect(cloudRefusal?.plainWords == EngineHelperRoomsSettingsRefusal.refusedCloudSyncedRooms.plainWords)
+        #expect(cloudRefusal?.plainWords.lowercased().contains("meeting room") == true)
+        let broadRooms = EngineHelperRoomsSettings(roomsDir: "/private/tmp", keysMode: .testKeychain)
+        let broadRefusal = stores.factory.validateCumulativeV5Startup(
+            logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: broadRooms, home: home.path
+        )
+        #expect(broadRefusal == .earlierStoreInvalid(.refusedBroadRoomsRoot))
+        #expect(broadRefusal?.plainWords.lowercased().contains("meeting rooms") == true)
 
         // Every refusal reason has plain white-label wording.
         let allRefusals: [EngineHelperFactorySettingsRefusal] = [
             .notSet, .halfConfiguredV5, .missingLogbookForV5, .missingMemoryForV5, .missingFenceForV5, .missingRoomsForV5,
             .invalidPath, .refusedRealTcaPath, .refusedRealDpiPath, .refusedSymlinkStore, .refusedCloudSyncedFactory,
-            .refusedBroadFactoryRoot, .refusedProtectedHomeDir, .overlappingStores, .refusedRealKeyMode,
-            .conflictingKeysMode, .refusedInvalidTestKeyService,
+            .refusedBroadFactoryRoot, .refusedProtectedHomeDir, .overlappingStores, .earlierStoreInvalid(.refusedCloudSyncedRooms),
+            .refusedRealKeyMode, .conflictingKeysMode, .refusedInvalidTestKeyService,
         ]
         for r in allRefusals {
             #expect(!r.plainWords.isEmpty)
