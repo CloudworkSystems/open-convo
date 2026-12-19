@@ -159,7 +159,12 @@ compatibility with existing stores, internal Keychain service names keep
   chosen via `NSOpenPanel`), `allowedPaths`, `forbiddenPaths`, checkable
   *"How we'll know it worked"* proof lines (`req-1`, `req-2`, ...), builder,
   checking mode, checker/runner, limits, return room, and *"What leaves the
-  Mac"*. Whenever the selected project folder is shown (especially when
+  Mac"*. When calling `factory.prepare`, Swift omits `reqId` for new and
+  edited proof lines (or echoes a prior `reqId` only when the statement text
+  is verbatim unchanged) and never fabricates numeric IDs, so the helper keeps
+  unchanged IDs by exact text match, assigns fresh sequential IDs starting at
+  `req-1` for every new or edited statement, and stays well inside the 5-digit
+  checker limit. Whenever the selected project folder is shown (especially when
   pointing at another seat's private folder), the Work Order window names
   every AI provider that will see its staged copy using `providersSeeingCopy`
   returned by `factory.prepare`.
@@ -186,7 +191,14 @@ compatibility with existing stores, internal Keychain service names keep
   defaults focus to **Keep Pending (K)**, disables **Export Release (A)**
   until every diff page loads, requires confirmation before **Decline (D)**
   deletes staging, hides Withdraw, and routes strictly through
-  `factory.export.decide` (`diffReviewed: true` for approve).
+  `factory.export.decide` (`diffReviewed: true` for approve). As soon as
+  `factory.export.decide` records `approve` (`approval.state === "approved"`),
+  `factory.discard`, `factory.export.decide`, and `factory.approval.reissue`
+  all refuse immediately with `job-active` (even before `factory.export.begin`
+  starts), so the Mac UI hides or disables **Discard**, **Decline (D)**, and
+  **Ask Again** on a `waiting-approval` build once approved until the export
+  finishes or settles back to a fresh unapproved `pending` card or terminal
+  status.
 - Generic `decisions.ask`, `decisions.decide`, `decisions.claim`, and
   `decisions.finish` (including withdraw) refuse factory kinds and cards with
   `rule-refused`.
@@ -230,7 +242,8 @@ Answers to the five questions in
    provider or local service is unreachable or signed out, or the helper stops
    answering (>5s timeout) or hits a contract version mismatch (`expected 5`),
    no live project file is touched, earlier replies and drafts stay intact,
-   and the window shows **Retry** (or **Start Over** with another seat). An
+   and the window shows **Retry** (or, once the build has stopped or failed,
+   **Start Over** with another seat). An
    unset `--factory-dir` falls back cleanly to Contract v4 with Build controls
    hidden.
 2. **Interrupted.** On **Stop Build**, `SIGKILL`, crash, quit, or Mac sleep,
@@ -239,9 +252,12 @@ Answers to the five questions in
    interrupted `sent` steps and orphaned starts become `unknown` (never
    auto-resent), and interrupted exports check `<project>/releases/<runId>/`
    (matching digest -> `exported`, absent -> `waiting-approval`, partial or
-   mismatched -> `unknown`) without auto-repeating the move. Owners choose
-   **Start Over** (fresh confirmation) or **Discard** (confirmed before
-   cleanup).
+   mismatched -> `unknown`) without auto-repeating the move. For builds
+   settled to `stopped` or `unknown`, owners choose **Start Over** (fresh
+   confirmation) or **Discard** (confirmed before cleanup). For interrupted
+   exports settled back to `waiting-approval`, owners approve the new card
+   (**Try Export Again**), **Decline (D)** (then **Start Over**), or
+   **Discard** (while unapproved).
 3. **Empty or first run.** Before any build exists, `hello`, `factory.list`,
    and `factory.reconcile` open with `createIfMissing: false` and create zero
    files, directories, or keys on disk. A folderless room can still draft a
@@ -251,10 +267,14 @@ Answers to the five questions in
    with a plain explanation.
 4. **Denied or stuck.** Denied provider host or metered-spend approval pauses
    before the next step without sending it (noting earlier steps may have
-   already sent work to the selected AI provider). Locked (`factory-locked`),
-   busy (`factory-busy`), or damaged (`factory-unreadable`) stores fail closed
-   without overwriting files, and every Build, Work Order, and Rooms window
-   stays closable with **Retry** or **Discard** available.
+   already sent work to the selected AI provider). From a paused `running`
+   build, the owner can **Open Decision Inbox…** to approve later or click
+   **Stop Build** (`running -> stopped`) and then **Start Over** or
+   **Discard** (never direct **Discard** on a `running` build). Locked
+   (`factory-locked`), busy (`factory-busy`), or damaged (`factory-unreadable`)
+   stores fail closed without overwriting files, and every Build, Work Order,
+   and Rooms window stays closable with **Retry** available (and **Discard**
+   once the build is in a discardable status).
 5. **The error message.** Every refusal uses plain words saying what happened
    and what to do next, with no code words, stack traces, or private paths
    leaked into WebView or plaintext logs:
@@ -265,25 +285,25 @@ Answers to the five questions in
 | Lead drafted no task block and owner gave no task text | *"@oc could not tell what to build from the room messages yet."* | Reply with what to build |
 | Unsupported test system for `build-test` | *"Your tests check it isn't available for this folder because no supported test runner was found."* | Pick **A second agent checks it** |
 | Another build is already running | *"Another build is running right now. Wait for it to finish or stop it first."* | **Open Build…** |
-| Folder is busy with an active build or export | *"This folder is busy with a build right now."* | Wait or **Stop Build** |
-| Provider host or metered spend approval pending | *"Build paused before the next step. That step was not sent. Earlier steps may have already sent work to the selected AI provider."* | **Open Decision Inbox…** |
-| Provider host or metered spend approval denied | *"Build paused because approval was denied. That step was not sent. Earlier steps may have already sent work to the selected AI provider."* | **Open Decision Inbox…** or **Discard** |
-| Provider signed out or out of quota | *"The AI provider for this step isn't signed in or hit its limit. Your project was not changed."* | Sign in or **Start Over** with another seat |
+| Folder is busy with an active build or export | *"This folder is busy with a build right now."* | Wait for the active build or export to finish, or **Stop Build** if a build is running |
+| Provider host or metered spend approval pending | *"Build paused before the next step. That step was not sent. Earlier steps may have already sent work to the selected AI provider."* | **Open Decision Inbox…**, or **Stop Build** then **Start Over** or **Discard** |
+| Provider host or metered spend approval denied | *"Build paused because approval was denied. That step was not sent. Earlier steps may have already sent work to the selected AI provider."* | **Open Decision Inbox…**, or **Stop Build** then **Start Over** or **Discard** |
+| Provider signed out or out of quota | *"The AI provider for this step isn't signed in or hit its limit. Your project was not changed."* | Sign in, or **Open Build…** -> **Start Over** with another seat (click **Stop Build** first if paused) |
 | Builder modified frozen tests or runner config (`tests-modified`) | *"The build changed the tests that were meant to check it, so it stopped."* | **Open Build…** -> **Start Over** or **Discard** |
 | Test suite ran 0 tests (`zero-tests-ran`) | *"No tests ran, so nothing was checked."* | **Open Build…** -> **Start Over** with **A second agent checks it** |
 | Builder changed nothing, or edited outside allowed paths | *"The build made no valid changes inside the allowed paths. Your project was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
 | Tests failed after 2 fix attempts, checker blocked after 3 reviews, or `disputed` | *"Build did not pass checks. Your project folder was not changed."* | **Open Build…** -> inspect findings, **Start Over** or **Discard** |
 | Unreadable checker report (missing/invalid requirement evidence) | *"The checker's report could not be verified. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
 | Call or time limit reached | *"Build hit its step or time limit and stopped. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
-| Folder too big, staging copy failed, or disk full | *"Could not prepare a private copy of this folder (folder too large or disk space too low). Your project was not changed."* | Free space or narrow folder, **Start Over** |
+| Folder too big, staging copy failed, or disk full | *"Could not prepare a private copy of this folder (folder too large or disk space too low). Your project was not changed."* | Free space or narrow folder, edit Work Order and click **Start Build (S)**, or **Discard** |
 | Owner clicked **Stop Build** mid-run (`stopped`) | *"Build stopped. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
 | App crash, Mac sleep, force-quit, or engine disconnect mid-step (`unknown`) | *"Build was interrupted. We can't tell if the last step finished, and nothing was sent again automatically."* | **Open Build…** -> **Start Over** or **Discard** |
 | Work Order out of date (`revision-conflict`) | *"This Work Order changed elsewhere and has been refreshed. Review it before starting."* | Review and click **Start Build (S)** |
-| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | Inspect folder, **Start Over** or **Discard** |
-| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | **Open Build…** -> **Start Over** or **Discard** |
-| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
-| Export interrupted or failed during copy/rename | *"The export didn't finish. Your project files were not changed."* | **Open Build…** -> **Try Export Again** or **Discard** |
-| Decision Inbox approval expired (24h TTL) | *"Build approval expired. Your checked release is still waiting."* | **Open Build…** -> **Ask Again** |
+| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | Move or rename existing folder and approve the new card (**Try Export Again**), or **Decline (D)** (then **Start Over**) or **Discard** |
+| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | **Open Build…** -> **Decline (D)** (then **Start Over**) or **Discard** |
+| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | **Open Build…** -> **Start Over** (if failed, or **Decline (D)** first if waiting for approval) or **Discard** |
+| Export interrupted or failed during copy/rename | *"The export didn't finish. Your project files were not changed."* | If waiting for approval: approve the new card (**Try Export Again**), **Decline (D)**, or **Discard**. If unknown: **Open Build…** -> **Start Over** or **Discard**. |
+| Decision Inbox approval expired (24h TTL) | *"Build approval expired. Your checked release is still waiting."* | **Open Build…** -> **Ask Again** (or **Discard**) |
 | Locked (`factory-locked`), busy (`factory-busy`), or damaged (`factory-unreadable`) build safe | *"Your build safe is locked"* / *"Build store is busy"* / *"Build store is unreadable. Nothing was overwritten."* | **Retry** |
 | Unset `--factory-dir` / half-configured v5 / version mismatch (`expected 5`) / shipping app | Unset stays on Contract v4 (*"Building from a room isn't turned on here. Nothing was started."*). Half-configured or mismatch fails closed. Shipping app returns `unknown-operation`. | Fix Test defaults or click **Retry** |
 
@@ -364,7 +384,8 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    provider or metered-spend approval before the checker step pauses cleanly
    without reusing the builder's spend authorization, shows the white-label
    earlier-usage warning, keeps the window closable, and allows **Open
-   Decision Inbox…**, **Discard**, or retrying later.
+   Decision Inbox…**, or **Stop Build** followed by **Start Over** or
+   **Discard**.
 5. **Code-enforced proof, small rooms, unsupported runner, & frozen tests:**
    Test 1-seat, 2-seat, and folderless rooms (picking a folder via
    `NSOpenPanel`). Verify **Your tests check it** is disabled with the plain
@@ -386,7 +407,12 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    symlinks, external hard links, traversal paths, or a destination appearing
    mid-export fail closed (`export-unsafe-file` / `export-destination-exists`
    / `export-candidate-changed`) with their distinct plain messages and
-   without modifying the live project.
+   without modifying the live project. Verify export-time refusals
+   (`export-destination-exists`, `export-candidate-changed`,
+   `export-unsafe-file`) leave `waiting-approval` with valid recovery paths
+   (re-approve after clearing the destination, **Decline (D)** then **Start
+   Over**, or **Discard** while unapproved) without offering illegal direct
+   **Start Over**.
 8. **Stop Build, SIGKILL, sleep, helper restart, & export crash recovery:**
    Test **Stop Build** (non-blocking kill -> `stopped`), `SIGKILL` mid-build
    (`unknown`), crash during `exporting` across all three destination states
@@ -400,14 +426,19 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    (A)** until all diff pages load, ignore held keys across cards, show proof
    lines + `testsRun` count + test-change flag, confirm before **Decline (D)**
    deletes staging while preserving live project edits, recover an expired 24h
-   card via **Ask Again**, and export the exact verified manifest on **Export
-   Release (A)**.
+   card via **Ask Again**, verify that once **Export Release (A)** sets
+   `approval.state === "approved"`, **Discard**, **Decline (D)**, and **Ask
+   Again** are hidden or disabled until the approval settles (matching the
+   helper's immediate `job-active` guard), and export the exact verified
+   manifest on **Export Release (A)**.
 10. **Store failure modes, conflicts, window closability, & clean exit:**
     Locked (`factory-locked`), busy (`factory-busy`), and damaged
     (`factory-unreadable`) build stores fail closed without overwriting files;
     stale revisions trigger `revision-conflict` refresh wording; every
     affected Build, Work Order, and Rooms window stays closable with **Retry**
-    or **Discard** available after any refusal. `Command-Q` and Mac sleep exit
+    available (and **Discard** available for builds in a discardable status, or
+    after **Stop Build** for a running build) after any refusal. `Command-Q`
+    and Mac sleep exit
     with zero active workers, proxies, or reusable claims.
 11. **Slice 5 Room Manager & wording polish:** Verify Room Manager `bannerBox`
     height stays compact, folder-overlap refusal names both folders, `"Slice
