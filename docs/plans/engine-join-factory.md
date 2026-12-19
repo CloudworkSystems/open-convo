@@ -163,8 +163,14 @@ compatibility with existing stores, internal Keychain service names keep
   edited proof lines (or echoes a prior `reqId` only when the statement text
   is verbatim unchanged) and never fabricates numeric IDs, so the helper keeps
   unchanged IDs by exact text match, assigns fresh sequential IDs starting at
-  `req-1` for every new or edited statement, and stays well inside the 5-digit
-  checker limit. Whenever the selected project folder is shown (especially when
+  `req-1` for every new or edited statement. Because helper auto-numbering
+  (`++last`) is uncapped and can still produce `req-100000` (with
+  `readyToStart: true`) on a draft whose counter reached `99,999`, Swift MUST
+  validate every returned `reqId` against `/^req-[1-9][0-9]{0,4}$/` before
+  enabling **Start Build (S)**, and if numbering is exhausted, keep **Start
+  Build (S)** disabled and recover by starting a fresh draft (`factory.prepare`
+  without `jobId` or `startOverFrom`) and discarding the exhausted draft.
+  Whenever the selected project folder is shown (especially when
   pointing at another seat's private folder), the Work Order window names
   every AI provider that will see its staged copy using `providersSeeingCopy`
   returned by `factory.prepare`.
@@ -215,14 +221,26 @@ compatibility with existing stores, internal Keychain service names keep
      `<project>/releases/<runId>/` atomically with
      `renameatx_np(..., RENAME_EXCL)`, re-hashes the published destination
      against `manifestDigest`, and calls `factory.export.finish`, where the
-     helper re-verifies the destination on disk under the store lock before
-     recording `exported`. If `export-files` pagination, `tempPath`
-     verification, `renameatx_np`, or post-rename verification fails after
-     `factory.export.begin` succeeds (`status === "exporting"`), native Swift
-     MUST settle the open export via `factory.export.finish` (`"failed"` or
-     `"unknown"`) before offering recovery actions, and then present only
-     actions legal for the settled status (`waiting-approval` with a fresh
-     pending card, or `unknown` with no approval card).
+     helper inspects and re-hashes the published destination on disk before
+     acquiring the store lock (confirming it is this export attempt's folder,
+     `tempPath` is gone, and the published files match `manifestDigest`,
+     bracketed by project, private-copy, and role checks) and then
+     re-validates project identity, private-copy identity, and role separation
+     under the store lock before recording `exported` (falling back to
+     `unknown` if that locked check fails). If `export-files` pagination,
+     `tempPath` verification, `renameatx_np`, or post-rename verification
+     fails after `factory.export.begin` succeeds (`status === "exporting"`),
+     native Swift MUST settle the open export via `factory.export.finish`
+     (`"failed"` or `"unknown"`) before offering recovery actions, and then
+     follow all three possible returned statuses: `exported` (including when
+     `renameatx_np` succeeded, Swift reported `"failed"` after a transient
+     post-rename check error, and the helper verified the destination on disk
+     with `ledgerOutcome: "done"`, showing successful completion and
+     suppressing recovery actions and **Discard**, which is refused on
+     `exported`), `waiting-approval` (with a fresh pending card: approve the
+     new card (**Try Export Again**), **Decline (D)** then **Start Over**, or
+     **Discard** while unapproved), or `unknown` (with no approval card:
+     **Open Build…** -> **Start Over** or **Discard**).
 - Single-attempt `FactoryPhaseSpendAuthorization` binds each phase attempt to
   `(jobId, phase, attempt, providerId, chargeableRoute, callCeiling)`, never
   reusing spend confirmation across phases.
@@ -263,7 +281,9 @@ Answers to the five questions in
    confirmation) or **Discard** (confirmed before cleanup). For interrupted
    exports settled back to `waiting-approval`, owners approve the new card
    (**Try Export Again**), **Decline (D)** (then **Start Over**), or
-   **Discard** (while unapproved).
+   **Discard** (while unapproved). For exports settled to `exported`, the
+   window shows successful completion and suppresses recovery actions and
+   **Discard**.
 3. **Empty or first run.** Before any build exists, `hello`, `factory.list`,
    and `factory.reconcile` open with `createIfMissing: false` and create zero
    files, directories, or keys on disk. A folderless room can still draft a
@@ -305,10 +325,10 @@ Answers to the five questions in
 | Owner clicked **Stop Build** mid-run (`stopped`) | *"Build stopped. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
 | App crash, Mac sleep, force-quit, or engine disconnect mid-step (`unknown`) | *"Build was interrupted. We can't tell if the last step finished, and nothing was sent again automatically."* | **Open Build…** -> **Start Over** or **Discard** |
 | Work Order out of date (`revision-conflict`) | If refreshed as a draft: *"This Work Order changed elsewhere and has been refreshed. Review it before starting."* If refreshed as running or another status: *"This build changed elsewhere and has been refreshed to its current state."* | If still a startable draft: review and click **Start Build (S)** (or **Discard**). Otherwise show the refreshed build and only the actions permitted for its current status (for example **Open Build…** or **Stop Build** if already running). |
-| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | If refused before or during export begin (`waiting-approval` with a fresh card): move or rename existing folder and approve the new card (**Try Export Again**), or **Decline (D)** (then **Start Over**) or **Discard**. If destination appeared after staging during `exporting`: finish the export first, and when settled to `unknown` (no approval card), **Open Build…** -> **Start Over** or **Discard**. |
-| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | If `waiting-approval`: **Open Build…** -> **Decline (D)** (then **Start Over**) or **Discard**. If hit after export begin during `exporting` (for example during `export-files` pagination, where **Discard** is refused): finish the export first, then follow the settled status (**Start Over** or **Discard** if `unknown`, or **Decline (D)** or **Discard** if `waiting-approval`). |
-| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | If `failed`: **Open Build…** -> **Start Over** or **Discard**. If `waiting-approval`: **Decline (D)** (then **Start Over**) or **Discard**. If hit after export begin during `exporting`: finish the export first, then follow the settled status (**Start Over** or **Discard** if `unknown`, or **Decline (D)** or **Discard** if `waiting-approval`). |
-| Export interrupted or failed during copy/rename | *"The export didn't finish. Your project files were not changed."* | Settle the open export first (`factory.export.finish` or `factory.reconcile`), then follow the settled status. If `waiting-approval` (fresh card): approve the new card (**Try Export Again**), **Decline (D)** (then **Start Over**), or **Discard**. If `unknown` (no approval card): **Open Build…** -> **Start Over** or **Discard**. |
+| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | If refused before or during export begin (`waiting-approval` with a fresh card): move or rename existing folder and approve the new card (**Try Export Again**), or **Decline (D)** (then **Start Over**) or **Discard**. If destination appeared after staging during `exporting`: finish the export first, and follow the settled status (`exported` shows successful completion with recovery and **Discard** suppressed, `unknown` with no approval card offers **Open Build…** -> **Start Over** or **Discard**, and `waiting-approval` offers **Try Export Again**, **Decline (D)**, or **Discard**). |
+| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | If `waiting-approval`: **Open Build…** -> **Decline (D)** (then **Start Over**) or **Discard**. If hit after export begin during `exporting` (for example during `export-files` pagination, where **Discard** is refused): finish the export first, then follow the settled status (`exported` shows successful completion with recovery and **Discard** suppressed, `unknown` offers **Start Over** or **Discard**, or `waiting-approval` offers **Decline (D)** or **Discard**). |
+| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | If `failed`: **Open Build…** -> **Start Over** or **Discard**. If `waiting-approval`: **Decline (D)** (then **Start Over**) or **Discard**. If hit after export begin during `exporting`: finish the export first, then follow the settled status (`exported` shows successful completion with recovery and **Discard** suppressed, `unknown` offers **Start Over** or **Discard**, or `waiting-approval` offers **Decline (D)** or **Discard**). |
+| Export interrupted or failed during copy/rename | If settled to `exported` (verified on disk, even after a reported failure): show export success (release saved in `releases/<runId>`). Otherwise: *"The export didn't finish. Your project files were not changed."* | Settle the open export first (`factory.export.finish` or `factory.reconcile`), then follow all three settled statuses. If `exported` (ledger `done`): show completion and suppress recovery actions and **Discard**. If `waiting-approval` (fresh card): approve the new card (**Try Export Again**), **Decline (D)** (then **Start Over**), or **Discard**. If `unknown` (no approval card): **Open Build…** -> **Start Over** or **Discard**. |
 | Decision Inbox approval expired (24h TTL) | *"Build approval expired. Your checked release is still waiting."* | **Open Build…** -> **Ask Again** (or **Discard**) |
 | Locked (`factory-locked`), busy (`factory-busy`), or damaged (`factory-unreadable`) build safe | *"Your build safe is locked"* / *"Build store is busy"* / *"Build store is unreadable. Nothing was overwritten."* | **Retry** |
 | Unset `--factory-dir` / half-configured v5 / version mismatch (`expected 5`) / shipping app | Unset stays on Contract v4 (*"Building from a room isn't turned on here. Nothing was started."*). Half-configured or mismatch fails closed. Shipping app returns `unknown-operation`. | Fix Test defaults or click **Retry** |
@@ -400,7 +420,10 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    (`report-unverified`), edits outside `allowedPaths`, modified frozen tests
    (`tests-modified`), empty test suites (`zero-tests-ran`), call/time limit
    hits, and staging-size / low-disk failure all fail closed with their
-   distinct plain recovery messages and next actions.
+   distinct plain recovery messages and next actions. Verify Swift validates
+   returned `reqId` values against `/^req-[1-9][0-9]{0,4}$/` before enabling
+   **Start Build (S)** and offers fresh-draft recovery if numbering is
+   exhausted.
 6. **Shared folder holds, room chat, & Undo hygiene:** Verify room chat
    continues freely during a build (*"Messages here don't change the running
    build."*), a second Start refuses (`job-active`), conflicting Undo or
@@ -426,7 +449,12 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    `factory.export.finish` and then offer only the actions legal for the
    settled status (**Start Over** or **Discard** when settled to `unknown`
    with no approval card, or **Try Export Again**, **Decline (D)**, or
-   **Discard** only if settled back to `waiting-approval`).
+   **Discard** only if settled back to `waiting-approval`). Also verify the
+   post-rename recovery case where `renameatx_np` succeeds, the caller reports
+   `factory.export.finish` with `outcome: "failed"`, the helper verifies the
+   destination on disk and settles to `exported` (`ledgerOutcome: "done"`),
+   and Swift shows successful completion while suppressing recovery actions
+   and **Discard** (which is refused on `exported`).
 8. **Stop Build, SIGKILL, sleep, helper restart, & export crash recovery:**
    Test **Stop Build** (non-blocking kill -> `stopped`), `SIGKILL` mid-build
    (`unknown`), crash during `exporting` across all three destination states
