@@ -757,6 +757,7 @@ public final class DeskDecisionInboxModel {
     private var refreshGeneration = 0
     private var inspectGeneration = 0
     private var keysLoadGeneration = 0
+    private var historyLoadGeneration = 0
 
     public init(provider: DeskDecisionInboxProviding) {
         self.provider = provider
@@ -979,22 +980,8 @@ public final class DeskDecisionInboxModel {
             }
         }
 
-        let historyResult = await provider.decisionsHistory()
-        guard gen == refreshGeneration else { return }
-        switch historyResult {
-        case .success(let hist):
-            historyStatus = hist.status
-            historyEntries = hist.entries
-            historyTruncated = hist.truncated
-        case .failure(let error):
-            if isHardBlockingError(error) {
-                blockingError = error
-                return
-            }
-            if error == .couldNotAnswer {
-                applyBlockingOrNoticeError(error)
-            }
-        }
+        let historyOutcome = await reloadHistory(expectedRefreshGeneration: gen, reportCouldNotAnswer: true)
+        guard gen == refreshGeneration, historyOutcome != .hardBlocked else { return }
 
         let snapshotsResult = await provider.listSnapshots(afterCursor: nil)
         guard gen == refreshGeneration else { return }
@@ -1028,6 +1015,51 @@ public final class DeskDecisionInboxModel {
             }
         case .failure(let error):
             applyBlockingOrNoticeError(error)
+        }
+    }
+
+    private enum HistoryReloadOutcome {
+        case updated
+        case superseded
+        case hardBlocked
+    }
+
+    /// Reloads the Decision History ledger on demand (e.g. when switching to the History tab).
+    public func refreshHistory() async {
+        guard !writesDisabledByError, !isRefreshing, !isMutating, !Task.isCancelled else { return }
+        let gen = refreshGeneration
+        let outcome = await reloadHistory(expectedRefreshGeneration: gen, reportCouldNotAnswer: false)
+        if gen == refreshGeneration && (outcome == .updated || outcome == .hardBlocked) {
+            onChange?()
+        }
+    }
+
+    @discardableResult
+    private func reloadHistory(expectedRefreshGeneration gen: Int, reportCouldNotAnswer: Bool) async -> HistoryReloadOutcome {
+        guard !Task.isCancelled else { return .superseded }
+        historyLoadGeneration += 1
+        let hGen = historyLoadGeneration
+        let historyResult = await provider.decisionsHistory()
+        guard !Task.isCancelled, gen == refreshGeneration, hGen == historyLoadGeneration else { return .superseded }
+        switch historyResult {
+        case .success(let hist):
+            historyStatus = hist.status
+            historyEntries = hist.entries
+            historyTruncated = hist.truncated
+            if hist.status == .unreadable {
+                blockingError = .decisionsUnreadable
+                return .hardBlocked
+            }
+            return .updated
+        case .failure(let error):
+            if isHardBlockingError(error) {
+                blockingError = error
+                return .hardBlocked
+            }
+            if reportCouldNotAnswer && error == .couldNotAnswer {
+                applyBlockingOrNoticeError(error)
+            }
+            return .updated
         }
     }
 
@@ -1118,6 +1150,7 @@ public final class DeskDecisionInboxModel {
         guard !writesDisabledByError, !isMutating, decisionsStatus != .unreadable else { return }
         guard let index = pendingCards.firstIndex(where: { $0.decisionId == decisionId }) else { return }
 
+        let gen = refreshGeneration
         isMutating = true
         statusBanner = nil
         onChange?()
@@ -1128,6 +1161,7 @@ public final class DeskDecisionInboxModel {
         }
 
         let result = await provider.decide(decisionId: decisionId, action: action)
+        guard gen == refreshGeneration else { return }
         switch result {
         case .success(let outcome):
             switch action {
@@ -1151,6 +1185,9 @@ public final class DeskDecisionInboxModel {
                     selectedDecisionId = pendingCards[nextIdx].decisionId
                     resetFocusedChoiceForCurrentCard()
                 }
+            }
+            if !Task.isCancelled {
+                _ = await reloadHistory(expectedRefreshGeneration: gen, reportCouldNotAnswer: false)
             }
         case .failure(let error):
             applyBlockingOrNoticeError(error)
