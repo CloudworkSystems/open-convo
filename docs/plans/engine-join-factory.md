@@ -216,7 +216,13 @@ compatibility with existing stores, internal Keychain service names keep
      `renameatx_np(..., RENAME_EXCL)`, re-hashes the published destination
      against `manifestDigest`, and calls `factory.export.finish`, where the
      helper re-verifies the destination on disk under the store lock before
-     recording `exported`.
+     recording `exported`. If `export-files` pagination, `tempPath`
+     verification, `renameatx_np`, or post-rename verification fails after
+     `factory.export.begin` succeeds (`status === "exporting"`), native Swift
+     MUST settle the open export via `factory.export.finish` (`"failed"` or
+     `"unknown"`) before offering recovery actions, and then present only
+     actions legal for the settled status (`waiting-approval` with a fresh
+     pending card, or `unknown` with no approval card).
 - Single-attempt `FactoryPhaseSpendAuthorization` binds each phase attempt to
   `(jobId, phase, attempt, providerId, chargeableRoute, callCeiling)`, never
   reusing spend confirmation across phases.
@@ -298,11 +304,11 @@ Answers to the five questions in
 | Folder too big, staging copy failed, or disk full | *"Could not prepare a private copy of this folder (folder too large or disk space too low). Your project was not changed."* | Free space or narrow folder, edit Work Order and click **Start Build (S)**, or **Discard** |
 | Owner clicked **Stop Build** mid-run (`stopped`) | *"Build stopped. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
 | App crash, Mac sleep, force-quit, or engine disconnect mid-step (`unknown`) | *"Build was interrupted. We can't tell if the last step finished, and nothing was sent again automatically."* | **Open Build…** -> **Start Over** or **Discard** |
-| Work Order out of date (`revision-conflict`) | *"This Work Order changed elsewhere and has been refreshed. Review it before starting."* | Review and click **Start Build (S)** |
-| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | Move or rename existing folder and approve the new card (**Try Export Again**), or **Decline (D)** (then **Start Over**) or **Discard** |
-| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | **Open Build…** -> **Decline (D)** (then **Start Over**) or **Discard** |
-| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | **Open Build…** -> **Start Over** (if failed, or **Decline (D)** first if waiting for approval) or **Discard** |
-| Export interrupted or failed during copy/rename | *"The export didn't finish. Your project files were not changed."* | If waiting for approval: approve the new card (**Try Export Again**), **Decline (D)**, or **Discard**. If unknown: **Open Build…** -> **Start Over** or **Discard**. |
+| Work Order out of date (`revision-conflict`) | If refreshed as a draft: *"This Work Order changed elsewhere and has been refreshed. Review it before starting."* If refreshed as running or another status: *"This build changed elsewhere and has been refreshed to its current state."* | If still a startable draft: review and click **Start Build (S)** (or **Discard**). Otherwise show the refreshed build and only the actions permitted for its current status (for example **Open Build…** or **Stop Build** if already running). |
+| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | If refused before or during export begin (`waiting-approval` with a fresh card): move or rename existing folder and approve the new card (**Try Export Again**), or **Decline (D)** (then **Start Over**) or **Discard**. If destination appeared after staging during `exporting`: finish the export first, and when settled to `unknown` (no approval card), **Open Build…** -> **Start Over** or **Discard**. |
+| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | If `waiting-approval`: **Open Build…** -> **Decline (D)** (then **Start Over**) or **Discard**. If hit after export begin during `exporting` (for example during `export-files` pagination, where **Discard** is refused): finish the export first, then follow the settled status (**Start Over** or **Discard** if `unknown`, or **Decline (D)** or **Discard** if `waiting-approval`). |
+| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | If `failed`: **Open Build…** -> **Start Over** or **Discard**. If `waiting-approval`: **Decline (D)** (then **Start Over**) or **Discard**. If hit after export begin during `exporting`: finish the export first, then follow the settled status (**Start Over** or **Discard** if `unknown`, or **Decline (D)** or **Discard** if `waiting-approval`). |
+| Export interrupted or failed during copy/rename | *"The export didn't finish. Your project files were not changed."* | Settle the open export first (`factory.export.finish` or `factory.reconcile`), then follow the settled status. If `waiting-approval` (fresh card): approve the new card (**Try Export Again**), **Decline (D)** (then **Start Over**), or **Discard**. If `unknown` (no approval card): **Open Build…** -> **Start Over** or **Discard**. |
 | Decision Inbox approval expired (24h TTL) | *"Build approval expired. Your checked release is still waiting."* | **Open Build…** -> **Ask Again** (or **Discard**) |
 | Locked (`factory-locked`), busy (`factory-busy`), or damaged (`factory-unreadable`) build safe | *"Your build safe is locked"* / *"Build store is busy"* / *"Build store is unreadable. Nothing was overwritten."* | **Retry** |
 | Unset `--factory-dir` / half-configured v5 / version mismatch (`expected 5`) / shipping app | Unset stays on Contract v4 (*"Building from a room isn't turned on here. Nothing was started."*). Half-configured or mismatch fails closed. Shipping app returns `unknown-operation`. | Fix Test defaults or click **Retry** |
@@ -407,12 +413,20 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    symlinks, external hard links, traversal paths, or a destination appearing
    mid-export fail closed (`export-unsafe-file` / `export-destination-exists`
    / `export-candidate-changed`) with their distinct plain messages and
-   without modifying the live project. Verify export-time refusals
-   (`export-destination-exists`, `export-candidate-changed`,
-   `export-unsafe-file`) leave `waiting-approval` with valid recovery paths
-   (re-approve after clearing the destination, **Decline (D)** then **Start
-   Over**, or **Discard** while unapproved) without offering illegal direct
-   **Start Over**.
+   without modifying the live project. Verify refusals before or during
+   `factory.export.begin` (`export-destination-exists`,
+   `export-candidate-changed`, `export-unsafe-file`) leave `waiting-approval`
+   with valid recovery paths (re-approve after clearing the destination for
+   `export-destination-exists`, **Decline (D)** then **Start Over**, or
+   **Discard** while unapproved) without offering illegal direct **Start
+   Over**. Verify failures after `factory.export.begin` succeeds while
+   `status === "exporting"` (a destination appearing after staging before
+   rename, or staged files changing during `export-files` pagination where
+   **Discard** is refused until settled) first settle via
+   `factory.export.finish` and then offer only the actions legal for the
+   settled status (**Start Over** or **Discard** when settled to `unknown`
+   with no approval card, or **Try Export Again**, **Decline (D)**, or
+   **Discard** only if settled back to `waiting-approval`).
 8. **Stop Build, SIGKILL, sleep, helper restart, & export crash recovery:**
    Test **Stop Build** (non-blocking kill -> `stopped`), `SIGKILL` mid-build
    (`unknown`), crash during `exporting` across all three destination states
@@ -434,7 +448,11 @@ real `~/.tca/*` or `~/.dpi/*` writes):
 10. **Store failure modes, conflicts, window closability, & clean exit:**
     Locked (`factory-locked`), busy (`factory-busy`), and damaged
     (`factory-unreadable`) build stores fail closed without overwriting files;
-    stale revisions trigger `revision-conflict` refresh wording; every
+    stale revisions trigger `revision-conflict` refresh wording (offering
+    review and **Start Build (S)** when the refreshed job remains a startable
+    `draft`, and showing the current build with only its permitted actions,
+    never **Start Build (S)**, when the refreshed job has already moved to
+    `running` or another non-draft status); every
     affected Build, Work Order, and Rooms window stays closable with **Retry**
     available (and **Discard** available for builds in a discardable status, or
     after **Stop Build** for a running build) after any refusal. `Command-Q`
