@@ -93,6 +93,8 @@ public enum EngineHelperFenceDecisionKind: String, Equatable, Sendable, Decodabl
     case upload = "upload"
     case install = "install"
     case keyBrokerFirstUse = "key-broker-first-use"
+    case factoryStart = "factory-start"
+    case factoryExport = "factory-export"
 }
 
 public enum EngineHelperDecisionAction: String, Equatable, Sendable {

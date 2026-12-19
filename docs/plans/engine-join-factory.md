@@ -1,6 +1,6 @@
 # Engine Join, Slice 6: Builds From a Meeting Room (Work Order, Private Copy, Independent Check, and Export)
 
-Status: Draft (Dec 19, 2026): written after engine-side Phases A1 to A3 passed independent verification on CONVO-CORE main (4e826d0, fc98637, b81033b); awaiting review and owner approval before Phase B code pull requests start.
+Status: In progress (Dec 19, 2026): PR #386 merged at f6eeed8; Phase B PR 2a adds the cumulative Contract v5 Swift client, settings guards, and decision enum cases.
 
 Builder: an Antigravity building session from the owner's CONVO-CORE project
 (`cloudwork-agents[bot]` through `packages/push-gate`). Reviewers: Codex on
