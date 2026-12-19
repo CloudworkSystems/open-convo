@@ -174,8 +174,14 @@ Two things the trial showed that the checklist above did not say:
   supervisor and the helper. Both go when the app quits or is killed.
 
 One thing the owner met that is not part of this plan: on December 5 True
-Convo Test would not start while the real True Convo was running, and he had
-to force quit the real app in Activity Monitor first. On December 3 the two
-ran side by side. Not looked into here.
+Convo Test held him up while the real True Convo was running, and he force
+quit the real app in Activity Monitor to go on. Looked into afterwards
+(correction, December 5): this is the test copy's own warning, working as
+built. When the real app is running, True Convo Test shows "Quit True Convo
+before testing", because both apps answer the same dictation shortcut, and
+it waits for OK; it never quits or signals the real app itself
+(`watchForRealAppIfTestCopy` in `main.swift`). An earlier version of this
+note said the two ran side by side on December 3. That was not checked: the
+real app was most likely not running that day.
 
 — Claude, CONVO-CORE project, thread "Join slices 1 and 2"
