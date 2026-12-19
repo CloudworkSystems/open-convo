@@ -99,8 +99,8 @@ and what to change, and is never retried as it is.
 - **Text** (titles, descriptions, comments, replies): the last line names
   the agent and its thread or task; no `owner-accepts-findings`; no `@`
   mention of anyone but `@codex` and `@cursor`; nothing that looks like a
-  GitHub token, a private key or a 1Password sign-in; under 60,000
-  characters.
+  token, API key, private key, credentialed URL, authorization header, or
+  encoded secret (base64, hex, or URL-encoded); under 60,000 characters.
 - **Local review** (push requests): a record by a different agent than the
   builder, for the same commit, with the result `clean` or `findings
   answered`. The gate writes it into the pull request's description, above
