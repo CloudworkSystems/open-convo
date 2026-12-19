@@ -365,6 +365,13 @@ public struct EngineHelperFactorySettings: Equatable, Sendable {
         guard let groups = Self.expandedRequiredV5StoreGroups(specs) else {
             return .invalidPath
         }
+        let coordDirs = Self.coordinationDirsForOverlapCheck(home: home)
+        let candidatePaths = specs.map(\.path) + groups.flatMap { $0 }
+        for candidate in candidatePaths {
+            for coordDir in coordDirs where EngineHelperFenceSettings.pathsOverlap(candidate, coordDir) {
+                return .overlappingStores
+            }
+        }
         for i in 0..<groups.count {
             for j in (i + 1)..<groups.count {
                 for pathA in groups[i] {

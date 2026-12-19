@@ -976,6 +976,54 @@ struct EngineHelperFactoryContractTests {
         #expect(realCoordFactory.refusal(allowRealKeychain: false, home: home.path) == .overlappingStores)
         #expect(testCoordFactory.refusal(allowRealKeychain: false, home: home.path) == .overlappingStores)
 
+        // F4: Cumulative startup rejects earlier stores, companion files, and toolHome overlapping either coord dir.
+        for coordName in [".convo-core-factory-coord", ".convo-core-factory-coord-test"] {
+            let coordRoot = home.appendingPathComponent(coordName, isDirectory: true)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: coordRoot.appendingPathComponent("reservations.json").path,
+                memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: coordRoot.appendingPathComponent("active-job.lock").path,
+                memorySettings: stores.memory, fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook, memorySettings: stores.memory, fenceSettings: stores.fence,
+                roomsSettings: EngineHelperRoomsSettings(roomsDir: coordRoot.appendingPathComponent("rooms").path, keysMode: .testKeychain),
+                home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook,
+                memorySettings: EngineHelperMemorySettings(vaultDir: coordRoot.appendingPathComponent("vault").path, memoryDbPath: stores.memory.memoryDbPath, keysMode: .testKeychain),
+                fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook,
+                memorySettings: EngineHelperMemorySettings(vaultDir: stores.memory.vaultDir, memoryDbPath: coordRoot.appendingPathComponent("memory.db").path, keysMode: .testKeychain),
+                fenceSettings: stores.fence, roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook, memorySettings: stores.memory,
+                fenceSettings: EngineHelperFenceSettings(decisionsDir: coordRoot.appendingPathComponent("decisions").path, decisionsStorePath: stores.fence.decisionsStorePath, snapshotsDir: stores.fence.snapshotsDir, keysMode: .testKeychain, toolHome: stores.fence.toolHome),
+                roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook, memorySettings: stores.memory,
+                fenceSettings: EngineHelperFenceSettings(decisionsDir: stores.fence.decisionsDir, decisionsStorePath: coordRoot.appendingPathComponent("decisions.json").path, snapshotsDir: stores.fence.snapshotsDir, keysMode: .testKeychain, toolHome: stores.fence.toolHome),
+                roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook, memorySettings: stores.memory,
+                fenceSettings: EngineHelperFenceSettings(decisionsDir: stores.fence.decisionsDir, decisionsStorePath: stores.fence.decisionsStorePath, snapshotsDir: coordRoot.appendingPathComponent("snapshots").path, keysMode: .testKeychain, toolHome: stores.fence.toolHome),
+                roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+            #expect(stores.factory.validateCumulativeV5Startup(
+                logbookPath: stores.logbook, memorySettings: stores.memory,
+                fenceSettings: EngineHelperFenceSettings(decisionsDir: stores.fence.decisionsDir, decisionsStorePath: stores.fence.decisionsStorePath, snapshotsDir: stores.fence.snapshotsDir, keysMode: .testKeychain, toolHome: coordRoot.path),
+                roomsSettings: stores.rooms, home: home.path
+            ) == .overlappingStores)
+        }
+
         // Real keychain mode with allowRealKeychain: true selects non-test coordination dir.
         let nonTestFactory = EngineHelperFactorySettings(factoryDir: stores.factory.factoryDir, keysMode: .keychain)
         let nonTestProtected = try #require(nonTestFactory.requiredProtectedStorePaths(
