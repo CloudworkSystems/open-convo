@@ -55,10 +55,14 @@ Test** only (the real shipping app stays unchanged):
    progress without putting prompts, replies, file paths, or file contents
    into plaintext SQLite logs. Checked candidates freeze with a SHA-256
    digest and open in native **Decision Inbox**, where **Export Release (A)**
-   runs a two-stage export publishing `<project>/releases/<runId>/` atomically
-   with `renameatx_np(..., RENAME_EXCL)` and re-hashing the destination before
-   marking the job `exported`. **Decline (D)** asks confirmation once before
-   deleting the private copy and leaves the live project untouched.
+   triggers two-stage export: `engine-helper` (`factory.export.begin`) copies
+   and verifies the release into a same-volume temporary folder (`tempPath`),
+   then native Swift verifies that temp folder and manifest, publishes
+   `<project>/releases/<runId>/` atomically with
+   `renameatx_np(..., RENAME_EXCL)`, and re-hashes the destination before
+   `factory.export.finish` re-verifies on disk and marks the job `exported`.
+   **Decline (D)** asks confirmation once before deleting the private copy and
+   leaves the live project untouched.
 
 All owner-facing on-screen text stays strictly white-label: **Build**, **Work
 Order**, **A second agent checks it**, and **Your tests check it**. No
@@ -73,10 +77,10 @@ compatibility with existing stores, internal Keychain service names keep
 | --- | --- | --- |
 | **D1** | Cumulative `--contract 5` | Add `--contract 5 --factory-dir <factoryDir>` cumulatively over Contracts v1 to v4, keeping v1 (20), v2 (48), v3 (64 + 4 SBPL), and v4 (50) fixtures byte-identical. Reject `--factory-dir` on contracts 1 to 4 (including v1). Extend the `TCA_TEST_MODE=1` + `--keys keychain` immediate exit-code-2 guard to every contract `>= 2`. Protocol presence never encodes paid entitlements. |
 | **D2** | Two checking modes only | Support `build-review` (**A second agent checks it**, default: up to 3 review rounds with at most 2 revisions = max 6 build-job agent calls, one evidence-backed finding per `reqId`) and `build-test` (**Your tests check it**: registered offline non-shell runners `swift-test`, `node-test`, `pytest` only, no `npm-test` or `/bin/sh -c`, frozen baseline test files and configs, `testsRun >= 1`, up to 3 test runs with at most 2 fixes = max 3 build-job agent calls). Lead Work Order drafting sits outside build call caps. Enforce separate checking for consequential changes (`needsSeparateChecker`). |
-| **D3** | Private copy + two-stage atomic export | Build inside an isolated private staging copy (one active build at a time on this Mac). Never replace the live project folder. Independently compute the real filesystem diff, SHA-256 `manifestDigest`, `allowedPaths` enforcement, symlink/hard-link/special-file/traversal/alias checks, and frozen-test integrity. Export via `waiting-approval -> exporting -> exported` with `O_NOFOLLOW` descriptor copies, `renameatx_np(..., RENAME_EXCL)`, and destination re-hash matching `manifestDigest`. No git commits, pushes, merges, or deploys. |
+| **D3** | Private copy + two-stage atomic export | Build inside an isolated private staging copy (one active build at a time on this Mac). Never replace the live project folder. Independently compute the real filesystem diff, SHA-256 `manifestDigest`, `allowedPaths` enforcement, symlink/hard-link/special-file/traversal/alias checks, and frozen-test integrity. Export via `waiting-approval -> exporting -> exported`: the helper (`factory.export.begin`) copies verified files via `O_NOFOLLOW` into a same-volume temporary folder (`tempPath`), and native Swift verifies `tempPath` and the manifest, runs `renameatx_np(..., RENAME_EXCL)`, and re-hashes the destination before `factory.export.finish` re-verifies on disk. No git commits, pushes, merges, or deploys. |
 | **D4** | Native Work Order window + Start Over / Discard | Add **Build this…** and `"build this"` handling in Desk Rooms opening native `DeskFactoryWorkOrderWindowController` (`DeskWindowKit`) for drafting, editing, **Start Build (S)**, **Correct (E)**, **Not Now (N)**, **Start Over**, **Discard**, **Ask Again**, and **Try Export Again**. Route checked candidates to native **Decision Inbox** (**Export Release (A)**, **Decline (D)**, **Keep Pending (K)** default, Withdraw hidden, Export disabled until all diff pages load). No automatic resend and no mid-run step resume in V1. |
 | **D5** | Test/capability gating & white-label copy | Show Build controls only in True Convo Test when the helper advertises Contract v5 `factory` capability. The shipping app keeps Desk rooms disabled and returns `unknown-operation` for `factory.*`. Keep all on-screen copy white-label. |
-| **D6** | Slice 5 sign-off & Room Manager polish | Record Patrick's Dec 14 Slice 5 sign-off in [engine-join-rooms-owner-trial.md](engine-join-rooms-owner-trial.md) and [engine-join-rooms.md](engine-join-rooms.md) in PR 1. Fold 4 minor Room Manager and wording fixes into Slice 6 PR 3: (1) vertical hugging on `bannerBox`, (2) folder-overlap wording naming both folders, (3) removing internal slice names on screen (*"Building from a room isn't turned on here. Nothing was started."*), and (4) dynamic expected contract version wording. |
+| **D6** | Slice 5 sign-off & Room Manager polish | Record the owner's Dec 14 Slice 5 sign-off in [engine-join-rooms-owner-trial.md](engine-join-rooms-owner-trial.md) and [engine-join-rooms.md](engine-join-rooms.md) in PR 1. Fold 4 minor Room Manager and wording fixes into Slice 6 PR 3: (1) vertical hugging on `bannerBox`, (2) folder-overlap wording naming both folders, (3) removing internal slice names on screen (*"Building from a room isn't turned on here. Nothing was started."*), and (4) dynamic expected contract version wording. |
 
 ## Architecture & Security Boundaries
 
@@ -145,14 +149,20 @@ compatibility with existing stores, internal Keychain service names keep
 
 ### 5. Work Order Drafting, Small-Room Roles, & Keyboard Safety
 - `"build this"` on v5 parses plain task text and routes strictly to the room
-  lead alone, binding provenance to `{proposalId, roomId, roomRevision,
-  ownerMessageSeq, leadSeat, deliveryAttempt}` and falling back to the owner's
-  own text if the lead omits a task block.
+  lead alone, refusing with `rooms-busy` (zero log mutation) if an active turn
+  is already running so it never interrupts an active reply. Provenance binds
+  to `{proposalId, roomId, roomRevision, ownerMessageSeq, leadSeat,
+  deliveryAttempt}` and falls back to the owner's own text if the lead omits a
+  task block. When a room has no lead (`leadSeat: null`, `deliveryAttempt: 0`),
+  the owner writes the task manually in the Work Order window.
 - Work Orders require an outcome, project folder (empty draft allowed until
   chosen via `NSOpenPanel`), `allowedPaths`, `forbiddenPaths`, checkable
   *"How we'll know it worked"* proof lines (`req-1`, `req-2`, ...), builder,
   checking mode, checker/runner, limits, return room, and *"What leaves the
-  Mac"*.
+  Mac"*. Whenever the selected project folder is shown (especially when
+  pointing at another seat's private folder), the Work Order window names
+  every AI provider that will see its staged copy using `providersSeeingCopy`
+  returned by `factory.prepare`.
 - Direct editing bumps `jobRevision` and recomputes `workOrderDigest`.
   **Correct (E)** requires a note and uses 1 room turn. **Not Now (N)** keeps
   the draft as *"Work Order waiting"*. Shortcuts `S`, `E`, and `N` ignore text
@@ -181,11 +191,20 @@ compatibility with existing stores, internal Keychain service names keep
   `decisions.finish` (including withdraw) refuse factory kinds and cards with
   `rule-refused`.
 - Finish outcomes are strictly `"done" | "failed" | "unknown"`.
-- Two-stage export claims `factory-export` once (`factory.export.begin`),
-  copies through `O_NOFOLLOW` descriptors into a same-volume temp dir,
-  publishes `<project>/releases/<runId>/` atomically with
-  `renameatx_np(..., RENAME_EXCL)`, re-hashes the destination against
-  `manifestDigest`, and calls `factory.export.finish`.
+- Two-stage export splits responsibility cleanly so the release is copied once:
+  1. `engine-helper` (`factory.export.begin`) claims `factory-export` once,
+     acquires the exclusive project/destination reservation, copies verified
+     files via `O_NOFOLLOW` into a same-volume temporary folder (`tempPath`),
+     verifies the staged copy against `manifestDigest`, and records the temp
+     folder identity before returning `tempPath`, `destinationPath`, and
+     paged `files`.
+  2. Native Swift (`FactoryJobCoordinator`) verifies the returned `tempPath`
+     and manifest (without copying again), publishes
+     `<project>/releases/<runId>/` atomically with
+     `renameatx_np(..., RENAME_EXCL)`, re-hashes the published destination
+     against `manifestDigest`, and calls `factory.export.finish`, where the
+     helper re-verifies the destination on disk under the store lock before
+     recording `exported`.
 - Single-attempt `FactoryPhaseSpendAuthorization` binds each phase attempt to
   `(jobId, phase, attempt, providerId, chargeableRoute, callCeiling)`, never
   reusing spend confirmation across phases.
@@ -196,7 +215,11 @@ compatibility with existing stores, internal Keychain service names keep
   (partial or mismatched).
 - Desk WebView admits only `factory.list`, metadata-only `factory.get`,
   `factory.stop`, and `factory.workOrderOpen` (plus v5 `"build this"` via
-  `rooms.say`), and only in True Convo Test.
+  `rooms.say`), and only in True Convo Test. Because `rooms.get` without
+  `surface: "native"` omits lead drafting work and proposal text while still
+  returning ordinary room/member folders and owner messages, `DeskHostWebKit`
+  MUST explicitly filter folder paths and sensitive fields before forwarding
+  room responses to Desk WebView.
 
 ## When It Goes Wrong
 
@@ -215,19 +238,23 @@ Answers to the five questions in
    live project is modified, and the next launch runs `factory.reconcile`:
    interrupted `sent` steps and orphaned starts become `unknown` (never
    auto-resent), and interrupted exports check `<project>/releases/<runId>/`
-   without auto-repeating the move. Owners choose **Start Over** (fresh
-   confirmation) or **Discard** (confirmed before cleanup).
-3. **Empty or first run.** Before any build exists, `factory.list` returns
-   empty with zero files or keys created on disk. A folderless room can still
-   draft a Work Order with **Start Build** disabled until a folder is chosen
-   via `NSOpenPanel`. If no supported offline test runner matches the folder,
-   **Your tests check it** is disabled with a plain explanation.
+   (matching digest -> `exported`, absent -> `waiting-approval`, partial or
+   mismatched -> `unknown`) without auto-repeating the move. Owners choose
+   **Start Over** (fresh confirmation) or **Discard** (confirmed before
+   cleanup).
+3. **Empty or first run.** Before any build exists, `hello`, `factory.list`,
+   and `factory.reconcile` open with `createIfMissing: false` and create zero
+   files, directories, or keys on disk. A folderless room can still draft a
+   Work Order with **Start Build** disabled until a folder is chosen via
+   `NSOpenPanel`. A no-lead room opens manual task entry. If no supported
+   offline test runner matches the folder, **Your tests check it** is disabled
+   with a plain explanation.
 4. **Denied or stuck.** Denied provider host or metered-spend approval pauses
-   before the next step without sending it (noting earlier steps may have used
-   plan or credits). Locked (`factory-locked`), busy (`factory-busy`), or
-   damaged (`factory-unreadable`) stores fail closed without overwriting
-   files, and every Build, Work Order, and Rooms window stays closable with
-   **Retry** or **Discard** available.
+   before the next step without sending it (noting earlier steps may have
+   already sent work to the selected AI provider). Locked (`factory-locked`),
+   busy (`factory-busy`), or damaged (`factory-unreadable`) stores fail closed
+   without overwriting files, and every Build, Work Order, and Rooms window
+   stays closable with **Retry** or **Discard** available.
 5. **The error message.** Every refusal uses plain words saying what happened
    and what to do next, with no code words, stack traces, or private paths
    leaked into WebView or plaintext logs:
@@ -239,13 +266,24 @@ Answers to the five questions in
 | Unsupported test system for `build-test` | *"Your tests check it isn't available for this folder because no supported test runner was found."* | Pick **A second agent checks it** |
 | Another build is already running | *"Another build is running right now. Wait for it to finish or stop it first."* | **Open Build…** |
 | Folder is busy with an active build or export | *"This folder is busy with a build right now."* | Wait or **Stop Build** |
-| Provider host or metered spend approval pending | *"Build paused before the next step. That step was not sent. Earlier steps may have used your plan or credits."* | **Open Decision Inbox…** |
-| Provider host or metered spend approval denied | *"Build paused because approval was denied. That step was not sent. Earlier steps may have used your plan or credits."* | **Open Decision Inbox…** or **Discard** |
+| Provider host or metered spend approval pending | *"Build paused before the next step. That step was not sent. Earlier steps may have already sent work to the selected AI provider."* | **Open Decision Inbox…** |
+| Provider host or metered spend approval denied | *"Build paused because approval was denied. That step was not sent. Earlier steps may have already sent work to the selected AI provider."* | **Open Decision Inbox…** or **Discard** |
 | Provider signed out or out of quota | *"The AI provider for this step isn't signed in or hit its limit. Your project was not changed."* | Sign in or **Start Over** with another seat |
 | Builder modified frozen tests or runner config (`tests-modified`) | *"The build changed the tests that were meant to check it, so it stopped."* | **Open Build…** -> **Start Over** or **Discard** |
 | Test suite ran 0 tests (`zero-tests-ran`) | *"No tests ran, so nothing was checked."* | **Open Build…** -> **Start Over** with **A second agent checks it** |
 | Builder changed nothing, or edited outside allowed paths | *"The build made no valid changes inside the allowed paths. Your project was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
-| Tests failed after 2 fix attempts, checker blocked after 3 reviews, or `disputed` | Plain summary showing which proof lines failed or remain disputed; live project unchanged | **Open Build…** -> **Start Over** or **Discard** |
+| Tests failed after 2 fix attempts, checker blocked after 3 reviews, or `disputed` | *"Build did not pass checks. Your project folder was not changed."* | **Open Build…** -> inspect findings, **Start Over** or **Discard** |
+| Unreadable checker report (missing/invalid requirement evidence) | *"The checker's report could not be verified. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
+| Call or time limit reached | *"Build hit its step or time limit and stopped. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
+| Folder too big, staging copy failed, or disk full | *"Could not prepare a private copy of this folder (folder too large or disk space too low). Your project was not changed."* | Free space or narrow folder, **Start Over** |
+| Owner clicked **Stop Build** mid-run (`stopped`) | *"Build stopped. Your project folder was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
+| App crash, Mac sleep, force-quit, or engine disconnect mid-step (`unknown`) | *"Build was interrupted. We can't tell if the last step finished, and nothing was sent again automatically."* | **Open Build…** -> **Start Over** or **Discard** |
+| Work Order out of date (`revision-conflict`) | *"This Work Order changed elsewhere and has been refreshed. Review it before starting."* | Review and click **Start Build (S)** |
+| Export destination already exists (`export-destination-exists`) | *"Cannot export release because `releases/<runId>` already exists. Your project was not changed."* | Inspect folder, **Start Over** or **Discard** |
+| Reviewed candidate files changed before export (`export-candidate-changed`) | *"Cannot export release because the reviewed build files changed after checking."* | **Open Build…** -> **Start Over** or **Discard** |
+| Unsafe file found in candidate (`export-unsafe-file`) | *"Cannot export release because an unsafe file was found (`<path>`). Your project was not changed."* | **Open Build…** -> **Start Over** or **Discard** |
+| Export interrupted or failed during copy/rename | *"The export didn't finish. Your project files were not changed."* | **Open Build…** -> **Try Export Again** or **Discard** |
+| Decision Inbox approval expired (24h TTL) | *"Build approval expired. Your checked release is still waiting."* | **Open Build…** -> **Ask Again** |
 | Locked (`factory-locked`), busy (`factory-busy`), or damaged (`factory-unreadable`) build safe | *"Your build safe is locked"* / *"Build store is busy"* / *"Build store is unreadable. Nothing was overwritten."* | **Retry** |
 | Unset `--factory-dir` / half-configured v5 / version mismatch (`expected 5`) / shipping app | Unset stays on Contract v4 (*"Building from a room isn't turned on here. Nothing was started."*). Half-configured or mismatch fails closed. Shipping app returns `unknown-operation`. | Fix Test defaults or click **Retry** |
 
@@ -268,8 +306,9 @@ Answers to the five questions in
   `EngineJoinRoomsManager.swift`, `FencedAgentProcessLaunch`
   (`.registeredTestRunner`, `FactoryBuilderCLILanePolicy`, single-attempt
   `FactoryPhaseSpendAuthorization`, `fc-*` snapshot IDs),
-  `FactoryJobCoordinator`, gated `DeskHostWebKit` WebView projection, and
-  minimal `DeskSession.swift` / `main.swift` hook.
+  `FactoryJobCoordinator`, gated `DeskHostWebKit` WebView projection (including
+  room folder-path filtering), and minimal `DeskSession.swift` / `main.swift`
+  hook.
 - **PR 3 (zero `CODEOWNERS`, unclaimed files only):** Native
   `DeskFactoryWorkOrderWindowController`, Decision Inbox build export card
   (and `fc-*` Undo filter), `DeskEngineRuns` status mapping and **Open
@@ -289,53 +328,73 @@ staging root, invented project folder, local `127.0.0.1` mock provider
 servers, `--keys test-keychain` allowing only `*.test` Keychain services, zero
 real `~/.tca/*` or `~/.dpi/*` writes):
 
-1. **Backward compatibility & strict v5 startup:** All v1 (20), v2 (48), v3
-   (64 + 4 SBPL), and v4 (50) shared vectors pass unchanged. Unset
+1. **Backward compatibility, empty first run, & strict v5 startup:** All v1
+   (20), v2 (48), v3 (64 + 4 SBPL), and v4 (50) shared vectors pass unchanged.
+   On a fresh empty `--factory-dir`, `hello`, `factory.list`, and
+   `factory.reconcile` create zero files, directories, or keys on disk. Unset
    `--factory-dir` stays on Contract v4 (*"Building from a room isn't turned
-   on here. Nothing was started."*). Half-configured v5 and `--factory-dir` on
-   v1 to v4 refuse startup cleanly.
+   on here. Nothing was started."*). Half-configured v5, `--factory-dir` on v1
+   to v4, stuck helper timeout (`--test-stop-answering`, >5s), and contract
+   version mismatch (`expected 5`) fail closed while preserving drafts and
+   recovering via **Retry**.
 2. **Trust wall, generic-approval defense, & prompt injection:** Forged
    WebView `factory.start` / `factory.export.*` calls return
    `unknown-operation`. Generic `decisions.decide` / `claim` / `finish` /
    withdraw refuse factory decision IDs (`rule-refused`). Agent replies or
    quoted messages containing `"build this"` start no builds. WebView
-   `factory.get` returns metadata only. Real shipping app stays untouched.
-3. **Work Order flow, keyboard safety, & zero-leakage Runs:** Test `"build
-   this with a dark theme"`, **Build this…**, **Correct (E)** (note + 1 room
-   turn), **Not Now (N)** (reopening via **Open Build…**), typing `S`/`E`/`N`
-   inside text fields without firing buttons, and **Start Build (S)** (single
-   native confirmation, no duplicate start card). Confirm live updates in
-   Rooms and **Runs** (`Desk Build #<short4>`) with zero canary text in
-   `trace.db`, WAL, logs, staging cleanup, `--snapshots-dir`, or worker
-   `toolHome`.
-4. **OS Seatbelt isolation & single-attempt spend gates:** Builder writes only
-   inside private staging, checker runs `writable: false` over frozen staging,
-   `build-test` executes a registered offline runner on a disposable copy under
-   `network: "none"`, and denying provider/metered spend before the checker
-   step pauses cleanly without reusing the builder's spend authorization.
-5. **Code-enforced proof, small rooms, & frozen tests:** Test 1-seat, 2-seat,
-   and folderless rooms (picking a folder via `NSOpenPanel`). Verify
-   self-review, missing `reqId` findings, edits outside `allowedPaths`,
-   modified frozen tests (`tests-modified`), empty test suites
-   (`zero-tests-ran`), and call/time limits all fail closed with plain
-   messages.
+   `factory.get` returns metadata only, and `DeskHostWebKit` filters folder
+   paths and restricted fields from `rooms.get` before forwarding to Desk.
+   Real shipping app stays untouched.
+3. **Work Order flow, provider disclosure, keyboard safety, & zero-leakage
+   Runs:** Test `"build this with a dark theme"`, **Build this…**, **Correct
+   (E)** (note + 1 room turn), **Not Now (N)** (reopening via **Open Build…**),
+   manual drafting in a no-lead room (`leadSeat: null`), `providersSeeingCopy`
+   disclosure naming every AI provider that will see another seat's private
+   folder copy, typing `S`/`E`/`N` inside text fields without firing buttons,
+   and **Start Build (S)** (single native confirmation, no duplicate start
+   card). Confirm live updates in Rooms and **Runs** (`Desk Build #<short4>`)
+   with zero canary text in `trace.db`, WAL, logs, staging cleanup,
+   `--snapshots-dir`, or worker `toolHome`.
+4. **OS Seatbelt isolation, unreachable providers, & single-attempt spend
+   gates:** Builder writes only inside private staging, checker runs
+   `writable: false` over frozen staging, and `build-test` executes a
+   registered offline runner on a disposable copy under `network: "none"`.
+   Verify an unreachable or signed-out provider preserves the draft and shows
+   the plain sign-in / **Start Over** recovery message. Verify denying
+   provider or metered-spend approval before the checker step pauses cleanly
+   without reusing the builder's spend authorization, shows the white-label
+   earlier-usage warning, keeps the window closable, and allows **Open
+   Decision Inbox…**, **Discard**, or retrying later.
+5. **Code-enforced proof, small rooms, unsupported runner, & frozen tests:**
+   Test 1-seat, 2-seat, and folderless rooms (picking a folder via
+   `NSOpenPanel`). Verify **Your tests check it** is disabled with the plain
+   explanation when no supported runner matches the folder. Verify
+   self-review, missing `reqId` findings, unreadable checker reports
+   (`report-unverified`), edits outside `allowedPaths`, modified frozen tests
+   (`tests-modified`), empty test suites (`zero-tests-ran`), call/time limit
+   hits, and staging-size / low-disk failure all fail closed with their
+   distinct plain recovery messages and next actions.
 6. **Shared folder holds, room chat, & Undo hygiene:** Verify room chat
    continues freely during a build (*"Messages here don't change the running
    build."*), a second Start refuses (`job-active`), conflicting Undo or
    folder operations block (`factory-busy`), and internal `fc-*` snapshots
    stay hidden from **Undo Jobs** and refuse direct Undo (`rule-refused`).
 7. **Diff, symlink, dependency, & export safety:** Verify offline dependency
-   folders work without exporting `node_modules`, while new/outside symlinks,
-   external hard links, traversal paths, or a destination appearing mid-export
-   fail closed (`export-unsafe-file` / `export-destination-exists` /
-   `export-candidate-changed`) without modifying the live project.
+   folders work without exporting `node_modules`, and verify
+   `factory.export.begin` stages `tempPath` once while Swift only verifies,
+   renames atomically, and re-hashes (no double copy). Verify new/outside
+   symlinks, external hard links, traversal paths, or a destination appearing
+   mid-export fail closed (`export-unsafe-file` / `export-destination-exists`
+   / `export-candidate-changed`) with their distinct plain messages and
+   without modifying the live project.
 8. **Stop Build, SIGKILL, sleep, helper restart, & export crash recovery:**
    Test **Stop Build** (non-blocking kill -> `stopped`), `SIGKILL` mid-build
-   (`unknown`), crash immediately before and immediately after `renameatx_np`
-   during `exporting` (reconciling to `waiting-approval` vs `exported` without
-   auto-repeating export), helper restart with a live worker, **Start Over**
-   (new confirmation), and **Discard** (confirmed first). Verify zero stray
-   processes and zero automatic resends.
+   (`unknown`), crash during `exporting` across all three destination states
+   in `factory.reconcile` (absent -> `waiting-approval` + **Try Export
+   Again**, matching digest -> `exported`, partial or mismatched -> `unknown`
+   without auto-repeating export), helper restart with a live worker, **Start
+   Over** (new confirmation), and **Discard** (confirmed first). Verify zero
+   stray processes and zero automatic resends.
 9. **Decision Inbox export card safety, Decline, & Expiry:** Verify build
    export cards default to **Keep Pending (K)**, disable **Export Release
    (A)** until all diff pages load, ignore held keys across cards, show proof
@@ -343,10 +402,13 @@ real `~/.tca/*` or `~/.dpi/*` writes):
    deletes staging while preserving live project edits, recover an expired 24h
    card via **Ask Again**, and export the exact verified manifest on **Export
    Release (A)**.
-10. **Store failure modes & clean exit:** Locked (`factory-locked`), busy
-    (`factory-busy`), and damaged (`factory-unreadable`) build stores fail
-    closed without overwriting files. `Command-Q` and Mac sleep exit with zero
-    active workers, proxies, or reusable claims.
+10. **Store failure modes, conflicts, window closability, & clean exit:**
+    Locked (`factory-locked`), busy (`factory-busy`), and damaged
+    (`factory-unreadable`) build stores fail closed without overwriting files;
+    stale revisions trigger `revision-conflict` refresh wording; every
+    affected Build, Work Order, and Rooms window stays closable with **Retry**
+    or **Discard** available after any refusal. `Command-Q` and Mac sleep exit
+    with zero active workers, proxies, or reusable claims.
 11. **Slice 5 Room Manager & wording polish:** Verify Room Manager `bannerBox`
     height stays compact, folder-overlap refusal names both folders, `"Slice
     5"` and `"Join Slice 6"` no longer appear on screen, and contract version

@@ -31,9 +31,10 @@ Nothing here connects the Mac app or Desk to the v5 helper yet. Pull requests
 ## The Process
 
 - The app starts the helper in Contract v5 mode as:
-  `node <helper path> --contract 5 --db <test logbook path> --vault <test vault dir> --memory-db <test memory db path> --decisions-dir <test ledger dir> --decisions-store <test store file> --snapshots-dir <test snapshots dir> --rooms-dir <test rooms dir> --factory-dir <test factory dir> --keys <memory|test-keychain|keychain>`
-  with every required flag explicit (and no unknown or duplicate flags), in its
-  own process group, under the unchanged macOS `NetworkBlockRule`
+  `node <helper path> --contract 5 --db <test logbook path> --vault <test vault dir> --memory-db <test memory db path> --decisions-dir <test ledger dir> --decisions-store <test store file> --snapshots-dir <test snapshots dir> --rooms-dir <test rooms dir> --factory-dir <test factory dir> --keys <memory|test-keychain|keychain> [--test-stop-answering]`
+  with every required flag explicit (and no unknown or duplicate flags;
+  `--test-stop-answering` is the optional proof flag and may be repeated), in
+  its own process group, under the unchanged macOS `NetworkBlockRule`
   (`sandbox-exec` with `(deny network*)`).
 - `--factory-dir` is **required** when `--contract 5` is passed and **rejected**
   (exit code `2`) on `--contract 1`, `2`, `3`, or `4` (including `--contract 1`,
@@ -70,12 +71,13 @@ Nothing here connects the Mac app or Desk to the v5 helper yet. Pull requests
   before any read or write. Missing or wrong 32-byte keys fail closed with
   `factory-locked`, and damaged or symlinked files fail closed with
   `factory-unreadable` without overwriting.
-- Multi-process coordination uses exclusive locks (`factory.lock`,
-  `active-job.lock`, and `coordination.lock` inside the shared coordination
-  folder `.convo-core-factory-coord` or `.convo-core-factory-coord-test`) with
-  live-PID verification (never age-evicting a live lock). Cross-process folder
-  holds live in `reservations.json` (active builds) and `external-holds.json`
-  (room changes, snapshots, Undo operations, and jobs with active snapshots):
+- Multi-process coordination uses three exclusive locks with live-PID
+  verification (never age-evicting a live lock): `factory.lock` sits inside
+  `--factory-dir`, while `active-job.lock` and `coordination.lock` sit inside
+  the shared coordination folder (`.convo-core-factory-coord` or
+  `.convo-core-factory-coord-test`). Cross-process folder holds live in
+  `reservations.json` (active builds) and `external-holds.json` (room
+  changes, snapshots, Undo operations, and jobs with active snapshots):
   - Both shared lists are capped at `1 MiB` (`MAX_COORDINATION_BYTES =
     1,048,576` bytes). Pre-write overflow refuses new holds with
     `factory-busy` and leaves the existing file untouched.
@@ -188,20 +190,22 @@ tests-modified zero-tests-ran export-destination-exists
 export-candidate-changed export-unsafe-file
 ```
 
-Store-internal codes `factory-symlink`, `factory-path-refused`,
-`factory-key-error`, and `job-exists` map into the wire reasons above.
+Store-internal codes map onto wire reasons as follows: `factory-symlink` and
+`factory-path-refused` map to `rule-refused`; `factory-key-error` maps to
+`factory-locked`; `job-exists` maps to `invalid-transition`; store-level
+`payload-too-large` maps to `invalid-payload`.
 
 ## Changes To Earlier Domains Under Contract v5
 
 | Operation / Domain | Contract v5 Change |
 | --- | --- |
-| `hello` | Reports `contractVersion: 5`, `operations` (all 67 names), and adds `factory` (`ready` \| `missing` \| `locked` \| `unreadable` \| `busy`) alongside `logbook`, `memoryVault`, `vaultRevision`, `decisions`, `snapshots`, and `rooms`. Writes nothing. |
+| `hello` | Returns `name`, `helperVersion`, `contractVersion: 5`, `operations` (all 67 names), `logbook`, `memoryVault`, `vaultRevision`, `decisions`, `snapshots`, `rooms`, and `factory` (`ready` \| `missing` \| `locked` \| `unreadable` \| `busy`). Writes nothing. |
 | `decisions.*` | Adds two internal kinds: `factory-start` (action kind `"setting"`, expiry `15 * 60 * 1000` ms, hidden from `decisions.inbox`) and `factory-export` (action kind `"publish"`, expiry `24 * 60 * 60 * 1000` ms, shown in `decisions.inbox`). Descriptions follow `[factory-start] <target>` / `[factory-export] <target>` in `parseAuthoritativeAction`. Generic `decisions.ask` refuses `fenceKind` of `factory-start` or `factory-export`, and generic `decisions.decide` (including `deferMode: "withdraw"`), `decisions.claim`, and `decisions.finish` refuse any factory card with `rule-refused`. |
-| `fence.*` | `--factory-dir` is added to `protectedDirs` and rejected as a `workDir` overlap. `fence.snapshots.undo` refuses any `/^fc-/i` job ID with `rule-refused`. `fence.snapshots.create`, `fence.snapshots.finish`, and `fence.snapshots.undo` participate in the shared folder-hold list (returning `factory-busy` or `factory-unreadable` on conflict or damage). `fence.snapshots.list` stays byte-identical to v3/v4. |
-| `rooms.say` | On v5 (`--contract 5` with `--factory-dir`), `"build this"` parses as plain task text (so phrases like `"build this with a dark theme"` never misparse a recipe word) and routes strictly to the room lead alone, ignoring other `@name` mentions. Contract v4 keeps `build-deferred-slice-6`. |
-| `rooms.delivery.record` | When completing a v5 lead draft turn (`status: "delivered"`), returns `proposal` (`{provenance: {proposalId, roomId, roomRevision, ownerMessageSeq, leadSeat, deliveryAttempt}, status, task, proof, drafter, lead, notice}`). |
-| `rooms.get` | Accepts optional `surface: "native" \| "webview"` on v5 and adds `buildProposals` for proposals whose owner message appears on the page. When `surface` is omitted or `"webview"`, each entry carries metadata only (`proposalId`, `roomId`, `roomRevision`, `ownerMessageSeq`, `leadSeat`, `deliveryAttempt`, `status`, `drafter`, `hasTask`, `proofCount`). Only `surface: "native"` adds `lead`, `notice`, `task`, and `proof`. |
-| `rooms.attach`, `rooms.member.add` | Participate in the shared folder-hold list under v5 (returning `factory-busy` or `factory-unreadable` on conflict or damage). |
+| `fence.*` | `--factory-dir` is added to `protectedDirs` and rejected as a `workDir` overlap. `fence.snapshots.undo` refuses any `/^fc-/i` job ID with `rule-refused`. `fence.snapshots.create` and `fence.snapshots.undo` run shared folder checks that can return `factory-busy`, `factory-locked`, or `factory-unreadable`. `fence.snapshots.finish` releases its snapshot hold best-effort (never failing the finish call on contention, and marking the token ended in-process only when the hold list is sound). `fence.snapshots.list` stays byte-identical to v3/v4. |
+| `rooms.say` | On v5 (`--contract 5` with `--factory-dir`), `"build this"` parses as plain task text (so phrases like `"build this with a dark theme"` never misparse a recipe word) and routes strictly to the room lead alone, ignoring other `@name` mentions. Refuses with `rooms-busy` (zero log mutation) when an active turn (`sent` or `retry-pending`) is running, never interrupting an active reply. Returns `proposal` (`WorkOrderProposal`) directly alongside `roomRevision`, `message`, `unavailable`, `unrouted`, `nextDeliveryPlan`, and `halted`. When the room has no lead, `unrouted` is `true`, `nextDeliveryPlan` is `null`, and `proposal.provenance` has `leadSeat: null` and `deliveryAttempt: 0` (`status: "ready"` using the owner's fallback text when provided, or `"needs-task"` for manual drafting). Proposal statuses are `"drafting"`, `"interrupted"`, `"superseded"`, `"lead-changed"`, `"ready"`, and `"needs-task"`. Contract v4 keeps `build-deferred-slice-6`. |
+| `rooms.delivery.record` | When `status === "delivered"` for a Work Order draft turn, `attempt` (positive safe integer matching the active attempt) is **required** (omitting it returns `invalid-payload`; a stale attempt returns `invalid-transition`). Returns `proposal` (`WorkOrderProposal`: `{provenance: {proposalId, roomId, roomRevision, ownerMessageSeq, leadSeat, deliveryAttempt}, status, task, proof, drafter, lead, notice}`). |
+| `rooms.get` | Accepts optional `surface: "native" \| "webview"` on v5. Omits lead drafting work (`isDraftWork`: the lead's draft reply and draft delivery events) from `events` and adds `buildProposals` for proposals whose owner message appears on the page. Without `surface: "native"`, each `buildProposals` entry carries metadata only (`proposalId`, `roomId`, `roomRevision`, `ownerMessageSeq`, `leadSeat`, `deliveryAttempt`, `status`, `drafter`, `hasTask`, `proofCount`); only `surface: "native"` adds `lead`, `notice`, `task`, and `proof`. Ordinary room metadata (`folder`, `members` with member folders) and ordinary owner messages (including the owner's original `"build this ..."` text, as in case 21) remain in the `rooms.get` reply, so the native host MUST filter folder paths and restricted message fields before handing data to a WebView. |
+| `rooms.attach`, `rooms.member.add` | Participate in the shared folder-hold list under v5, returning `factory-busy`, `factory-locked`, or `factory-unreadable` on conflict, missing/locked key, or damage. |
 
 ## Build Operations (`factory.*`)
 
@@ -217,40 +221,79 @@ are `running`, `stopping`, and `exporting`.
 
 One operation runs at a time (`inTurn`), and the helper never writes a ledger
 note (`tellLedger`) while a start, a `sent` step, an export, or another live
-process holds the build. Replies from mutating operations include
-`ledgerPending` (boolean) and the updated `jobRevision`.
+process holds the build.
+
+### Standard `FactoryTransition` Fields
+
+Operations returning a transition include: `jobId`, `status`, `jobRevision`,
+`failure` (`FactoryFailureCode | null`), `recorded` (boolean; `false` when an
+identical call already applied), `runsUpdated` (`boolean | null`; `null` when
+no logbook is connected, `false` when Runs lagged and catches up on the next
+change), `reservationReleased` (boolean), `cleanupPending` (boolean), and
+`coordinationPending` (boolean). Operations that settle ledger notes also
+include `ledgerPending` (boolean).
+
+### Operation Table
 
 | Operation | Surface | Payload | Fields added to an `ok` reply |
 | --- | --- | --- | --- |
 | `factory.list` | Native + WebView (read) | `{roomId?, cursor?, limit?}` (`limit`: `1..50`, default `20`; `cursor`: `<= 512` chars) | `jobs` (metadata-only summaries), `truncated` (boolean), `nextCursor` (string or `null`). Dynamically halves `limit` to stay within `1 MiB`. Opens with `createIfMissing: false`. |
-| `factory.get` | Native + WebView (read) | `{jobId, surface?, include?, afterCursor?, limit?}` (`surface`: `"native"` \| `"webview"`, default `"webview"`; `include`: `"diff"` \| `"export-files"`; `limit`: `1..200`, default `200`) | **WebView** (refuses `include`, `afterCursor`, `limit` with `invalid-payload`): `surface: "webview"`, `job` (`jobId`, `title`, `roomId`, `kind`, `status`, `jobRevision`, `phase`, `round`, `steps: {total, passed, failed}`, `changedFileCount`, `testsRun`, `testsPassed`, `failure`, `canOpenBuild`, `createdAt`, `updatedAt`). **Native default/diff**: `surface: "native"`, `job` (adds `workOrder`, `workOrderDigest`, `readyToStart`, `blockers`, `proposal`, `startedFrom`, `baseCommit`, `branch`, `stagingPath`, `agentCalls`, `phases`, `exportAttempt`, `participation` capped at last 200, `leftAlone` capped at 200, `approval` with `{kind, decisionId, jobId, digest, description, askedAt, expiresAt, state, isExpired}`, and `diff` with `{manifestDigest, changedFileCount, testFilesTouched (<= 200), testFilesTouchedCount, entries, nextCursor}`). **Native `include: "export-files"`** (only while `status === "exporting"` and candidate still matches `manifestDigest`): `surface: "native"`, `include: "export-files"`, `jobId`, `jobRevision`, `exportAttemptId`, `manifestDigest`, `tempPath`, `destinationPath`, `fileCount`, `files`, `filesTruncated`, `nextFileCursor`. Opens with `createIfMissing: false`. |
-| `factory.prepare` | Native AppKit only | **Draft / edit:** `{roomId, workOrder, jobId?, expectedRevision?, proposal?, drafter?, ownerAdopted?, seeders?}` (`jobId` and `expectedRevision` must be supplied together or both omitted; `workOrder` requires `outcome`, `allowedPaths`, `requirements`, optional `recipe`, `projectPath`, `forbiddenPaths`, `builder`, `checker`, `runnerId`, `limits`, `needsSeparateChecker`). **Start Over:** `{startOverFrom, expectedRevision}`. | Creates or updates a `draft` (or creates a new `draft` carrying participation history on `startOverFrom`), validates proof lines, role separation (`proof-not-done`), and runner allowlist (`runner-unsupported`), computes `workOrderDigest`, and returns draft summary/position fields (`jobId`, `jobRevision`, `workOrderDigest`, `readyToStart`, `blockers`, etc.). Initializes `--factory-dir` only when empty. |
-| `factory.start` | Native AppKit only | `{jobId, expectedRevision, workOrderDigest, stagingRoot}` | Enforces single-job exclusivity (`job-active`), acquires shared project reservation, freezes test digests for `build-test`, atomically records/confirms/claims `factory-start` in `approval-ledger`, writes Runs start metadata, and returns transition fields plus `decisionId`, `ledgerPending`, and `plan` (with `planRevision`). |
-| `factory.next` | Native coordinator only | `{jobId, expectedRevision}` | Brings pending ledger notes up to date first (`ready`). Returns `{kind, jobId, jobRevision, ...}`: either `{kind: "phase", plan}` (measuring projected claim size against `1 MiB` before offering), `{kind: "waiting", phase, attempt}`, or `{kind: "ended", ...transition, ledgerPending, approval}`. |
-| `factory.phase.claim` | Native coordinator only | **Claim step:** `{jobId, expectedRevision, phase, attempt, planRevision, coordinatorPid}`. **Register workers:** add `workerPids` (1 to 100 positive PIDs) while step is `sent` and owned by `coordinatorPid`. | On claim: reserves call budget, marks step `sent` atomically, verifies reply fits within `1 MiB`, and returns `{jobId, jobRevision, recorded, workersRegistered: false, authorization, plan}` (`recorded: true` only for the winning launch; `plan.test` always includes `runnerId`, `args`, `env`, `testFiles`). On `workerPids`: registers active worker PIDs and returns `{jobId, jobRevision, recorded: false, workersRegistered: true, authorization: null, plan: null}`. |
-| `factory.phase.record` | Native coordinator only | `{jobId, expectedRevision, phase, attempt, status: "pass" \| "fail" \| "unknown", failureCode?, findings?, disputes?, testsRun?, testsPassed?, summary?}` | Verifies real diff, `allowedPaths`, frozen-test integrity (`tests-modified`), non-zero test count (`zero-tests-ran`), and per-`reqId` checker evidence; writes Runs metadata; files a 24h `factory-export` card on final pass. Identical duplicate reports are idempotent; conflicting reports refuse with `invalid-transition`. Returns transition fields, `ledgerPending`, and `approval`. |
-| `factory.stop` | Native + WebView (stop) | `{jobId, expectedRevision}` | Marks active job `stopped`, writes Runs metadata, settles ledger notes, and returns transition fields plus `ledgerPending` (coordinator terminates active worker/test process groups immediately without blocking on helper stdin/stdout). Idempotent on an already-stopped job. |
-| `factory.reconcile` | Native coordinator only | `{}` | Opens with `createIfMissing: false`. Retires closed authorizations, settles dead-PID `sent` phases, orphaned `factory-start` claims, and interrupted `exporting` jobs without touching live other-process leases, and closes stale open factory cards. Returns `{factory, reconciled, activeJobs, problems, ledgerPending, isLedgerReadable, truncated}` trimmed to fit within `1 MiB`. Never auto-resends or auto-exports. |
-| `factory.approval.reissue` | Native AppKit only | `{jobId, expectedRevision, decisionId, manifestDigest}` | Refuses open cards (`invalid-transition`). For an expired `waiting-approval` card with unchanged `manifestDigest`, files one fresh 24h `factory-export` card and returns transition fields, `ledgerPending`, and `approval`. |
-| `factory.export.decide` | Native AppKit only | `{jobId, expectedRevision, decisionId, manifestDigest, action: "approve" \| "decline", diffReviewed?}` | Refuses `approve` when `diffReviewed` is not `true` (`rule-refused`) or when `manifestDigest` mismatches (`export-candidate-changed`). On `approve`, records owner approval on the ledger card; on `decline`, transitions to `declined` and returns `ledgerPending`. |
-| `factory.export.begin` | Native coordinator only | `{jobId, expectedRevision, decisionId}` | Requires an approved `factory-export` card (`rule-refused` otherwise). Claims the card once (`claimId`), acquires exclusive project/destination reservation, transitions `waiting-approval -> exporting` with `exportAttemptId`, checks destination absence (`export-destination-exists`) and symlink/safety rules (`export-unsafe-file`), re-verifies candidate digest (`export-candidate-changed`), and returns transition fields, `ledgerPending: false`, `exportAttemptId`, `claimId`, `manifestDigest`, `tempPath`, `destinationPath`, `fileCount`, `files`, `filesTruncated`, and `nextFileCursor`. |
-| `factory.export.finish` | Native coordinator only | `{jobId, expectedRevision, exportAttemptId, claimId, outcome: "done" \| "failed" \| "unknown", destinationManifestDigest?}` | Refuses `outcome: "done"` without `destinationManifestDigest` (`invalid-payload`). Marks `exported` only when destination digest matches `manifestDigest`, finishes the ledger claim (`"done" | "failed" | "unknown"`), releases the reservation, updates Runs metadata, and returns transition fields, `ledgerPending`, `ledgerOutcome`, and `approval`. |
-| `factory.discard` | Native AppKit only | `{jobId, expectedRevision}` | Disposes `draft`, `failed`, `stopped`, `unknown`, `disputed`, or `declined` jobs (refusing `exported` with `invalid-transition`), closes any open ledger card, updates Runs metadata to `discarded`, and returns transition fields plus `ledgerPending`. |
+| `factory.get` | Native + WebView (read) | `{jobId, surface?, include?, afterCursor?, limit?}` (`surface`: `"native"` \| `"webview"`, default `"webview"`; `include`: `"diff"` \| `"export-files"`; `afterCursor`: `<= 512` chars; `limit`: `1..200`, default `200`) | **WebView** (refuses `include`, `afterCursor`, `limit` with `invalid-payload`): `surface: "webview"`, `job` (`jobId`, `title`, `roomId`, `kind`, `status`, `jobRevision`, `phase`, `round`, `steps: {total, passed, failed}`, `changedFileCount`, `testsRun`, `testsPassed`, `failure`, `canOpenBuild`, `createdAt`, `updatedAt`). **Native default/diff**: `surface: "native"`, `job` (adds `workOrder`, `workOrderDigest`, `readyToStart`, `blockers`, `proposal`, `startedFrom`, `baseCommit`, `branch`, `stagingPath`, `agentCalls`, `phases`, `exportAttempt`, `participation` capped at last 200, `leftAlone` capped at 200, `approval` with `{kind, decisionId, jobId, digest, description, askedAt, expiresAt, state, isExpired}`, and `diff` with `{manifestDigest, changedFileCount, testFilesTouched (<= 200), testFilesTouchedCount, entries, nextCursor}`). **Native `include: "export-files"`** (only while `status === "exporting"` and candidate still matches `manifestDigest`): `surface: "native"`, `include: "export-files"`, `jobId`, `jobRevision`, `exportAttemptId`, `manifestDigest`, `tempPath`, `destinationPath`, `fileCount`, `files`, `filesTruncated`, `nextFileCursor`. Opens with `createIfMissing: false`. |
+| `factory.prepare` | Native AppKit only | **Draft / edit:** `{roomId, workOrder, jobId?, expectedRevision?, proposal?, drafter?, ownerAdopted?, seeders?}` (`jobId` and `expectedRevision` must be supplied together or both omitted). **Start Over:** `{startOverFrom, expectedRevision}` (allowed only when the prior job is `failed`, `stopped`, `unknown`, `disputed`, or `declined`; duplicate click returns the existing draft with `recorded: false`). | Complete `FactoryDraftResult` (**no `ledgerPending`**): `{jobId, title, status: "draft", jobRevision, workOrder, workOrderDigest, readyToStart, blockers: [{code, message}], providersSeeingCopy: string[], recorded}`. Validates Work Order limits below, proof lines, role separation (`proof-not-done`), and runner allowlist (`runner-unsupported`). Initializes `--factory-dir` only when empty. |
+| `factory.start` | Native AppKit only | `{jobId, expectedRevision, workOrderDigest, stagingRoot}` | Enforces single-job exclusivity (`job-active`), acquires shared project reservation, freezes test digests for `build-test`, atomically records/confirms/claims `factory-start` in `approval-ledger`, writes Runs start metadata, and returns `FactoryTransition` fields plus `ledgerPending`, `decisionId`, and `plan` (with `planRevision`). |
+| `factory.next` | Native coordinator only | `{jobId, expectedRevision}` | Brings pending ledger notes up to date first (`ready`). Returns `{kind: "phase", jobId, jobRevision, plan}` (checking projected claim size against `1 MiB` before offering), `{kind: "in-progress", jobId, jobRevision, phase, attempt}`, or `{kind: "ended", ...FactoryTransition, ledgerPending, approval}`. Agent plans have `test: null`; test runner plans have `seat: null`, `prompt: null`, `spend: null`, and `test: {runnerId, args, env, testFiles}`. |
+| `factory.phase.claim` | Native coordinator only | **Claim step:** `{jobId, expectedRevision, phase, attempt, planRevision, coordinatorPid}`. **Register workers:** add `workerPids` (1 to 100 positive PIDs) while step is `sent` and owned by `coordinatorPid`. | **No `ledgerPending`.** Winning claim: `{jobId, jobRevision, recorded: true, workersRegistered: false, authorization, plan}` (`plan.test` is `null` on agent plans). Duplicate claim: `{jobId, jobRevision, recorded: false, workersRegistered: false, authorization: null, plan: null}`. Worker PID registration: `{jobId, jobRevision, recorded: false, workersRegistered: true, authorization: null, plan: null}`. |
+| `factory.phase.record` | Native coordinator only | `{jobId, expectedRevision, phase, attempt, status: "pass" \| "fail" \| "unknown", failureCode?, findings?, disputes?, testsRun?, testsPassed?, summary?}` (`findings` only on `review_*`, `disputes` only on `fix_*`/`revise_*`, `testsRun`/`testsPassed` only on `test_*`, `failureCode` only when `status === "fail"` and one of `"provider-unavailable" \| "budget-exceeded" \| "step-failed"`) | Verifies real diff, `allowedPaths`, frozen-test integrity, non-zero test count, and per-`reqId` checker evidence; writes Runs metadata; files a 24h `factory-export` card on final pass. A valid report that ends the build in failure (for example `zero-tests-ran` in case 96 or `tests-modified` in case 100) returns `outcome: "ok"` with `status: "failed"` and `failure` set, distinct from `outcome: "refused"` (bad shape, stale revision, or conflicting duplicate report). Identical duplicate reports return `recorded: false`. Returns `FactoryTransition` fields plus `ledgerPending` and `approval`. |
+| `factory.stop` | Native + WebView (stop) | `{jobId, expectedRevision}` | Legal only for `running` and `stopping` jobs (cannot stop `exporting`, `draft`, or `waiting-approval`). Duplicate stop is idempotent (`recorded: false`) when already `stopped` at `expectedRevision === jobRevision` or `jobRevision - 1`. Marks job `stopped`, writes Runs metadata, settles ledger notes, and returns `FactoryTransition` fields plus `ledgerPending` (coordinator kills active process groups without blocking on helper stdio). |
+| `factory.reconcile` | Native coordinator only | `{}` | Opens with `createIfMissing: false`. Retires closed authorizations, settles dead-PID `sent` phases, orphaned `factory-start` claims, and interrupted `exporting` jobs without touching live other-process leases, and closes stale open factory cards. Returns `{factory, reconciled, activeJobs, problems, ledgerPending, isLedgerReadable, truncated}` (**no top-level `jobRevision`**; `ledgerPending` is an array of job IDs). Trimmed to fit within `1 MiB`. Never auto-resends or auto-exports. |
+| `factory.approval.reissue` | Native AppKit only | `{jobId, expectedRevision, decisionId, manifestDigest}` | Refuses open cards (`invalid-transition`). For an expired `waiting-approval` card with unchanged `manifestDigest`, files one fresh 24h `factory-export` card and returns `FactoryTransition` fields plus `ledgerPending` and `approval`. |
+| `factory.export.decide` | Native AppKit only | `{jobId, expectedRevision, decisionId, manifestDigest, action: "approve" \| "decline", diffReviewed?}` | Refuses `approve` when `diffReviewed` is not `true` (`rule-refused`) or when `manifestDigest` mismatches (`export-candidate-changed`). On `approve`, records owner approval on the ledger card; on `decline`, transitions to `declined`. Returns `FactoryTransition` fields plus `ledgerPending`. |
+| `factory.export.begin` | Native coordinator only | `{jobId, expectedRevision, decisionId}` | Outside `waiting-approval` returns `invalid-transition`; inside `waiting-approval` without a matching approved card returns `rule-refused`. Claims the card once (`claimId`), acquires exclusive project/destination reservation, transitions `waiting-approval -> exporting` with `exportAttemptId`, and **the helper itself** (`verifyAndStageRelease`) checks destination absence (`export-destination-exists`), safety (`export-unsafe-file`), and digest (`export-candidate-changed`), creates the same-volume temporary release directory (`tempPath`), copies verified files via `O_NOFOLLOW`, verifies the staged copy against `manifestDigest`, and records the temp folder identity. Returns `FactoryTransition` fields plus `ledgerPending: false`, `exportAttemptId`, `claimId`, `manifestDigest`, `tempPath`, `destinationPath`, `fileCount`, `files`, `filesTruncated`, and `nextFileCursor`. Native Swift does NOT copy again: Swift verifies `tempPath` and the manifest, performs the exclusive `renameatx_np(..., RENAME_EXCL)`, verifies the destination against `manifestDigest`, and calls `factory.export.finish`. |
+| `factory.export.finish` | Native coordinator only | `{jobId, expectedRevision, exportAttemptId, claimId, outcome: "done" \| "failed" \| "unknown", destinationManifestDigest?}` | Refuses `outcome: "done"` without `destinationManifestDigest` (`invalid-payload`). Re-verifies the published destination on disk under the store lock and marks `exported` only when destination digest matches `manifestDigest`, finishes the ledger claim (`"done" \| "failed" \| "unknown"`), releases the reservation, updates Runs metadata, and returns `FactoryTransition` fields plus `ledgerPending`, `ledgerOutcome`, and `approval`. |
+| `factory.discard` | Native AppKit only | `{jobId, expectedRevision}` | Legal for `draft`, `waiting-approval` (when no approved export claim is in use), `failed`, `stopped`, `unknown`, `disputed`, and `declined`. Refuses `running`, `stopping`, `exporting`, `exported`, and `discarded` (`invalid-transition`). Closes any open ledger card, updates Runs metadata to `discarded`, and returns `FactoryTransition` fields plus `ledgerPending`. |
 
 ## Limits
 
+### Wire Request-Parser Ceilings (`factory.ts`)
+
 - Request line: `64 KiB` (`65,536` UTF-8 bytes).
 - Reply line: `1 MiB` (`1,048,576` UTF-8 bytes, newline excluded).
-- `factory.list` `limit`: `1..50` (default `20`); `cursor`: `<= 512` chars.
-- `factory.get` diff / `export-files` `limit`: `1..200` (default `200`).
-- `participation`, `leftAlone`, `testFilesTouched`, and `disputes` arrays:
-  capped at `200` entries shown (counts always report totals).
-- `workOrder.outcome`, `summary`, and dispute `reason`: `<= 64 KiB` input
-  (`MAX_EVIDENCE_CHARS = 4_000`, `MAX_SUMMARY_CHARS = 8_000` enforced by the
-  planner).
-- `allowedPaths`, `forbiddenPaths`, `requirements`: up to `1,000` entries each
-  (`<= 4,096` chars each).
-- `workerPids`: `1..100` positive PIDs per call.
+- `factory.list`: `limit` `1..50` (default `20`), pagination via `cursor`
+  (`<= 512` chars) returning `nextCursor`.
+- `factory.get`: `limit` `1..200` (default `200`), diff and `export-files`
+  pagination via `afterCursor` (`<= 512` chars) returning `diff.nextCursor` or
+  `nextFileCursor`.
+- Raw input parser ceilings before Work Order normalization: `workOrder.outcome`,
+  `summary`, and dispute `reason` `<= 64 KiB`; `allowedPaths`,
+  `forbiddenPaths`, and `requirements` `<= 1,000` raw entries (`<= 4,096`
+  chars each); `workerPids` `1..100` positive PIDs.
+- Arrays shown in `factory.get`: `participation`, `leftAlone`,
+  `testFilesTouched`, and `disputes` capped at `200` entries (counts always
+  report totals).
+
+### Saved Work Order & Phase-Report Validation Limits (`work-order.ts`, `planner.ts`)
+
+- `outcome`: `<= 20,000` characters.
+- `requirements`: `1..50` single-line, non-vague, case-insensitively unique
+  statements, `<= 500` characters each. `reqId` matches `/^req-[1-9][0-9]{0,4}$/`
+  and is never reused for a different statement.
+- `allowedPaths`: `1..200` path rules, `<= 1,024` characters each.
+- `forbiddenPaths`: `0..200` path rules, `<= 1,024` characters each.
+- `limits`: `maxAgentCalls` ceiling `6` (`build-review`) or `3`
+  (`build-test`); `maxRounds` ceiling `3`; `maxMinutes` default `60`, maximum
+  `240`.
+- Checker `findings` (`review_*` phases only): `<= 200` objects with exact keys
+  `{reqId, met: boolean, evidence, disputed?: boolean}`, `reqId` matching
+  `/^req-[1-9][0-9]{0,4}$/`, `evidence <= 4,000` chars (`MAX_EVIDENCE_CHARS`).
+  Malformed arrays are stored as unverified rather than trusted.
+- Builder `disputes` (`fix_*` and `revise_*` phases only): `<= 200` objects
+  `{reqId, reason <= 4,000 chars}`.
+- `testsRun` / `testsPassed` (`test_*` phases only): non-negative safe
+  integers with `testsPassed <= testsRun`.
+- `summary`: trimmed to `8,000` characters (`MAX_SUMMARY_CHARS`).
+
+### Storage, Staging, & Coordination Limits
+
 - Staging bounds: `MAX_STAGING_BYTES = 512 MiB`, `MAX_STAGING_FILES = 25,000`,
   `MAX_STAGING_DEPTH = 32`, `MIN_FREE_RESERVE_BYTES = 256 MiB`, `MAX_LINK_HOPS
   = 40`.
@@ -272,8 +315,14 @@ process holds the build. Replies from mutating operations include
 - Project file contents (`INVENTED-V5-FILE-TEXT-MUST-NOT-APPEAR` in the shared
   fixture) in any reply.
 - Work Order prompts, task text, file paths, diffs, or checker findings on
-  `webview` projections (`surface !== "native"`), `factory.list`,
-  `factory.stop`, `rooms.get` without `surface: "native"`, or `trace.db`.
+  `factory.*` WebView projections (`surface !== "native"`), `factory.list`,
+  `factory.stop`, or `trace.db`.
+- On `rooms.get` without `surface: "native"`, lead drafting work (`isDraftWork`)
+  and draft proposal text (`task`, `proof`, `lead`, `notice`). Ordinary room
+  metadata (`folder`, `members` with member folders) and ordinary owner
+  messages (including the owner's `"build this ..."` message) remain in the
+  helper reply and MUST be filtered by the native Mac host before forwarding
+  to a WebView.
 - Raw Seatbelt SBPL strings, Node stack traces, or SQLite errors.
 - Anything from real `~/.tca/*`, real `~/.dpi/*`, or non-`*.test` Keychain
   items when running in True Convo Test.
@@ -281,9 +330,11 @@ process holds the build. Replies from mutating operations include
 ## The Shared Cases
 
 **[engine-helper-v5.json](engine-helper-v5.json)** holds **120 invented
-cases** run deterministically at fixed clock `2026-01-15T12:00:00.000Z` with
-`mustNotAppear: ["INVENTED-V5-FILE-TEXT-MUST-NOT-APPEAR"]` and
-`nativeOnly: ["INVENTED-V5-TASK-TEXT-NATIVE-ONLY"]`:
+cases** replayed deterministically with a clock advancing in 1-second ticks
+from `2026-01-15T12:00:00.000Z` (generated UUIDs, temporary folder paths,
+coordinator PIDs, and path-dependent digests use deterministic stand-in
+replacements), with `mustNotAppear: ["INVENTED-V5-FILE-TEXT-MUST-NOT-APPEAR"]`
+and `nativeOnly: ["INVENTED-V5-TASK-TEXT-NATIVE-ONLY"]`:
 
 - Envelope & version guards (cases 1 to 4): malformed JSON, `v: 4` on v5
   (`unsupported-version`), unknown envelope field, and unknown operation
@@ -296,35 +347,37 @@ cases** run deterministically at fixed clock `2026-01-15T12:00:00.000Z` with
   lead alone (ignoring a second seat mention), proposal delivery, `rooms.get`
   metadata-only vs `surface: "native"`, `factory.prepare` from proposal, and
   `factory.discard`.
-- Work Order validation, folderless draft, one-click start, & folder holds
-  (cases 25 to 38): unknown field, vague proof, self-check (`proof-not-done`),
-  unregistered runner `npm-test` (`runner-unsupported`), folderless draft +
-  refused start, owner edit, `hello` (`factory: "ready"`), stale revision,
-  `factory.start`, `decisions.status` (`used`), `decisions.inbox` (no second
-  start card), `fence.snapshots.create` / `rooms.attach` refused
-  (`factory-busy`), and `fence.snapshots.undo` on `fc-*` refused
-  (`rule-refused`).
+- Work Order validation, folderless draft, one-click start, folder holds, &
+  protected Undo (cases 25 to 39): unknown field, vague proof, self-check
+  (`proof-not-done`), unregistered runner `npm-test` (`runner-unsupported`),
+  folderless draft + refused start, owner edit, `hello` (`factory: "ready"`),
+  stale revision, `factory.start`, `decisions.status` (`used`),
+  `decisions.inbox` (no second start card), `fence.snapshots.create` /
+  `rooms.attach` refused (`factory-busy`), and case 39 refusing
+  `fence.snapshots.undo` on `fc-*` (`rule-refused`).
 - Full `build-review` cycle, pagination, & generic-approval bypass refusal
-  (cases 39 to 67): `factory.next`, single-winner `factory.phase.claim`,
+  (cases 40 to 67): `factory.next`, single-winner `factory.phase.claim`,
   builder pass + idempotent repeat + conflicting report refusal, fail review,
   revise, pass review filing export card, `decisions.inbox`, `factory.get`
   (`webview` vs `native`), `factory.list` cursor pagination, and all generic
   `decisions.decide` (`approve`/`deny`/`defer`/withdraw), `decisions.claim`,
   `decisions.finish`, and `decisions.ask` refusals (`rule-refused`).
-- Two-stage atomic export, `export-files` paging, & Runs metadata (cases 68 to
-  86): open-card reissue refusal, unapproved begin refusal, `diffReviewed:
-  false` refusal, mismatched digest (`export-candidate-changed`), approve,
-  `export-destination-exists` recovery + re-approval, `factory.export.begin`,
-  `include: "export-files"` paging + invalid cursor / webview / unknown
-  include refusals, `done` without digest refusal, `factory.export.finish`,
-  post-export `export-files` refusal, `runs.get` metadata outline, and
-  discarding an exported build refused.
+- Two-stage atomic export, `export-files` paging, Runs metadata, & exported
+  discard refusal (cases 68 to 87): open-card reissue refusal, unapproved
+  begin refusal, `diffReviewed: false` refusal, mismatched digest
+  (`export-candidate-changed`), approve, `export-destination-exists` recovery
+  + re-approval, `factory.export.begin` (case 76 copying the release into
+  `tempPath`), `include: "export-files"` paging + invalid cursor / webview /
+  unknown include refusals, `done` without digest refusal,
+  `factory.export.finish`, post-export `export-files` refusal, `runs.get`
+  metadata outline, and case 87 refusing to discard an exported build.
 - `build-test` guards, `Start Over`, `factory.stop`, `export-unsafe-file`,
-  decline, & shutdown (cases 87 to 120): `node-test` build, `job-active`
-  exclusivity, `zero-tests-ran`, `Start Over` + `tests-modified`,
-  `factory.stop` (twice) + `factory.discard`, final `build-review` with
-  outside symlink (`export-unsafe-file`), owner decline, `job-not-found`,
-  `factory.reconcile`, and `bye`.
+  decline, & shutdown (cases 88 to 120): `node-test` build, `job-active`
+  exclusivity, `zero-tests-ran` (case 96, `outcome: "ok"` with `status:
+  "failed"`), `Start Over` + `tests-modified` (case 100, `outcome: "ok"` with
+  `status: "failed"`), `factory.stop` (twice) + `factory.discard`, final
+  `build-review` with outside symlink (`export-unsafe-file`), owner decline,
+  `job-not-found`, `factory.reconcile`, and `bye`.
 
 - Pinned SHA-256 of [engine-helper-v5.json](engine-helper-v5.json):
   `3986f692ae6e6cae93a87a8d98d003fa9574fb3a9918f44f24ba3ef5d291d6d4`
