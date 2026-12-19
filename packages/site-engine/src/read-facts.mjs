@@ -12,10 +12,19 @@ async function readFacts(factsAbs) {
   } catch {
     throw new SiteEngineError("Facts file was not found.");
   }
-  const info = await lstat(real);
+  let info;
+  try {
+    info = await lstat(real);
+  } catch {
+    throw new SiteEngineError("Facts file could not be read.");
+  }
   if (!info.isFile()) throw new SiteEngineError("Facts file is not a file.");
   if (info.size > MAX_FACTS_BYTES) throw new SiteEngineError("Facts file is too large.");
-  return (await readFile(real)).toString("utf8");
+  try {
+    return (await readFile(real)).toString("utf8");
+  } catch {
+    throw new SiteEngineError("Facts file could not be read.");
+  }
 }
 
 // Size limit, file checks, and JSON parsing shared by the build and the diff.

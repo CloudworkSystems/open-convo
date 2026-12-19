@@ -285,7 +285,7 @@ test("5. contrast enforcement checks surface and muted pairs (including facts.br
     }),
   );
 
-  // assertDesignContrast catches failing surface and muted pairs.
+  // assertDesignContrast catches failing muted-on-background, accent-on-surface, and muted-on-surface pairs.
   assert.throws(
     () =>
       assertDesignContrast({
@@ -297,6 +297,30 @@ test("5. contrast enforcement checks surface and muted pairs (including facts.br
         border: "#555555",
       }),
     /Design colors fail WCAG AA contrast.*muted #555555 on background #15110f/,
+  );
+  assert.throws(
+    () =>
+      assertDesignContrast({
+        background: "#15110f",
+        surface: "#6a3a26",
+        text: "#f7f2ee",
+        muted: "#f7f2ee",
+        accent: "#f37a4a",
+        border: "#f7f2ee",
+      }),
+    /Design colors fail WCAG AA contrast.*accent #f37a4a on surface #6a3a26/,
+  );
+  assert.throws(
+    () =>
+      assertDesignContrast({
+        background: "#15110f",
+        surface: "#3a322d",
+        text: "#f7f2ee",
+        muted: "#8f847c",
+        accent: "#f37a4a",
+        border: "#8f847c",
+      }),
+    /Design colors fail WCAG AA contrast.*muted #8f847c on surface #3a322d/,
   );
 
   const root = await tempDir();
