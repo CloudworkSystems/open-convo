@@ -386,7 +386,7 @@ struct EngineJoinFactoryTests {
         await join.controls.shutDown()
     }
 
-    @Test("Startup reconcile records recovered terminal state, honors post-discard live status, ignores draft recovery, and forwards refusal job position (Codex R6-F1, R6-F2, R7-F1; Claude R7-P3-1)")
+    @Test("Startup reconcile records recovered terminal state, honors post-discard live status, ignores draft recovery, and forwards refusal job position (Codex R6-F1, R6-F2, R7-F1, R8-F1; Claude R7-P3-1)")
     @MainActor
     func webViewStopAfterStartupReconcileReturnsUnknownState() async throws {
         let node = try #require(Node.path, "node executable is required for supervised EngineJoin tests")
@@ -412,6 +412,7 @@ struct EngineJoinFactoryTests {
           "job-rec": { status: "unknown", jobRevision: 3 },
           "job-draft": { status: "draft", jobRevision: 2 },
           "job-unseen": { status: "unknown", jobRevision: 5 },
+          "job-ctrl": { status: "discarded", jobRevision: 4 },
         };
         const rl = createInterface({ input: process.stdin });
         rl.on("line", (line) => {
@@ -437,6 +438,38 @@ struct EngineJoinFactoryTests {
               isLedgerReadable: true,
               truncated: false
             }) + "\\n");
+          } else if (msg.operation === "factory.get") {
+            const jobId = msg.payload?.jobId;
+            const job = jobs[jobId];
+            if (!job) {
+              process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "factory.get", outcome: "refused", reason: "not-found" }) + "\\n");
+            } else {
+              process.stdout.write(JSON.stringify({
+                v: 5,
+                requestId: msg.requestId,
+                operation: "factory.get",
+                outcome: "ok",
+                surface: "webview",
+                job: {
+                  jobId,
+                  title: "Build " + jobId,
+                  roomId: "room-1",
+                  kind: "build-review",
+                  status: job.status,
+                  jobRevision: job.jobRevision,
+                  phase: null,
+                  round: 1,
+                  steps: { total: 1, passed: 0, failed: 0 },
+                  changedFileCount: 0,
+                  testsRun: null,
+                  testsPassed: null,
+                  failure: null,
+                  canOpenBuild: false,
+                  createdAt: "2026-12-20T00:00:00.000Z",
+                  updatedAt: "2026-12-20T00:00:00.000Z"
+                }
+              }) + "\\n");
+            }
           } else if (msg.operation === "factory.discard") {
             const jobId = msg.payload?.jobId;
             const job = jobs[jobId];
@@ -588,17 +621,17 @@ struct EngineJoinFactoryTests {
         #expect(draftResp.fields["detail"] == .string("This build has not started yet."))
         #expect(draftResp.fields["status"] == nil)
 
-        // Codex R7-F1: native discard advances job-rec to discarded rev 4; stale Stop MUST report discarded rev 4.
+        // Codex R7-F1 / R8-F1: native discard advances job-rec to discarded rev 4; current-revision FIRST, repeat current, and stale Stop MUST report discarded rev 4.
         let discarded = try await connection.runFactory { try await $0.discardJob(jobId: "job-rec", expectedRevision: 3) }
         #expect(discarded.status == .discarded)
         #expect(discarded.jobRevision == 4)
-        for staleRev in [1.0, 3.0] {
+        for rev in [4.0, 4.0, 1.0, 3.0] {
             let afterDiscardReq = DeskFactoryWebViewRequest(
                 requestId: UUID(),
                 connectionId: "conn-1",
                 generation: 1,
                 operation: .stop,
-                payload: ["jobId": .string("job-rec"), "expectedRevision": .number(staleRev)]
+                payload: ["jobId": .string("job-rec"), "expectedRevision": .number(rev)]
             )
             let afterDiscardResp = await join.factoryWebViewLane.handle(afterDiscardReq)
             #expect(afterDiscardResp.outcome == .refused)
@@ -608,8 +641,27 @@ struct EngineJoinFactoryTests {
             if case .string(let detail) = afterDiscardResp.fields["detail"] {
                 #expect(detail.lowercased().contains("discarded"))
             } else {
-                Issue.record("Expected discarded detail string for staleRev \(staleRev)")
+                Issue.record("Expected discarded detail string for rev \(rev)")
             }
+        }
+
+        // Codex R8-F1: unreconciled control job already discarded at rev 4 receiving current-revision Stop FIRST MUST report discarded rev 4.
+        let ctrlReq = DeskFactoryWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .stop,
+            payload: ["jobId": .string("job-ctrl"), "expectedRevision": .number(4)]
+        )
+        let ctrlResp = await join.factoryWebViewLane.handle(ctrlReq)
+        #expect(ctrlResp.outcome == .refused)
+        #expect(ctrlResp.fields["reason"] == .string("invalid-transition"))
+        #expect(ctrlResp.fields["status"] == .string("discarded"))
+        #expect(ctrlResp.fields["jobRevision"] == .number(4))
+        if case .string(let detail) = ctrlResp.fields["detail"] {
+            #expect(detail.lowercased().contains("discarded"))
+        } else {
+            Issue.record("Expected discarded detail string for job-ctrl")
         }
 
         #expect(await connection.status == .running(version: "0.1.0-test"))

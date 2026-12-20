@@ -214,6 +214,13 @@ public protocol FactoryJobHelperBridging: Sendable {
     func beginExport(jobId: String, expectedRevision: Int, decisionId: String) async throws -> EngineHelperFactoryExportBeginReply
     func getExportFiles(jobId: String, afterCursor: String?, limit: Int?) async throws -> EngineHelperFactoryExportFilesReply
     func finishExport(jobId: String, expectedRevision: Int, exportAttemptId: String, claimId: String, outcome: EngineHelperFactoryExportOutcome, destinationManifestDigest: String?) async throws -> EngineHelperFactoryExportFinishReply
+    func getJobPosition(jobId: String) async throws -> EngineHelperFactoryJobPosition?
+}
+
+public extension FactoryJobHelperBridging {
+    func getJobPosition(jobId: String) async throws -> EngineHelperFactoryJobPosition? {
+        nil
+    }
 }
 
 public final class EngineHelperConnectionFactoryBridge: FactoryJobHelperBridging, Sendable {
@@ -263,6 +270,15 @@ public final class EngineHelperConnectionFactoryBridge: FactoryJobHelperBridging
 
     public func finishExport(jobId: String, expectedRevision: Int, exportAttemptId: String, claimId: String, outcome: EngineHelperFactoryExportOutcome, destinationManifestDigest: String?) async throws -> EngineHelperFactoryExportFinishReply {
         try await connection.runFactory { try await $0.finishExport(jobId: jobId, expectedRevision: expectedRevision, exportAttemptId: exportAttemptId, claimId: claimId, outcome: outcome, destinationManifestDigest: destinationManifestDigest) }
+    }
+
+    public func getJobPosition(jobId: String) async throws -> EngineHelperFactoryJobPosition? {
+        let reply = try await connection.runFactory { try await $0.getJobWebView(jobId: jobId) }
+        return EngineHelperFactoryJobPosition(
+            jobId: reply.job.jobId,
+            status: reply.job.status,
+            jobRevision: reply.job.jobRevision
+        )
     }
 }
 
@@ -509,8 +525,14 @@ public actor FactoryJobCoordinator {
         // `stopping`, `exporting`, or `stopped` as ended.
         switch status {
         case .waitingApproval, .exported, .declined, .failed, .unknown, .disputed, .discarded:
+            if let existing = terminalJobStates[jobId], existing.jobRevision > revision {
+                return
+            }
             terminalJobStates[jobId] = (status: status, jobRevision: revision)
         case .draft, .running, .stopping, .exporting, .stopped:
+            if let existing = terminalJobStates[jobId], existing.jobRevision > revision {
+                return
+            }
             terminalJobStates.removeValue(forKey: jobId)
         }
     }
@@ -624,7 +646,21 @@ public actor FactoryJobCoordinator {
                     if let terminal = terminalJobStates[jobId], terminal.jobRevision == attemptRev {
                         throw FactoryCoordinatorError.jobAlreadyEnded(status: terminal.status, jobRevision: terminal.jobRevision)
                     }
-                    terminalJobStates.removeValue(forKey: jobId)
+                    if let existing = terminalJobStates[jobId], existing.jobRevision <= attemptRev {
+                        terminalJobStates.removeValue(forKey: jobId)
+                    }
+                    if let pos = try? await helper.getJobPosition(jobId: jobId) {
+                        noteKnownRevision(jobId: jobId, revision: pos.jobRevision)
+                        noteTerminalIfEnded(jobId: jobId, status: pos.status, revision: pos.jobRevision)
+                        switch pos.status {
+                        case .waitingApproval, .exported, .declined, .failed, .unknown, .disputed, .discarded:
+                            throw FactoryCoordinatorError.jobAlreadyEnded(status: pos.status, jobRevision: pos.jobRevision)
+                        case .draft, .exporting:
+                            throw error
+                        case .running, .stopping, .stopped:
+                            break
+                        }
+                    }
                     throw error
                 }
                 if attempts < 4, let known = latestKnownRevisions[jobId], known > attemptRev {
