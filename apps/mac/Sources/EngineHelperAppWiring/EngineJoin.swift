@@ -1170,9 +1170,59 @@ private final class EngineJoinFactoryWebViewLane: DeskFactoryWebViewLane, @unche
         } catch let helperErr as EngineHelperError {
             let status = await connection.status
             return mapHelperError(helperErr, echo: request.echo, status: status)
+        } catch let coordErr as FactoryCoordinatorError {
+            return Self.mapCoordinatorError(coordErr, echo: request.echo)
         } catch {
             let status = await connection.status
             return Self.mapStatusFallback(status, echo: request.echo)
+        }
+    }
+
+    private static func alreadyEndedDetail(for status: EngineHelperFactoryJobStatus) -> String {
+        switch status {
+        case .unknown:
+            return "This build was already interrupted and is no longer running. Refresh to see recovery options."
+        case .waitingApproval:
+            return "This build already finished and is waiting for your approval. Refresh to see it."
+        case .exported:
+            return "This build has already been exported. Refresh to see the release."
+        case .failed:
+            return "This build already stopped with a failure. Refresh to see what went wrong."
+        case .disputed:
+            return "This build is already waiting on a disagreement. Refresh to review it."
+        case .declined:
+            return "This build was already declined. Refresh to see recovery options."
+        case .discarded:
+            return "This build was already discarded. Refresh to update the list."
+        default:
+            return "This build is no longer running. Refresh to see its current status."
+        }
+    }
+
+    private static func mapCoordinatorError(_ err: FactoryCoordinatorError, echo: HostEcho) -> HostResponse {
+        switch err {
+        case .jobAlreadyEnded(let jobStatus, let jobRevision):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("invalid-transition"),
+                "detail": .string(alreadyEndedDetail(for: jobStatus)),
+                "status": .string(jobStatus.rawValue),
+                "jobRevision": .number(Double(jobRevision)),
+            ])
+        case .jobAlreadyActive:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("busy"),
+                "detail": .string("Another build is already running on this Mac."),
+            ])
+        case .cancelledBeforeLaunch:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("stopped"),
+                "detail": .string("The build was stopped before starting."),
+            ])
+        default:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("invalid-transition"),
+                "detail": .string(EngineHelperRefusalReasonV5.plainWords(for: "invalid-transition", operation: echo.operation)),
+            ])
         }
     }
 

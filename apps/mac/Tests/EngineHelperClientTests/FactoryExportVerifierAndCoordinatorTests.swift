@@ -876,6 +876,14 @@ struct FactoryExportVerifierAndCoordinatorTests {
                     throw EngineHelperV5Error.refused(reason: "revision-conflict", operation: "factory.phase.record", details: nil)
                 }
             }
+            recordCalls.append((status: status, failure: failureCode))
+            if enforceRevisions {
+                jobRevisions[jobId] = expectedRevision + 1
+            }
+            // Mirror CONVO-CORE/tca/bridge/src/factory/planner.ts:1451: unknown settles as terminal `unknown`.
+            // Commit state BEFORE delaying the reply so a held record cannot overwrite a later completed Stop.
+            let resultingStatus: EngineHelperFactoryJobStatus = (status == .unknown) ? .unknown : recordReplyStatus
+            jobStatuses[jobId] = resultingStatus
             if holdRecord {
                 recordEntered = true
                 recordEnteredCont?.resume()
@@ -884,13 +892,6 @@ struct FactoryExportVerifierAndCoordinatorTests {
                     recordReleaseCont = cont
                 }
             }
-            recordCalls.append((status: status, failure: failureCode))
-            if enforceRevisions {
-                jobRevisions[jobId] = expectedRevision + 1
-            }
-            // Mirror CONVO-CORE/tca/bridge/src/factory/planner.ts:1451: unknown settles as terminal `unknown`.
-            let resultingStatus: EngineHelperFactoryJobStatus = (status == .unknown) ? .unknown : recordReplyStatus
-            jobStatuses[jobId] = resultingStatus
             let json = """
             {"jobId":"\(jobId)","status":"\(resultingStatus.rawValue)","jobRevision":\(expectedRevision + 1),"failure":null,"recorded":true,"runsUpdated":true,"reservationReleased":\(resultingStatus != .running),"cleanupPending":false,"coordinationPending":false,"ledgerPending":false,"approval":null}
             """
@@ -2257,5 +2258,179 @@ struct FactoryExportVerifierAndCoordinatorTests {
             #expect(err == .jobAlreadyEnded(status: .unknown, jobRevision: 3))
         }
         #expect(await coord.currentActiveJobId == nil)
+    }
+
+    // MARK: - Re-Check 5 Regression Tests (Codex R5-F1, R5-F3; Claude F2, F3)
+
+    @Test("Stale claim refusal and launcherUnavailable preserve lock teardown blocking (Codex R5-F1; Claude F2)")
+    func staleClaimAndUnavailableLauncherCannotDefeatLockTeardown() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r5-stale-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        await helper.setEnforceRevisions(true)
+        await helper.setRecordReplyStatus(.running)
+        let spawner = RecordingSpawner()
+        await spawner.configure(emitPgid: nil, waitForCancel: false)
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+
+        // 1. Start, claim, complete build -> running revision 3.
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-r5-stale", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-r5-stale", phase: "build", jobRevision: 2, readOnly: [roDir.path]))
+        _ = try await coord.claimAndExecutePhase(jobId: "job-r5-stale", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+        _ = try await coord.recordPhase(jobId: "job-r5-stale", expectedRevision: 2, phase: "build", attempt: 1, status: .pass)
+        #expect(await spawner.specs.count == 1)
+        #expect(await helper.currentRevision(for: "job-r5-stale") == 3)
+
+        // 2. Stale build claim at rev 1 throws revision-conflict while preserving running ownership.
+        do {
+            _ = try await coord.claimAndExecutePhase(jobId: "job-r5-stale", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+            Issue.record("Expected revision-conflict on stale claim")
+        } catch let err as EngineHelperV5Error {
+            if case .refused(let reason, _, _) = err { #expect(reason == "revision-conflict") }
+            else { Issue.record("Unexpected v5 error \(err)") }
+        }
+        #expect(await coord.currentActiveJobId == "job-r5-stale")
+
+        // 3. Refresh via nextStep, lock, then attempt current review_1 claim -> blocked.
+        _ = try await coord.nextStep(jobId: "job-r5-stale", expectedRevision: 3)
+        await coord.tearDownActiveBuild(reason: "lock")
+        #expect(await coord.currentActiveJobId == nil)
+        await helper.setClaim(try makeClaimReply(jobId: "job-r5-stale", phase: "review_1", jobRevision: 4, readOnly: [roDir.path]))
+        do {
+            _ = try await coord.claimAndExecutePhase(jobId: "job-r5-stale", expectedRevision: 3, phase: "review_1", attempt: 1, planRevision: 3)
+            Issue.record("Expected cancelledBeforeLaunch after lock following stale claim")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .cancelledBeforeLaunch)
+        }
+        #expect(await spawner.specs.count == 1)
+        #expect(await coord.currentActiveJobId == nil)
+
+        // 4. launcherUnavailable followed by lock also blocks subsequent claim.
+        let unavailableHelper = ControllableFactoryHelper()
+        await unavailableHelper.setEnforceRevisions(true)
+        let unavailableCoord = FactoryJobCoordinator(
+            helper: unavailableHelper, spendRegistry: spend, fencedLauncherProvider: { nil }, cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging-u").path,
+            scratchParent: base.appendingPathComponent("scratch-u"),
+            workspaceCenter: NotificationCenter()
+        )
+        _ = try await unavailableCoord.startAndRunSinglePhase(jobId: "job-r5-unavail", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+        do {
+            _ = try await unavailableCoord.claimAndExecutePhase(jobId: "job-r5-unavail", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+            Issue.record("Expected launcherUnavailable")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .launcherUnavailable)
+        }
+        await unavailableCoord.tearDownActiveBuild(reason: "lock")
+        do {
+            _ = try await unavailableCoord.claimAndExecutePhase(jobId: "job-r5-unavail", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+            Issue.record("Expected cancelledBeforeLaunch after launcherUnavailable + lock")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .cancelledBeforeLaunch)
+        }
+        #expect(await unavailableCoord.currentActiveJobId == nil)
+    }
+
+    @Test("claimAndExecutePhase rejects overlap with an in-flight startAndRunSinglePhase (Claude F3)")
+    func claimRejectsOverlapWithDelayedStart() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r5-overlap-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        await helper.setEnforceRevisions(true)
+        await helper.setHoldStart(true)
+        let spawner = RecordingSpawner()
+        await spawner.configure(emitPgid: nil, waitForCancel: true)
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+
+        let startTask = Task {
+            try await coord.startAndRunSinglePhase(jobId: "job-r5-ov", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+        }
+        await helper.waitStartEntered()
+
+        do {
+            _ = try await coord.claimAndExecutePhase(jobId: "job-r5-ov", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+            Issue.record("Expected jobAlreadyActive during in-flight Start")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .jobAlreadyActive("job-r5-ov"))
+        }
+
+        await helper.releaseStart()
+        _ = try await startTask.value
+
+        await helper.setClaim(try makeClaimReply(jobId: "job-r5-ov", jobRevision: 2, readOnly: [roDir.path]))
+        let phaseTask = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-r5-ov", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await spawner.waitForSpawnCount(1)
+        let stopped = try await coord.stopBuild(jobId: "job-r5-ov", expectedRevision: 2)
+        #expect(stopped.status == .stopped)
+        #expect(await spawner.didTerminateAny)
+        do { _ = try await phaseTask.value } catch {}
+        #expect(await coord.currentActiveJobId == nil)
+    }
+
+    @Test("Delayed recordPhase reply never overwrites a completed Stop in ControllableFactoryHelper (Codex R5-F3)")
+    func mockHelperCommitsRecordBeforeDelay() async throws {
+        let helper = ControllableFactoryHelper()
+        await helper.setEnforceRevisions(true)
+        await helper.setRecordReplyStatus(.running)
+        _ = try await helper.startJob(jobId: "job-r5-mock", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64), stagingRoot: "/tmp/s")
+        await helper.setHoldRecord(true)
+
+        let recTask = Task {
+            try await helper.recordPhase(jobId: "job-r5-mock", expectedRevision: 1, phase: "build", attempt: 1, status: .pass, failureCode: nil, findings: nil, disputes: nil, testsRun: nil, testsPassed: nil, summary: nil)
+        }
+        await helper.waitRecordEntered()
+        // Record already committed revision 2 (.running); Stop at revision 2 succeeds -> revision 3 (.stopped).
+        let stopRes = try await helper.stopJob(jobId: "job-r5-mock", expectedRevision: 2)
+        #expect(stopRes.status == .stopped)
+        #expect(stopRes.jobRevision == 3)
+        await helper.releaseRecord()
+        _ = try await recTask.value
+        #expect(await helper.status(for: "job-r5-mock") == .stopped)
+        #expect(await helper.currentRevision(for: "job-r5-mock") == 3)
     }
 }

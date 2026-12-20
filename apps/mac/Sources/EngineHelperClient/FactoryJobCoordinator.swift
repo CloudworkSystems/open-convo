@@ -358,6 +358,7 @@ public actor FactoryJobCoordinator {
     private var activeStopCounts: [String: Int] = [:]
     private var stoppedJobs: Set<String> = []
     private var tornDownJobs: Set<String> = []
+    private var knownJobIds: Set<String> = []
     private var terminalJobStates: [String: (status: EngineHelperFactoryJobStatus, jobRevision: Int)] = [:]
     private var latestKnownRevisions: [String: Int] = [:]
     private var inFlightPhaseExecutions: [String: Int] = [:]
@@ -622,6 +623,7 @@ public actor FactoryJobCoordinator {
         if let capturedJobId {
             tornDownJobs.insert(capturedJobId)
         }
+        tornDownJobs.formUnion(knownJobIds)
         for jobId in inFlightPhaseExecutions.keys {
             tornDownJobs.insert(jobId)
         }
@@ -652,6 +654,7 @@ public actor FactoryJobCoordinator {
 
     /// Fetches the next step for a build job, clearing the active slot if the build has ended.
     public func nextStep(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryNextReply {
+        knownJobIds.insert(jobId)
         inFlightRevisionOps[jobId, default: 0] += 1
         defer {
             let remaining = inFlightRevisionOps[jobId, default: 1] - 1
@@ -692,6 +695,7 @@ public actor FactoryJobCoordinator {
                             testsRun: Int? = nil,
                             testsPassed: Int? = nil,
                             summary: String? = nil) async throws -> EngineHelperFactoryPhaseRecordReply {
+        knownJobIds.insert(jobId)
         inFlightRevisionOps[jobId, default: 0] += 1
         defer {
             let remaining = inFlightRevisionOps[jobId, default: 1] - 1
@@ -733,6 +737,7 @@ public actor FactoryJobCoordinator {
     public func startAndRunSinglePhase(jobId: String,
                                        expectedRevision: Int,
                                        workOrderDigest: String) async throws -> EngineHelperFactoryStartReply {
+        knownJobIds.insert(jobId)
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
@@ -800,17 +805,19 @@ public actor FactoryJobCoordinator {
                                      phase: String,
                                      attempt: Int,
                                      planRevision: Int) async throws -> FencedAgentRunOutcome {
+        knownJobIds.insert(jobId)
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
-        if inFlightPhaseExecutions[jobId, default: 0] > 0 {
+        if inFlightPhaseExecutions[jobId, default: 0] > 0 || inFlightRevisionOps[jobId, default: 0] > 0 {
             throw FactoryCoordinatorError.jobAlreadyActive(jobId)
         }
         if activeStopCounts[jobId, default: 0] > 0 || stoppedJobs.contains(jobId) || tornDownJobs.contains(jobId) {
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
+        let ownedExistingSlot = (activeJobId == jobId)
         let executionToken: UInt64
-        if activeJobId == jobId {
+        if ownedExistingSlot {
             executionToken = activeSlotToken
         } else {
             activeSlotToken &+= 1
@@ -910,9 +917,12 @@ public actor FactoryJobCoordinator {
                 coordinatorPid: coordinatorPid
             )
         } catch {
-            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             if isCancelled() {
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
+            }
+            if !(ownedExistingSlot && Self.isRevisionConflict(error)) {
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             }
             throw error
         }
@@ -1291,6 +1301,7 @@ public actor FactoryJobCoordinator {
     public func exportRelease(jobId: String,
                               expectedRevision: Int,
                               decisionId: String) async throws -> FactoryExportSettlement {
+        knownJobIds.insert(jobId)
         let beginReply = try await helper.beginExport(
             jobId: jobId,
             expectedRevision: expectedRevision,
