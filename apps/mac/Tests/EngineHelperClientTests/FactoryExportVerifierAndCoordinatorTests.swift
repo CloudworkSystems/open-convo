@@ -2536,6 +2536,152 @@ struct FactoryExportVerifierAndCoordinatorTests {
 
         // 10. Unrecognized output returns nil.
         #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: "error: build failed") == nil)
+
+        // 11. Disabled-only Swift Testing reports (0, 0) (Codex R10-F1).
+        let disabledOnly = """
+        Test Suite 'All tests' started at 2026-12-20 11:50:53.399.
+        Test Suite 'All tests' passed at 2026-12-20 11:50:53.401.
+        \t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.002) seconds
+        ◇ Test run started.
+        ➜ Test off() skipped: "deliberate"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let disabledOnlyRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: disabledOnly)
+        #expect(disabledOnlyRes?.run == 0)
+        #expect(disabledOnlyRes?.passed == 0)
+
+        // 12. Partially disabled Swift Testing subtracts skipped tests (Codex R10-F1).
+        let partialDisabled = """
+        ◇ Test functioning() started.
+        ➜ Test off() skipped: "deliberate"
+        ✔ Test functioning() passed after 0.001 seconds.
+        ✔ Test run with 2 tests in 0 suites passed after 0.001 seconds.
+        """
+        let partialDisabledRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: partialDisabled)
+        #expect(partialDisabledRes?.run == 1)
+        #expect(partialDisabledRes?.passed == 1)
+
+        // 13. Passing Swift Testing with known issue is accepted (Claude R10-F1 / Codex R10-F2).
+        let knownIssueOnly = """
+        ━ Test knownIssue() passed after 0.001 seconds with 1 known issue.
+        ━ Test run with 1 test in 0 suites passed after 0.001 seconds with 1 known issue.
+        """
+        let knownIssueRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: knownIssueOnly)
+        #expect(knownIssueRes?.run == 1)
+        #expect(knownIssueRes?.passed == 1)
+
+        // 14. Mixed XCTest + Swift Testing with known issue and real failure (Codex R10-F2 / Claude R10-F1).
+        let mixedKnown = """
+        Test Suite 'All tests' started at 2026-12-20 11:51:03.842.
+        Test Suite 'All tests' passed at 2026-12-20 11:51:03.844.
+        \t Executed 1 test, with 0 failures (0 unexpected) in 0.000 (0.002) seconds
+        ━ Test knownIssue() passed after 0.001 seconds with 1 known issue.
+        ✘ Test twoIssues() failed after 0.001 seconds with 2 issues.
+        ✘ Test run with 2 tests in 0 suites failed after 0.001 seconds with 3 issues (including 1 known issue).
+        Note: Some test targets reported failures:
+          - Verify (Swift Testing)
+        """
+        let mixedKnownRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: mixedKnown)
+        #expect(mixedKnownRes?.run == 3)
+        #expect(mixedKnownRes?.passed == 2)
+
+        // 15. Mixed XCTest (with skip) + Swift Testing (with skip, known issue, and real failure).
+        let mixedFull = """
+        Test Suite 'All tests' started at 2026-12-20 11:50:17.458.
+        Test Suite 'All tests' passed at 2026-12-20 11:50:17.461.
+        \t Executed 2 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.003) seconds
+        ➜ Test off() skipped: "deliberate"
+        ✔ Test functioning() passed after 0.001 seconds.
+        ━ Test knownIssue() passed after 0.001 seconds with 1 known issue.
+        ✘ Test twoIssues() failed after 0.001 seconds with 2 issues.
+        ✘ Test run with 4 tests in 0 suites failed after 0.001 seconds with 3 issues (including 1 known issue).
+        Note: Some test targets reported failures:
+          - Verify (Swift Testing)
+        """
+        let mixedFullRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: mixedFull)
+        #expect(mixedFullRes?.run == 4)
+        #expect(mixedFullRes?.passed == 3)
+
+        // 16. Unquoted Swift Testing failure (Codex R10-F3 / Claude R10-F3).
+        let unquotedFail = """
+        ✔ Test functioning() passed after 0.001 seconds.
+        ✘ Test twoIssues() failed after 0.001 seconds with 2 issues.
+        ✘ Test run with 2 tests in 0 suites failed after 0.001 seconds with 2 issues.
+        """
+        let unquotedFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: unquotedFail)
+        #expect(unquotedFailRes?.run == 2)
+        #expect(unquotedFailRes?.passed == 1)
+
+        // 17. Multi-target Swift Testing failures stay isolated per block (Codex R10-F3 / Claude R10-F3).
+        let multiTargetFail = """
+        ✘ Test "a" failed after 0.01 seconds with 1 issue.
+        ✘ Test run with 3 tests in 1 suite failed after 0.02 seconds with 1 issue.
+        ✘ Test "b" failed after 0.01 seconds with 1 issue.
+        ✘ Test run with 2 tests in 1 suite failed after 0.03 seconds with 1 issue.
+        """
+        let multiTargetRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multiTargetFail)
+        #expect(multiTargetRes?.run == 5)
+        #expect(multiTargetRes?.passed == 3)
+
+        // 18. Passing test containing "skipped:" and "failed after" in its display name is not misclassified.
+        let trickyPassingName = """
+        ✔ Test "handles skipped: and failed after 0.1s" passed after 0.001 seconds.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let trickyRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: trickyPassingName)
+        #expect(trickyRes?.run == 1)
+        #expect(trickyRes?.passed == 1)
+
+        // 19. Crashed XCTest (started without final summary) fails closed (Claude R10-F1).
+        let crashedXCTest = """
+        Test Suite 'All tests' started at 2026-12-20 11:51:00.000.
+        Test Suite 'NestedSuite' passed at 2026-12-20 11:51:00.001.
+        \t Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: crashedXCTest) == nil)
+
+        // 20. Unparsed Test run with summary line fails closed.
+        let unparsedSummary = """
+        ✔ Test run with 1 test in 1 suite passed with unexpected trailing words.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: unparsedSummary) == nil)
+
+        // 21. SwiftPM target-failure banner cannot be reported as all-passed.
+        let bannerFail = """
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        Note: Some test targets reported failures:
+          - CrashedTarget (XCTest)
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: bannerFail) == nil)
+
+        // 22. Integer overflow returns nil instead of trapping (Claude R10-F2).
+        let stOverflow = """
+        ✔ Test run with 9223372036854775807 tests passed after 0.001 seconds.
+        ✔ Test run with 1 test passed after 0.001 seconds.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: stOverflow) == nil)
+        let combinedOverflow = """
+        Test Suite 'All tests' started at 2026-12-20 11:51:00.000.
+        Test Suite 'All tests' passed at 2026-12-20 11:51:00.001.
+        \t Executed 9223372036854775807 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+        ✔ Test run with 1 test passed after 0.001 seconds.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: combinedOverflow) == nil)
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: "9223372036854775807 passed, 1 failed") == nil)
+
+        // 23. 512 KiB of failed Swift Testing summaries stays linear-time and exact (Claude R10-F3).
+        let unit = "✘ Test \"f\" failed after 0.001 seconds with 1 issue.\n✘ Test run with 2 tests in 1 suite failed after 0.001 seconds with 1 issue.\n"
+        let repeats = (512 * 1024) / unit.utf8.count
+        let huge = String(repeating: unit, count: repeats)
+        let clock = ContinuousClock()
+        var hugeRes: (run: Int, passed: Int)?
+        let elapsed = clock.measure {
+            hugeRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: huge)
+        }
+        #expect(elapsed < .seconds(2))
+        #expect(hugeRes?.run == repeats * 2)
+        #expect(hugeRes?.passed == repeats)
     }
 
     private actor ApprovalPauseHelper: FactoryJobHelperBridging {
@@ -2549,6 +2695,7 @@ struct FactoryExportVerifierAndCoordinatorTests {
         let claimRequiresMetered: Bool
         let workDirPath: String
         let onClaim: (@Sendable () async -> Void)?
+        let nextEndedTransition: (status: EngineHelperFactoryJobStatus, revision: Int)?
 
         var revisions: [String: Int] = [:]
         var statuses: [String: EngineHelperFactoryJobStatus] = [:]
@@ -2565,7 +2712,8 @@ struct FactoryExportVerifierAndCoordinatorTests {
              claimChargeableRoute: String? = nil,
              claimRequiresMetered: Bool? = nil,
              workDirPath: String,
-             onClaim: (@Sendable () async -> Void)? = nil) {
+             onClaim: (@Sendable () async -> Void)? = nil,
+             nextEndedTransition: (status: EngineHelperFactoryJobStatus, revision: Int)? = nil) {
             self.nextNetwork = nextNetwork
             self.nextRequiresHost = nextRequiresHost
             self.nextChargeableRoute = nextChargeableRoute
@@ -2576,6 +2724,7 @@ struct FactoryExportVerifierAndCoordinatorTests {
             self.claimRequiresMetered = claimRequiresMetered ?? nextRequiresMetered
             self.workDirPath = workDirPath
             self.onClaim = onClaim
+            self.nextEndedTransition = nextEndedTransition
         }
 
         private func planJSON(jobId: String, rev: Int, network: String, requiresHost: Bool, route: String, requiresMetered: Bool) -> String {
@@ -2633,6 +2782,25 @@ struct FactoryExportVerifierAndCoordinatorTests {
         }
 
         func nextStep(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryNextReply {
+            if let ended = nextEndedTransition {
+                let json = """
+                {
+                  "kind": "ended",
+                  "jobId": "\(jobId)",
+                  "status": "\(ended.status.rawValue)",
+                  "jobRevision": \(ended.revision),
+                  "failure": null,
+                  "recorded": true,
+                  "runsUpdated": true,
+                  "reservationReleased": true,
+                  "cleanupPending": false,
+                  "coordinationPending": false,
+                  "ledgerPending": false,
+                  "approval": null
+                }
+                """
+                return try JSONDecoder().decode(EngineHelperFactoryNextReply.self, from: Data(json.utf8))
+            }
             let rev = revisions[jobId] ?? expectedRevision
             let json = """
             {
@@ -2912,6 +3080,21 @@ struct FactoryExportVerifierAndCoordinatorTests {
             #expect(await helper.claimCount == 1)
             #expect(await helper.recordCalls.isEmpty)
 
+            // Stale expectedRevision and mismatched planRevision MUST refuse with revision-conflict
+            // while preserving the paused claim and active slot (Codex R10-F4; Claude R10-F4).
+            for (badRev, badPlanRev) in [(0, 1), (1, 999)] {
+                do {
+                    _ = try await coord.claimAndExecutePhase(jobId: "job-race-meter", expectedRevision: badRev, phase: "build", attempt: 1, planRevision: badPlanRev)
+                    Issue.record("Expected revision-conflict for (\(badRev), \(badPlanRev))")
+                } catch let EngineHelperV5Error.refused(reason, _, details) {
+                    #expect(reason == "revision-conflict")
+                    #expect(details?.job?.status == .running)
+                    #expect(details?.job?.jobRevision == 2)
+                }
+                #expect(await helper.claimCount == 1)
+                #expect(await coord.currentActiveJobId == "job-race-meter")
+            }
+
             // Confirm and resume: reuses paused claim (still claimCount == 1) and launches once.
             _ = metered.confirmExplicitly(providerId: "claude", chargeableRoute: "claude-metered")
             _ = try await coord.claimAndExecutePhase(jobId: "job-race-meter", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
@@ -2959,6 +3142,90 @@ struct FactoryExportVerifierAndCoordinatorTests {
             #expect(stopped.status == .stopped)
             #expect(stopped.jobRevision == 3)
             #expect(await coord.currentActiveJobId == nil)
+        }
+
+        // 6. Fallback helper.nextStep returning .ended releases slot and throws jobAlreadyEnded (Claude R10-F5).
+        do {
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "proxy", nextRequiresHost: true,
+                nextChargeableRoute: "subscription", nextRequiresMetered: false,
+                workDirPath: workDir.path,
+                nextEndedTransition: (status: .failed, revision: 3)
+            )
+            let spawner = RecordingSpawner()
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-6.json"))
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-6").path,
+                scratchParent: base.appendingPathComponent("scratch-6"),
+                workspaceCenter: NotificationCenter()
+            )
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-ended-next", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected jobAlreadyEnded from nextStep fallback")
+            } catch let err as FactoryCoordinatorError {
+                #expect(err == .jobAlreadyEnded(status: .failed, jobRevision: 3))
+            }
+            #expect(await helper.claimCount == 0)
+            #expect(await coord.currentActiveJobId == nil)
+        }
+
+        // 7. Sleep/teardown while paused after claim settles unknown with nil failureCode and blocks retry (Claude R10-F6).
+        do {
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "none", nextRequiresHost: false,
+                nextChargeableRoute: "none", nextRequiresMetered: false,
+                claimNetwork: "proxy", claimRequiresHost: true,
+                claimChargeableRoute: "subscription", claimRequiresMetered: false,
+                workDirPath: workDir.path
+            )
+            let spawner = RecordingSpawner()
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-7.json"))
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-7").path,
+                scratchParent: base.appendingPathComponent("scratch-7"),
+                workspaceCenter: NotificationCenter()
+            )
+            _ = try await coord.startAndRunSinglePhase(jobId: "job-sleep-paused", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-sleep-paused", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected providerHostNotApproved after claim")
+            } catch FencedAgentLaunchError.providerHostNotApproved {}
+            #expect(await helper.claimCount == 1)
+            #expect(await helper.recordCalls.isEmpty)
+
+            await coord.tearDownActiveBuild(reason: "sleep")
+            #expect(await coord.currentActiveJobId == nil)
+            let records = await helper.recordCalls
+            #expect(records.count == 1)
+            #expect(records.first?.status == .unknown)
+            #expect(records.first?.failure == nil)
+
+            try approvals.approve(providerId: "claude", host: "api.anthropic.com")
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-sleep-paused", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected cancelledBeforeLaunch after sleep teardown")
+            } catch let err as FactoryCoordinatorError {
+                #expect(err == .cancelledBeforeLaunch)
+            }
+            #expect(await helper.claimCount == 1)
         }
     }
 }

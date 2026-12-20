@@ -155,6 +155,56 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
+    private static let passedLineSuffixRegex = try! NSRegularExpression(pattern: #"\s+passed\s+after\s+\S+\s+seconds?(?:\s+with\s+[^\r\n]+)?\.?$"#)
+    private static let failedLineSuffixRegex = try! NSRegularExpression(pattern: #"\s+failed\s+after\s+\S+\s+seconds?(?:\s+with\s+[^\r\n]+)?\.?$"#)
+    private static let skippedLineSuffixRegex = try! NSRegularExpression(pattern: #"\s+skipped(?:\.|:\s*[^\r\n]*)?$"#)
+
+    private static func checkedAdd(_ a: Int, _ b: Int) -> Int? {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? nil : sum
+    }
+
+    private static func matchesSuffix(_ regex: NSRegularExpression, in line: String) -> Bool {
+        let range = NSRange(line.startIndex..., in: line)
+        return regex.firstMatch(in: line, range: range) != nil
+    }
+
+    private static func classifySwiftTestingBlock(_ block: Substring) -> (failed: Int, skipped: Int) {
+        var failed = 0
+        var skipped = 0
+        for rawLine in block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            var line = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+            if let first = line.unicodeScalars.first, !first.isASCII || (!CharacterSet.alphanumerics.contains(first) && first != "\"") {
+                let prefixEnd = line.firstIndex(where: { $0 == " " || $0 == "\t" })
+                if let prefixEnd {
+                    let prefix = line[..<prefixEnd]
+                    let isSymbolToken = prefix.unicodeScalars.allSatisfy { !CharacterSet.alphanumerics.contains($0) && $0 != "\"" }
+                    if isSymbolToken {
+                        line = line[prefixEnd...].drop(while: { $0 == " " || $0 == "\t" })
+                    }
+                }
+            }
+            guard line.hasPrefix("Test "),
+                  !line.hasPrefix("Test Suite "),
+                  !line.hasPrefix("Test Case "),
+                  !line.hasPrefix("Test run with ") else {
+                continue
+            }
+            var trimmed = String(line)
+            while let last = trimmed.last, last == " " || last == "\t" || last == "\r" {
+                trimmed.removeLast()
+            }
+            if matchesSuffix(passedLineSuffixRegex, in: trimmed) {
+                continue
+            } else if matchesSuffix(failedLineSuffixRegex, in: trimmed) {
+                failed += 1
+            } else if matchesSuffix(skippedLineSuffixRegex, in: trimmed) {
+                skipped += 1
+            }
+        }
+        return (failed: failed, skipped: skipped)
+    }
+
     /// Parses exact `(testsRun, testsPassed)` counts from runner stdout/stderr so zero-test suites
     /// fail closed with `zero-tests-ran`.
     public static func parseCounts(runnerId: EngineHelperFactoryRunnerId, output: String) -> (run: Int, passed: Int)? {
@@ -169,12 +219,23 @@ public enum FactoryRegisteredTestRunnerPolicy {
             let cleaned = output.replacingOccurrences(of: "\u{001B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
             let fullRange = NSRange(cleaned.startIndex..., in: cleaned)
 
+            var startedTopLevelCount = 0
+            let startedXCTestPattern = #"(?m)^[ \t]*Test Suite '(?:All|Selected) tests' started\b"#
+            if let startedRegex = try? NSRegularExpression(pattern: startedXCTestPattern) {
+                startedTopLevelCount = startedRegex.numberOfMatches(in: cleaned, range: fullRange)
+            }
+
             var xcRun = 0
             var xcPassed = 0
             var xcFound = false
             let topLevelXCTestPattern = #"(?m)^[ \t]*Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\r?\n[ \t]*Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\b"#
+            var finishedTopLevelCount = 0
             if let regex = try? NSRegularExpression(pattern: topLevelXCTestPattern) {
                 let matches = regex.matches(in: cleaned, range: fullRange)
+                finishedTopLevelCount = matches.count
+                if startedTopLevelCount > finishedTopLevelCount {
+                    return nil
+                }
                 for match in matches {
                     guard let executed = intGroup(1, in: match, text: cleaned),
                           let failed = intGroup(3, in: match, text: cleaned) else {
@@ -182,12 +243,16 @@ public enum FactoryRegisteredTestRunnerPolicy {
                     }
                     let skipped = intGroup(2, in: match, text: cleaned) ?? 0
                     let run = max(0, executed - skipped)
-                    xcRun += run
-                    xcPassed += max(0, run - failed)
+                    guard let nextRun = checkedAdd(xcRun, run),
+                          let nextPassed = checkedAdd(xcPassed, max(0, run - failed)) else {
+                        return nil
+                    }
+                    xcRun = nextRun
+                    xcPassed = nextPassed
                     xcFound = true
                 }
             }
-            if !xcFound {
+            if startedTopLevelCount == 0 && !xcFound {
                 let fallbackXCTestPattern = #"Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\b"#
                 if let regex = try? NSRegularExpression(pattern: fallbackXCTestPattern),
                    let match = regex.matches(in: cleaned, range: fullRange).last,
@@ -201,59 +266,83 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 }
             }
 
+            let candidateTestRunPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]+\s+)?Test run with\b"#
+            let candidateTestRunCount: Int
+            if let candidateRegex = try? NSRegularExpression(pattern: candidateTestRunPattern) {
+                candidateTestRunCount = candidateRegex.numberOfMatches(in: cleaned, range: fullRange)
+            } else {
+                candidateTestRunCount = 0
+            }
+
             var stRun = 0
             var stPassed = 0
             var stFound = false
             var stSawZeroTestFailure = false
-            let swiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]\s+)?Test run with\s+(\d+)\s+tests?(?:\s+in\s+\d+\s+suites?)?\s+(passed|failed)\s+after\s+\S+\s+seconds?(?:\s+with\s+(\d+)\s+issues?)?\.?[ \t]*$"#
-            let failedTestLinePattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]\s+)?Test\s+".*"\s+failed\b"#
+            let swiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]+\s+)?Test run with\s+(\d+)\s+tests?(?:\s+in\s+\d+\s+suites?)?\s+(passed|failed)\s+after\s+\S+\s+seconds?(?:\s+with\s+(\d+)\s+(?:known\s+issues?|issues?|warnings?)(?:\s*\([^)\r\n]*\))?)?\.?[ \t]*$"#
             if let summaryRegex = try? NSRegularExpression(pattern: swiftTestingPattern) {
-                let failedRegex = try? NSRegularExpression(pattern: failedTestLinePattern)
                 let matches = summaryRegex.matches(in: cleaned, range: fullRange)
+                if candidateTestRunCount != matches.count {
+                    return nil
+                }
                 var blockStart = cleaned.startIndex
                 for match in matches {
                     guard let matchRange = Range(match.range, in: cleaned),
                           let count = intGroup(1, in: match, text: cleaned),
                           let verdictRange = Range(match.range(at: 2), in: cleaned) else {
-                        continue
+                        return nil
                     }
                     let verdict = String(cleaned[verdictRange])
                     let issues = intGroup(3, in: match, text: cleaned)
                     let block = cleaned[blockStart..<matchRange.lowerBound]
                     blockStart = matchRange.upperBound
+                    let blockCounts = classifySwiftTestingBlock(block)
+                    let effectiveRun = max(0, count - blockCounts.skipped)
                     stFound = true
                     if verdict == "passed" {
-                        stRun += count
-                        stPassed += count
-                    } else if count == 0 {
+                        guard let nextRun = checkedAdd(stRun, effectiveRun),
+                              let nextPassed = checkedAdd(stPassed, effectiveRun) else {
+                            return nil
+                        }
+                        stRun = nextRun
+                        stPassed = nextPassed
+                    } else if effectiveRun == 0 {
                         stSawZeroTestFailure = true
                     } else {
-                        let failedLineCount: Int
-                        if let failedRegex {
-                            let blockRange = NSRange(block.startIndex..., in: cleaned)
-                            failedLineCount = failedRegex.numberOfMatches(in: cleaned, range: blockRange)
-                        } else {
-                            failedLineCount = 0
+                        let failedTests = blockCounts.failed > 0 ? min(effectiveRun, blockCounts.failed) : min(effectiveRun, max(1, issues ?? 1))
+                        guard let nextRun = checkedAdd(stRun, effectiveRun),
+                              let nextPassed = checkedAdd(stPassed, max(0, effectiveRun - failedTests)) else {
+                            return nil
                         }
-                        let failedTests = failedLineCount > 0 ? min(count, failedLineCount) : min(count, max(1, issues ?? 1))
-                        stRun += count
-                        stPassed += max(0, count - failedTests)
+                        stRun = nextRun
+                        stPassed = nextPassed
                     }
                 }
+            } else if candidateTestRunCount > 0 {
+                return nil
             }
 
             guard xcFound || stFound else { return nil }
-            let totalRun = xcRun + stRun
-            var totalPassed = xcPassed + stPassed
+            guard let totalRun = checkedAdd(xcRun, stRun),
+                  var totalPassed = checkedAdd(xcPassed, stPassed) else {
+                return nil
+            }
             if stSawZeroTestFailure && totalRun > 0 && totalPassed == totalRun {
                 totalPassed = max(0, totalRun - 1)
+            }
+            if totalRun > 0 && totalPassed == totalRun,
+               let failureBanner = try? NSRegularExpression(pattern: #"(?m)^Note: Some test targets reported failures:"#),
+               failureBanner.firstMatch(in: cleaned, range: fullRange) != nil {
+                return nil
             }
             return (run: totalRun, passed: totalPassed)
         case .pytest:
             let passed = firstInt(pattern: #"(\d+)\s+passed\b"#, in: output) ?? 0
             let failed = firstInt(pattern: #"(\d+)\s+failed\b"#, in: output) ?? 0
             let errors = firstInt(pattern: #"(\d+)\s+error"#, in: output) ?? 0
-            let total = passed + failed + errors
+            guard let partial = checkedAdd(passed, failed),
+                  let total = checkedAdd(partial, errors) else {
+                return nil
+            }
             guard total > 0 || output.contains("no tests ran") else { return nil }
             return (run: total, passed: passed)
         }
@@ -790,6 +879,7 @@ public actor FactoryJobCoordinator {
         for jobId in inFlightRevisionOps.keys {
             tornDownJobs.insert(jobId)
         }
+        let capturedPausedClaims = Array(pausedClaims.values)
         activeSidecar?.stop()
         activeSidecar = nil
         pendingPlans.removeAll()
@@ -800,6 +890,24 @@ public actor FactoryJobCoordinator {
         }
         if let capturedJobId {
             releaseActiveJobIfOwned(jobId: capturedJobId, expectedToken: capturedToken)
+        }
+        for paused in capturedPausedClaims {
+            if let reply = try? await helper.recordPhase(
+                jobId: paused.claim.jobId,
+                expectedRevision: paused.claim.jobRevision,
+                phase: paused.phase,
+                attempt: paused.attempt,
+                status: .unknown,
+                failureCode: nil,
+                findings: nil,
+                disputes: nil,
+                testsRun: nil,
+                testsPassed: nil,
+                summary: nil
+            ) {
+                noteKnownRevision(jobId: paused.claim.jobId, revision: reply.jobRevision)
+                noteTerminalIfEnded(jobId: paused.claim.jobId, status: reply.status, revision: reply.jobRevision)
+            }
         }
     }
 
@@ -1101,10 +1209,27 @@ public actor FactoryJobCoordinator {
         }
 
         let claim: EngineHelperFactoryPhaseClaimReply
-        if let paused = pausedClaims[jobId],
-           paused.phase == phase,
-           paused.attempt == attempt,
-           (expectedRevision == paused.expectedRevision || expectedRevision == paused.claim.jobRevision) {
+        if let paused = pausedClaims[jobId] {
+            let revisionMatches = (expectedRevision == paused.expectedRevision && planRevision == paused.planRevision)
+                || (expectedRevision == paused.claim.jobRevision && (planRevision == paused.planRevision || planRevision == paused.claim.jobRevision))
+            guard paused.phase == phase, paused.attempt == attempt, revisionMatches else {
+                // Keep `pausedClaims[jobId]` and `activeJobId` intact on stale/mismatched retries.
+                throw EngineHelperV5Error.refused(
+                    reason: "revision-conflict",
+                    operation: "factory.phase.claim",
+                    details: EngineHelperFactoryRefusalDetails(
+                        message: "A claimed step is paused waiting for approval at revision \(paused.claim.jobRevision).",
+                        job: EngineHelperFactoryJobPosition(
+                            jobId: jobId,
+                            status: .running,
+                            jobRevision: paused.claim.jobRevision
+                        ),
+                        ledgerPending: nil,
+                        recoveryPending: nil,
+                        path: nil
+                    )
+                )
+            }
             if let pausedPlan = paused.claim.plan {
                 do {
                     try await preflightApprovalsIfApplicable(for: pausedPlan)
@@ -1125,7 +1250,6 @@ public actor FactoryJobCoordinator {
             pausedClaims.removeValue(forKey: jobId)
             claim = paused.claim
         } else {
-            pausedClaims.removeValue(forKey: jobId)
             var preflightPlan: EngineHelperFactoryPhasePlan?
             if let override = preflightPlanOverride,
                override.jobId == jobId,
@@ -1139,15 +1263,26 @@ public actor FactoryJobCoordinator {
                       cached.plan.phase == phase,
                       cached.plan.attempt == attempt {
                 preflightPlan = cached.plan
-            } else if let fetched = try? await helper.nextStep(jobId: jobId, expectedRevision: expectedRevision),
-                      case .phase(_, let fetchedRev, let fetchedPlan) = fetched {
-                noteKnownRevision(jobId: jobId, revision: fetchedRev)
-                if fetchedPlan.jobId == jobId,
-                   fetchedPlan.phase == phase,
-                   fetchedPlan.attempt == attempt,
-                   fetchedRev == planRevision {
-                    preflightPlan = fetchedPlan
-                    pendingPlans[jobId] = (revision: fetchedRev, plan: fetchedPlan)
+            } else if let fetched = try? await helper.nextStep(jobId: jobId, expectedRevision: expectedRevision) {
+                switch fetched {
+                case .phase(_, let fetchedRev, let fetchedPlan):
+                    noteKnownRevision(jobId: jobId, revision: fetchedRev)
+                    if fetchedPlan.jobId == jobId,
+                       fetchedPlan.phase == phase,
+                       fetchedPlan.attempt == attempt,
+                       fetchedRev == planRevision {
+                        preflightPlan = fetchedPlan
+                        pendingPlans[jobId] = (revision: fetchedRev, plan: fetchedPlan)
+                    }
+                case .ended(let transition, _):
+                    noteKnownRevision(jobId: jobId, revision: transition.jobRevision)
+                    noteTerminalIfEnded(jobId: jobId, status: transition.status, revision: transition.jobRevision)
+                    pendingPlans.removeValue(forKey: jobId)
+                    pausedClaims.removeValue(forKey: jobId)
+                    releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                    throw FactoryCoordinatorError.jobAlreadyEnded(status: transition.status, jobRevision: transition.jobRevision)
+                case .inProgress(_, let fetchedRev, _, _):
+                    noteKnownRevision(jobId: jobId, revision: fetchedRev)
                 }
             }
             if isCancelled() {
