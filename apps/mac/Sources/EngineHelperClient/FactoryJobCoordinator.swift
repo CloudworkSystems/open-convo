@@ -155,18 +155,42 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    private static let passedLineSuffixRegex = try! NSRegularExpression(pattern: #"\s+passed\s+after\s+\S+\s+seconds?(?:\s+with\s+[^\r\n]+)?\.?$"#)
-    private static let failedLineSuffixRegex = try! NSRegularExpression(pattern: #"\s+failed\s+after\s+\S+\s+seconds?(?:\s+with\s+[^\r\n]+)?\.?$"#)
-    private static let skippedLineSuffixRegex = try! NSRegularExpression(pattern: #"\s+skipped(?:\.|:\s*[^\r\n]*)?$"#)
-
     private static func checkedAdd(_ a: Int, _ b: Int) -> Int? {
         let (sum, overflow) = a.addingReportingOverflow(b)
         return overflow ? nil : sum
     }
 
-    private static func matchesSuffix(_ regex: NSRegularExpression, in line: String) -> Bool {
-        let range = NSRange(line.startIndex..., in: line)
-        return regex.firstMatch(in: line, range: range) != nil
+    private static func parseOptionalInt(pattern: String, in text: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else {
+            return 0
+        }
+        guard let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return Int(text[range])
+    }
+
+    /// Classifies the event verb immediately following a Swift Testing test name:
+    /// `0` = passed/started/issue (ignore), `1` = failed, `2` = skipped/cancelled, `-1` = unrecognized.
+    private static func classifySwiftTestingStatus(_ status: Substring) -> Int {
+        if status == "skipped" || status == "skipped." || status.hasPrefix("skipped:") {
+            return 2
+        }
+        if status.hasPrefix("was cancelled after ") || status.hasPrefix("was canceled after ") {
+            return 2
+        }
+        if status.hasPrefix("failed after ") {
+            return 1
+        }
+        if status.hasPrefix("passed after ")
+            || status == "started."
+            || status == "started"
+            || status.hasPrefix("recorded an issue")
+            || status.hasPrefix("recorded a known issue") {
+            return 0
+        }
+        return -1
     }
 
     private static func classifySwiftTestingBlock(_ block: Substring) -> (failed: Int, skipped: Int) {
@@ -174,12 +198,12 @@ public enum FactoryRegisteredTestRunnerPolicy {
         var skipped = 0
         for rawLine in block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
             var line = rawLine.drop(while: { $0 == " " || $0 == "\t" })
-            if let first = line.unicodeScalars.first, !first.isASCII || (!CharacterSet.alphanumerics.contains(first) && first != "\"") {
-                let prefixEnd = line.firstIndex(where: { $0 == " " || $0 == "\t" })
-                if let prefixEnd {
+            if let first = line.unicodeScalars.first,
+               !first.isASCII || (!CharacterSet.alphanumerics.contains(first) && first != "\"") {
+                if let prefixEnd = line.firstIndex(where: { $0 == " " || $0 == "\t" }) {
                     let prefix = line[..<prefixEnd]
-                    let isSymbolToken = prefix.unicodeScalars.allSatisfy { !CharacterSet.alphanumerics.contains($0) && $0 != "\"" }
-                    if isSymbolToken {
+                    let scalars = prefix.unicodeScalars
+                    if scalars.count <= 8 && scalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) && $0 != "\"" }) {
                         line = line[prefixEnd...].drop(while: { $0 == " " || $0 == "\t" })
                     }
                 }
@@ -187,22 +211,79 @@ public enum FactoryRegisteredTestRunnerPolicy {
             guard line.hasPrefix("Test "),
                   !line.hasPrefix("Test Suite "),
                   !line.hasPrefix("Test Case "),
-                  !line.hasPrefix("Test run with ") else {
+                  !line.hasPrefix("Test run with "),
+                  !line.hasPrefix("Test run started") else {
                 continue
             }
-            var trimmed = String(line)
-            while let last = trimmed.last, last == " " || last == "\t" || last == "\r" {
-                trimmed.removeLast()
+            var end = line.endIndex
+            while end > line.startIndex {
+                let prev = line.index(before: end)
+                let ch = line[prev]
+                if ch == " " || ch == "\t" || ch == "\r" {
+                    end = prev
+                } else {
+                    break
+                }
             }
-            if matchesSuffix(passedLineSuffixRegex, in: trimmed) {
-                continue
-            } else if matchesSuffix(failedLineSuffixRegex, in: trimmed) {
-                failed += 1
-            } else if matchesSuffix(skippedLineSuffixRegex, in: trimmed) {
-                skipped += 1
+            let trimmed = line[..<end]
+            let afterTest = trimmed.dropFirst("Test ".count)
+            guard let firstChar = afterTest.first else { continue }
+            if firstChar != "\"" {
+                guard let firstSpace = afterTest.firstIndex(of: " ") else { continue }
+                let status = afterTest[afterTest.index(after: firstSpace)...]
+                let verdict = classifySwiftTestingStatus(status)
+                if verdict == 1 {
+                    failed += 1
+                } else if verdict == 2 {
+                    skipped += 1
+                }
+            } else {
+                var idx = afterTest.index(after: afterTest.startIndex)
+                while idx < afterTest.endIndex {
+                    if afterTest[idx] == "\"" {
+                        let next = afterTest.index(after: idx)
+                        if next < afterTest.endIndex && afterTest[next] == " " {
+                            let status = afterTest[afterTest.index(after: next)...]
+                            let verdict = classifySwiftTestingStatus(status)
+                            if verdict != -1 {
+                                if verdict == 1 {
+                                    failed += 1
+                                } else if verdict == 2 {
+                                    skipped += 1
+                                }
+                                break
+                            }
+                        }
+                    }
+                    idx = afterTest.index(after: idx)
+                }
             }
         }
         return (failed: failed, skipped: skipped)
+    }
+
+    private static func countXCTestFailedCases(in block: Substring) -> Int {
+        var failedCases = 0
+        for rawLine in block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            var line = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+            var end = line.endIndex
+            while end > line.startIndex {
+                let prev = line.index(before: end)
+                let ch = line[prev]
+                if ch == " " || ch == "\t" || ch == "\r" {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            line = line[..<end]
+            if line.hasPrefix("Test Case '"),
+               line.contains("' failed ("),
+               (line.hasSuffix("seconds).") || line.hasSuffix("seconds)") || line.hasSuffix("second).") || line.hasSuffix("second)")) {
+                failedCases += 1
+            }
+        }
+        return failedCases
     }
 
     /// Parses exact `(testsRun, testsPassed)` counts from runner stdout/stderr so zero-test suites
@@ -228,23 +309,42 @@ public enum FactoryRegisteredTestRunnerPolicy {
             var xcRun = 0
             var xcPassed = 0
             var xcFound = false
-            let topLevelXCTestPattern = #"(?m)^[ \t]*Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\r?\n[ \t]*Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\b"#
-            var finishedTopLevelCount = 0
+            let topLevelXCTestPattern = #"(?m)^[ \t]*Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\r?\n[ \t]*Executed[ \t]+(\d+)[ \t]+tests?,[ \t]+with[ \t]+(?:(\d+)[ \t]+tests?[ \t]+skipped[ \t]+and[ \t]+)?(\d+)[ \t]+failures?\b"#
             if let regex = try? NSRegularExpression(pattern: topLevelXCTestPattern) {
                 let matches = regex.matches(in: cleaned, range: fullRange)
-                finishedTopLevelCount = matches.count
-                if startedTopLevelCount > finishedTopLevelCount {
+                if startedTopLevelCount > matches.count {
                     return nil
                 }
+                var xcBlockStart = cleaned.startIndex
                 for match in matches {
-                    guard let executed = intGroup(1, in: match, text: cleaned),
-                          let failed = intGroup(3, in: match, text: cleaned) else {
-                        continue
+                    guard let matchRange = Range(match.range, in: cleaned),
+                          let executed = intGroup(1, in: match, text: cleaned),
+                          let assertionFailures = intGroup(3, in: match, text: cleaned) else {
+                        return nil
                     }
-                    let skipped = intGroup(2, in: match, text: cleaned) ?? 0
+                    let skipped: Int
+                    if match.range(at: 2).location != NSNotFound {
+                        guard let parsedSkipped = intGroup(2, in: match, text: cleaned) else {
+                            return nil
+                        }
+                        skipped = parsedSkipped
+                    } else {
+                        skipped = 0
+                    }
+                    let xcBlock = cleaned[xcBlockStart..<matchRange.lowerBound]
+                    xcBlockStart = matchRange.upperBound
                     let run = max(0, executed - skipped)
+                    let failedCaseLines = countXCTestFailedCases(in: xcBlock)
+                    let failedTests: Int
+                    if failedCaseLines > 0 {
+                        failedTests = min(run, failedCaseLines)
+                    } else if assertionFailures > 0 {
+                        failedTests = min(run, assertionFailures)
+                    } else {
+                        failedTests = 0
+                    }
                     guard let nextRun = checkedAdd(xcRun, run),
-                          let nextPassed = checkedAdd(xcPassed, max(0, run - failed)) else {
+                          let nextPassed = checkedAdd(xcPassed, max(0, run - failedTests)) else {
                         return nil
                     }
                     xcRun = nextRun
@@ -253,20 +353,47 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 }
             }
             if startedTopLevelCount == 0 && !xcFound {
-                let fallbackXCTestPattern = #"Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\b"#
+                let fallbackXCTestPattern = #"Executed[ \t]+(\d+)[ \t]+tests?,[ \t]+with[ \t]+(?:(\d+)[ \t]+tests?[ \t]+skipped[ \t]+and[ \t]+)?(\d+)[ \t]+failures?\b"#
                 if let regex = try? NSRegularExpression(pattern: fallbackXCTestPattern),
-                   let match = regex.matches(in: cleaned, range: fullRange).last,
-                   let executed = intGroup(1, in: match, text: cleaned),
-                   let failed = intGroup(3, in: match, text: cleaned) {
-                    let skipped = intGroup(2, in: match, text: cleaned) ?? 0
+                   let match = regex.matches(in: cleaned, range: fullRange).last {
+                    guard let executed = intGroup(1, in: match, text: cleaned),
+                          let assertionFailures = intGroup(3, in: match, text: cleaned) else {
+                        return nil
+                    }
+                    let skipped: Int
+                    if match.range(at: 2).location != NSNotFound {
+                        guard let parsedSkipped = intGroup(2, in: match, text: cleaned) else {
+                            return nil
+                        }
+                        skipped = parsedSkipped
+                    } else {
+                        skipped = 0
+                    }
                     let run = max(0, executed - skipped)
+                    let failedCaseLines = countXCTestFailedCases(in: cleaned[...])
+                    let failedTests: Int
+                    if failedCaseLines > 0 {
+                        failedTests = min(run, failedCaseLines)
+                    } else if assertionFailures > 0 {
+                        failedTests = min(run, assertionFailures)
+                    } else {
+                        failedTests = 0
+                    }
                     xcRun = run
-                    xcPassed = max(0, run - failed)
+                    xcPassed = max(0, run - failedTests)
                     xcFound = true
                 }
             }
 
-            let candidateTestRunPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]+\s+)?Test run with\b"#
+            let startedSwiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]{1,8}[ \t]+)?Test run started\.?[ \t]*$"#
+            let startedSwiftTestingCount: Int
+            if let startedSTRegex = try? NSRegularExpression(pattern: startedSwiftTestingPattern) {
+                startedSwiftTestingCount = startedSTRegex.numberOfMatches(in: cleaned, range: fullRange)
+            } else {
+                startedSwiftTestingCount = 0
+            }
+
+            let candidateTestRunPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]{1,8}[ \t]+)?Test run with\b"#
             let candidateTestRunCount: Int
             if let candidateRegex = try? NSRegularExpression(pattern: candidateTestRunPattern) {
                 candidateTestRunCount = candidateRegex.numberOfMatches(in: cleaned, range: fullRange)
@@ -278,10 +405,10 @@ public enum FactoryRegisteredTestRunnerPolicy {
             var stPassed = 0
             var stFound = false
             var stSawZeroTestFailure = false
-            let swiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]+\s+)?Test run with\s+(\d+)\s+tests?(?:\s+in\s+\d+\s+suites?)?\s+(passed|failed)\s+after\s+\S+\s+seconds?(?:\s+with\s+(\d+)\s+(?:known\s+issues?|issues?|warnings?)(?:\s*\([^)\r\n]*\))?)?\.?[ \t]*$"#
+            let swiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]{1,8}[ \t]+)?Test run with[ \t]+(\d+)[ \t]+tests?(?:[ \t]+in[ \t]+\d+[ \t]+suites?)?[ \t]+(passed|failed)[ \t]+after[ \t]+\S+[ \t]+seconds?(?:[ \t]+with[ \t]+(\d+)[ \t]+(?:known[ \t]+issues?|issues?|warnings?)(?:[ \t]*\([^)\r\n]*\))?)?\.?[ \t]*$"#
             if let summaryRegex = try? NSRegularExpression(pattern: swiftTestingPattern) {
                 let matches = summaryRegex.matches(in: cleaned, range: fullRange)
-                if candidateTestRunCount != matches.count {
+                if candidateTestRunCount != matches.count || startedSwiftTestingCount > matches.count {
                     return nil
                 }
                 var blockStart = cleaned.startIndex
@@ -291,8 +418,16 @@ public enum FactoryRegisteredTestRunnerPolicy {
                           let verdictRange = Range(match.range(at: 2), in: cleaned) else {
                         return nil
                     }
+                    let issues: Int?
+                    if match.range(at: 3).location != NSNotFound {
+                        guard let parsedIssues = intGroup(3, in: match, text: cleaned) else {
+                            return nil
+                        }
+                        issues = parsedIssues
+                    } else {
+                        issues = nil
+                    }
                     let verdict = String(cleaned[verdictRange])
-                    let issues = intGroup(3, in: match, text: cleaned)
                     let block = cleaned[blockStart..<matchRange.lowerBound]
                     blockStart = matchRange.upperBound
                     let blockCounts = classifySwiftTestingBlock(block)
@@ -317,7 +452,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
                         stPassed = nextPassed
                     }
                 }
-            } else if candidateTestRunCount > 0 {
+            } else if candidateTestRunCount > 0 || startedSwiftTestingCount > 0 {
                 return nil
             }
 
@@ -330,15 +465,16 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 totalPassed = max(0, totalRun - 1)
             }
             if totalRun > 0 && totalPassed == totalRun,
-               let failureBanner = try? NSRegularExpression(pattern: #"(?m)^Note: Some test targets reported failures:"#),
-               failureBanner.firstMatch(in: cleaned, range: fullRange) != nil {
+               cleaned.contains("Note: Some test targets reported failures:") {
                 return nil
             }
             return (run: totalRun, passed: totalPassed)
         case .pytest:
-            let passed = firstInt(pattern: #"(\d+)\s+passed\b"#, in: output) ?? 0
-            let failed = firstInt(pattern: #"(\d+)\s+failed\b"#, in: output) ?? 0
-            let errors = firstInt(pattern: #"(\d+)\s+error"#, in: output) ?? 0
+            guard let passed = parseOptionalInt(pattern: #"(\d+)\s+passed\b"#, in: output),
+                  let failed = parseOptionalInt(pattern: #"(\d+)\s+failed\b"#, in: output),
+                  let errors = parseOptionalInt(pattern: #"(\d+)\s+error"#, in: output) else {
+                return nil
+            }
             guard let partial = checkedAdd(passed, failed),
                   let total = checkedAdd(partial, errors) else {
                 return nil
@@ -891,6 +1027,7 @@ public actor FactoryJobCoordinator {
         if let capturedJobId {
             releaseActiveJobIfOwned(jobId: capturedJobId, expectedToken: capturedToken)
         }
+        guard reason != "app-quit" else { return }
         for paused in capturedPausedClaims {
             if let reply = try? await helper.recordPhase(
                 jobId: paused.claim.jobId,
