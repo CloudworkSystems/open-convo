@@ -505,10 +505,13 @@ public actor FactoryJobCoordinator {
     }
 
     private func noteTerminalIfEnded(jobId: String, status: EngineHelperFactoryJobStatus, revision: Int) {
-        // Mirrors CONVO-CORE/tca/bridge/src/factory/planner.ts:137-151: only `running` and `stopping`
-        // can transition to `stopped`; all other non-stopped states are already ended for Stop.
-        if status != .running && status != .stopping && status != .stopped {
+        // Record only genuinely ended non-stopped statuses; never treat `draft`, `running`,
+        // `stopping`, `exporting`, or `stopped` as ended.
+        switch status {
+        case .waitingApproval, .exported, .declined, .failed, .unknown, .disputed, .discarded:
             terminalJobStates[jobId] = (status: status, jobRevision: revision)
+        case .draft, .running, .stopping, .exporting, .stopped:
+            terminalJobStates.removeValue(forKey: jobId)
         }
     }
 
@@ -570,11 +573,6 @@ public actor FactoryJobCoordinator {
         if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
             return settled.transition
         }
-        if inFlightPhaseExecutions[jobId, default: 0] == 0,
-           inFlightRevisionOps[jobId, default: 0] == 0,
-           let terminal = terminalJobStates[jobId] {
-            throw FactoryCoordinatorError.jobAlreadyEnded(status: terminal.status, jobRevision: terminal.jobRevision)
-        }
         var attemptRev = expectedRevision
         var attempts = 0
         while true {
@@ -586,6 +584,18 @@ public actor FactoryJobCoordinator {
             } catch {
                 guard Self.isRevisionConflict(error) || Self.isInvalidTransition(error) else {
                     throw error
+                }
+                if case let EngineHelperV5Error.refused(_, _, details) = error, let pos = details?.job {
+                    noteKnownRevision(jobId: jobId, revision: pos.jobRevision)
+                    noteTerminalIfEnded(jobId: jobId, status: pos.status, revision: pos.jobRevision)
+                    switch pos.status {
+                    case .waitingApproval, .exported, .declined, .failed, .unknown, .disputed, .discarded:
+                        throw FactoryCoordinatorError.jobAlreadyEnded(status: pos.status, jobRevision: pos.jobRevision)
+                    case .draft, .exporting:
+                        throw error
+                    case .running, .stopping, .stopped:
+                        break
+                    }
                 }
                 if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
                     return settled.transition
@@ -610,12 +620,19 @@ public actor FactoryJobCoordinator {
                         return settled.transition
                     }
                 }
-                if let terminal = terminalJobStates[jobId] {
-                    throw FactoryCoordinatorError.jobAlreadyEnded(status: terminal.status, jobRevision: terminal.jobRevision)
+                if Self.isInvalidTransition(error) {
+                    if let terminal = terminalJobStates[jobId], terminal.jobRevision == attemptRev {
+                        throw FactoryCoordinatorError.jobAlreadyEnded(status: terminal.status, jobRevision: terminal.jobRevision)
+                    }
+                    terminalJobStates.removeValue(forKey: jobId)
+                    throw error
                 }
-                if Self.isRevisionConflict(error), attempts < 4, let known = latestKnownRevisions[jobId], known > attemptRev {
+                if attempts < 4, let known = latestKnownRevisions[jobId], known > attemptRev {
                     attemptRev = known
                     continue
+                }
+                if let terminal = terminalJobStates[jobId], terminal.jobRevision <= attemptRev {
+                    terminalJobStates.removeValue(forKey: jobId)
                 }
                 throw error
             }

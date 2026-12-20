@@ -327,7 +327,11 @@ struct EngineJoinFactoryTests {
           } else if (msg.operation === "factory.phase.record") {
             process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "factory.phase.record", outcome: "ok", jobId: msg.payload.jobId, status: "unknown", jobRevision: 3, failure: null, recorded: true, runsUpdated: true, reservationReleased: true, cleanupPending: false, coordinationPending: false, ledgerPending: false, approval: null }) + "\\n");
           } else if (msg.operation === "factory.stop") {
-            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "factory.stop", outcome: "refused", reason: "invalid-transition" }) + "\\n");
+            if (msg.payload?.expectedRevision !== 3) {
+              process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "factory.stop", outcome: "refused", reason: "revision-conflict", job: { jobId: msg.payload.jobId, status: "unknown", jobRevision: 3 } }) + "\\n");
+            } else {
+              process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "factory.stop", outcome: "refused", reason: "invalid-transition" }) + "\\n");
+            }
           } else if (msg.operation === "bye") {
             process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "bye", outcome: "ok" }) + "\\n");
             process.exit(0);
@@ -382,7 +386,7 @@ struct EngineJoinFactoryTests {
         await join.controls.shutDown()
     }
 
-    @Test("Startup reconcile records recovered terminal state and forwards refusal job position to WebView (Codex R6-F1, R6-F2)")
+    @Test("Startup reconcile records recovered terminal state, honors post-discard live status, ignores draft recovery, and forwards refusal job position (Codex R6-F1, R6-F2, R7-F1; Claude R7-P3-1)")
     @MainActor
     func webViewStopAfterStartupReconcileReturnsUnknownState() async throws {
         let node = try #require(Node.path, "node executable is required for supervised EngineJoin tests")
@@ -404,6 +408,11 @@ struct EngineJoinFactoryTests {
         let script = """
         import { createInterface } from "node:readline";
         const v5Ops = \(allOpsJSON);
+        const jobs = {
+          "job-rec": { status: "unknown", jobRevision: 3 },
+          "job-draft": { status: "draft", jobRevision: 2 },
+          "job-unseen": { status: "unknown", jobRevision: 5 },
+        };
         const rl = createInterface({ input: process.stdin });
         rl.on("line", (line) => {
           const msg = JSON.parse(line);
@@ -418,22 +427,70 @@ struct EngineJoinFactoryTests {
               operation: "factory.reconcile",
               outcome: "ok",
               factory: "ready",
-              reconciled: [{ jobId: "job-rec", from: "running", to: "unknown", jobRevision: 3, failure: "interrupted" }],
+              reconciled: [
+                { jobId: "job-rec", from: "running", to: "unknown", jobRevision: 3, failure: "interrupted" },
+                { jobId: "job-draft", from: "draft", to: "draft", jobRevision: 2, failure: null }
+              ],
               activeJobs: [],
               problems: [],
               ledgerPending: [],
               isLedgerReadable: true,
               truncated: false
             }) + "\\n");
+          } else if (msg.operation === "factory.discard") {
+            const jobId = msg.payload?.jobId;
+            const job = jobs[jobId];
+            if (!job || job.jobRevision !== msg.payload?.expectedRevision) {
+              process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "factory.discard", outcome: "refused", reason: "revision-conflict", job: job ? { jobId, status: job.status, jobRevision: job.jobRevision } : undefined }) + "\\n");
+            } else {
+              job.status = "discarded";
+              job.jobRevision += 1;
+              process.stdout.write(JSON.stringify({
+                v: 5,
+                requestId: msg.requestId,
+                operation: "factory.discard",
+                outcome: "ok",
+                jobId,
+                status: job.status,
+                jobRevision: job.jobRevision,
+                failure: null,
+                recorded: true,
+                runsUpdated: true,
+                reservationReleased: true,
+                cleanupPending: false,
+                coordinationPending: false,
+                ledgerPending: false
+              }) + "\\n");
+            }
           } else if (msg.operation === "factory.stop") {
-            if (msg.payload?.jobId === "job-unseen") {
+            const jobId = msg.payload?.jobId;
+            const job = jobs[jobId];
+            if (jobId === "job-unseen") {
               process.stdout.write(JSON.stringify({
                 v: 5,
                 requestId: msg.requestId,
                 operation: "factory.stop",
                 outcome: "refused",
                 reason: "invalid-transition",
-                job: { jobId: "job-unseen", status: "unknown", jobRevision: 5 }
+                job: { jobId: "job-unseen", status: job.status, jobRevision: job.jobRevision }
+              }) + "\\n");
+            } else if (job && msg.payload?.expectedRevision !== job.jobRevision) {
+              process.stdout.write(JSON.stringify({
+                v: 5,
+                requestId: msg.requestId,
+                operation: "factory.stop",
+                outcome: "refused",
+                reason: "revision-conflict",
+                job: { jobId, status: job.status, jobRevision: job.jobRevision }
+              }) + "\\n");
+            } else if (jobId === "job-draft") {
+              process.stdout.write(JSON.stringify({
+                v: 5,
+                requestId: msg.requestId,
+                operation: "factory.stop",
+                outcome: "refused",
+                reason: "invalid-transition",
+                message: "This build has not started yet."
               }) + "\\n");
             } else {
               process.stdout.write(JSON.stringify({
@@ -475,7 +532,7 @@ struct EngineJoinFactoryTests {
         #expect(await connection.status == .running(version: "0.1.0-test"))
 
         let reconciled = try await join.factoryCoordinator.reconcileOnHelperStart()
-        #expect(reconciled.reconciled.count == 1)
+        #expect(reconciled.reconciled.count == 2)
 
         // Recovered job stopped at current revision (3) and stale revision (1).
         for rev in [3.0, 1.0] {
@@ -515,6 +572,44 @@ struct EngineJoinFactoryTests {
             #expect(!detail.isEmpty)
         } else {
             Issue.record("Expected non-empty detail string for job-unseen")
+        }
+
+        // Claude R7-P3-1: recovered draft is NOT cached as ended; helper's own message is preserved.
+        let draftReq = DeskFactoryWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .stop,
+            payload: ["jobId": .string("job-draft"), "expectedRevision": .number(2)]
+        )
+        let draftResp = await join.factoryWebViewLane.handle(draftReq)
+        #expect(draftResp.outcome == .refused)
+        #expect(draftResp.fields["reason"] == .string("invalid-transition"))
+        #expect(draftResp.fields["detail"] == .string("This build has not started yet."))
+        #expect(draftResp.fields["status"] == nil)
+
+        // Codex R7-F1: native discard advances job-rec to discarded rev 4; stale Stop MUST report discarded rev 4.
+        let discarded = try await connection.runFactory { try await $0.discardJob(jobId: "job-rec", expectedRevision: 3) }
+        #expect(discarded.status == .discarded)
+        #expect(discarded.jobRevision == 4)
+        for staleRev in [1.0, 3.0] {
+            let afterDiscardReq = DeskFactoryWebViewRequest(
+                requestId: UUID(),
+                connectionId: "conn-1",
+                generation: 1,
+                operation: .stop,
+                payload: ["jobId": .string("job-rec"), "expectedRevision": .number(staleRev)]
+            )
+            let afterDiscardResp = await join.factoryWebViewLane.handle(afterDiscardReq)
+            #expect(afterDiscardResp.outcome == .refused)
+            #expect(afterDiscardResp.fields["reason"] == .string("invalid-transition"))
+            #expect(afterDiscardResp.fields["status"] == .string("discarded"))
+            #expect(afterDiscardResp.fields["jobRevision"] == .number(4))
+            if case .string(let detail) = afterDiscardResp.fields["detail"] {
+                #expect(detail.lowercased().contains("discarded"))
+            } else {
+                Issue.record("Expected discarded detail string for staleRev \(staleRev)")
+            }
         }
 
         #expect(await connection.status == .running(version: "0.1.0-test"))
