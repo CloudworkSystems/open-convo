@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import MachO
@@ -827,14 +828,97 @@ public enum FencedAgentWorkerKind: Equatable, Sendable {
     /// Any real provider CLI worker (e.g. "claude", "codex", "gemini", "muse").
     /// Unfenced override is ALWAYS refused before spawn in True Convo Test.
     case realProvider(id: String)
+    /// Closed allowlist of direct non-shell offline test runners (`swift-test`, `node-test`, `pytest`).
+    /// Unfenced override and any non-`none` network setting are ALWAYS refused before spawn.
+    case registeredTestRunner(id: String)
     /// Isolated simulated/fake worker for Test-mode unfenced override proof only.
     case simulatedTestWorker
+
+    public static let allowedTestRunnerIds: Set<String> = ["swift-test", "node-test", "pytest"]
 
     var providerIdForGates: String {
         switch self {
         case .realProvider(let id): return id
+        case .registeredTestRunner(let id): return "runner:\(id)"
         case .simulatedTestWorker: return "simulated-test"
         }
+    }
+}
+
+/// Single-attempt spend authorization binding one build phase attempt to one provider,
+/// route, and call ceiling (docs/plans/engine-join-factory.md). Never reused across phases.
+public struct FactoryPhaseSpendAuthorization: Equatable, Sendable {
+    public let authorizationId: String
+    public let jobId: String
+    public let phase: String
+    public let attempt: Int
+    public let providerId: String
+    public let chargeableRoute: String
+    public let callCeiling: Int
+
+    public init(authorizationId: String,
+                jobId: String,
+                phase: String,
+                attempt: Int,
+                providerId: String,
+                chargeableRoute: String,
+                callCeiling: Int) {
+        self.authorizationId = authorizationId
+        self.jobId = jobId
+        self.phase = phase
+        self.attempt = attempt
+        self.providerId = providerId
+        self.chargeableRoute = chargeableRoute
+        self.callCeiling = callCeiling
+    }
+}
+
+/// In-memory single-use registry ensuring each `FactoryPhaseSpendAuthorization` can authorize
+/// at most one phase launch and is cleared on sleep, lock, or teardown.
+public actor FactoryPhaseSpendRegistry {
+    private var authorized: [String: FactoryPhaseSpendAuthorization] = [:]
+    private var consumed: Set<String> = []
+
+    public init() {}
+
+    @discardableResult
+    public func register(_ authorization: FactoryPhaseSpendAuthorization) -> Bool {
+        guard !authorization.authorizationId.isEmpty,
+              authorization.callCeiling >= 1,
+              !consumed.contains(authorization.authorizationId),
+              authorized[authorization.authorizationId] == nil else {
+            return false
+        }
+        authorized[authorization.authorizationId] = authorization
+        return true
+    }
+
+    public func consume(_ authorization: FactoryPhaseSpendAuthorization,
+                        providerId: String,
+                        chargeableRoute: String?) throws {
+        let id = authorization.authorizationId
+        if consumed.contains(id) {
+            throw FencedAgentLaunchError.factoryPhaseSpendAlreadyConsumed
+        }
+        guard let registered = authorized[id],
+              registered == authorization,
+              registered.callCeiling >= 1,
+              registered.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                == providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
+        }
+        if let chargeableRoute {
+            guard registered.chargeableRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                == chargeableRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
+            }
+        }
+        authorized.removeValue(forKey: id)
+        consumed.insert(id)
+    }
+
+    public func revokeAll() {
+        authorized.removeAll()
     }
 }
 
@@ -881,6 +965,38 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
     public var baseURLOverrides: [String: String]
     /// Optional `tca-placeholder-*` key bindings validated by `FencedAgentEnvironmentRule.build`.
     public var placeholderBindings: [String: String]
+    /// Optional single-attempt spend authorization required for factory build/check phases.
+    public var factoryPhaseSpend: FactoryPhaseSpendAuthorization?
+    /// Optional runner-specific environment allowlist (only `PYTHONDONTWRITEBYTECODE=1` for registered test runners).
+    public var runnerEnvironment: [String: String]
+    /// Optional callback invoked when `ParticipantSupervisor` discovers the worker PGID.
+    public var onWorkerPgidDiscovered: (@Sendable (Int32) async -> Void)?
+
+    public static func == (lhs: FencedAgentJobRequest, rhs: FencedAgentJobRequest) -> Bool {
+        lhs.jobId == rhs.jobId
+            && lhs.workerKind == rhs.workerKind
+            && lhs.workerBinary == rhs.workerBinary
+            && lhs.workerArguments == rhs.workerArguments
+            && lhs.workDir == rhs.workDir
+            && lhs.readOnly == rhs.readOnly
+            && lhs.toolHome == rhs.toolHome
+            && lhs.providerHost == rhs.providerHost
+            && lhs.meteredChargeableRoute == rhs.meteredChargeableRoute
+            && lhs.isAutomaticFallback == rhs.isAutomaticFallback
+            && lhs.network == rhs.network
+            && lhs.proxyPorts == rhs.proxyPorts
+            && lhs.denySubprocessExec == rhs.denySubprocessExec
+            && lhs.allowedExecBinary == rhs.allowedExecBinary
+            && lhs.unfencedOverride == rhs.unfencedOverride
+            && lhs.writable == rhs.writable
+            && lhs.stdinData == rhs.stdinData
+            && lhs.maxCapturedStdoutBytes == rhs.maxCapturedStdoutBytes
+            && lhs.maxCapturedStdoutUTF16Units == rhs.maxCapturedStdoutUTF16Units
+            && lhs.baseURLOverrides == rhs.baseURLOverrides
+            && lhs.placeholderBindings == rhs.placeholderBindings
+            && lhs.factoryPhaseSpend == rhs.factoryPhaseSpend
+            && lhs.runnerEnvironment == rhs.runnerEnvironment
+    }
 
     public init(jobId: String,
                 workerKind: FencedAgentWorkerKind,
@@ -902,7 +1018,10 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
                 maxCapturedStdoutBytes: Int? = nil,
                 maxCapturedStdoutUTF16Units: Int? = nil,
                 baseURLOverrides: [String: String] = [:],
-                placeholderBindings: [String: String] = [:]) {
+                placeholderBindings: [String: String] = [:],
+                factoryPhaseSpend: FactoryPhaseSpendAuthorization? = nil,
+                runnerEnvironment: [String: String] = [:],
+                onWorkerPgidDiscovered: (@Sendable (Int32) async -> Void)? = nil) {
         self.jobId = jobId
         self.workerKind = workerKind
         self.workerBinary = workerBinary
@@ -924,6 +1043,9 @@ public struct FencedAgentJobRequest: Equatable, Sendable {
         self.maxCapturedStdoutUTF16Units = maxCapturedStdoutUTF16Units
         self.baseURLOverrides = baseURLOverrides
         self.placeholderBindings = placeholderBindings
+        self.factoryPhaseSpend = factoryPhaseSpend
+        self.runnerEnvironment = runnerEnvironment
+        self.onWorkerPgidDiscovered = onWorkerPgidDiscovered
     }
 }
 
@@ -950,6 +1072,14 @@ public enum FencedAgentLaunchError: Error, Equatable, Sendable {
     case unfencedSpawnerUnsupported
     /// F3: A read-only job (`writable: false`) must place its project in `readOnly` outside scratch `workDir`.
     case readOnlyJobRequiresDisjointReadOnlyFolder
+    /// Slice 6: Only `swift-test`, `node-test`, and `pytest` are permitted registered test runners.
+    case unsupportedTestRunner(id: String)
+    /// Slice 6: Registered test runners must stay strictly offline with zero proxy/env credentials.
+    case registeredTestRunnerRequiresOfflineNetwork
+    /// Slice 6: Single-attempt factory phase spend authorization is missing, mismatched, or revoked.
+    case factoryPhaseSpendNotAuthorized
+    /// Slice 6: Single-attempt factory phase spend authorization was already consumed.
+    case factoryPhaseSpendAlreadyConsumed
 }
 
 public struct FencedAgentSpawnSpec: Equatable, Sendable {
@@ -1483,7 +1613,20 @@ public actor FencedAgentLauncher {
     private let expectedFenceCode: String?
     private let requiredProtectedStorePaths: [String]
     private let processRegistry: FencedWorkerProcessRegistry?
+    private let factorySpendRegistry: FactoryPhaseSpendRegistry?
     private let runtimeDirResolver: @Sendable (String, String) throws -> [String]
+
+    /// Generates the internal per-phase snapshot ID (`fc-<sha256(jobId:phase:attempt).prefix(24)>`).
+    public nonisolated static func factorySnapshotId(jobId: String, phase: String, attempt: Int) -> String {
+        let digest = SHA256.hash(data: Data("\(jobId):\(phase):\(attempt)".utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "fc-" + hex.prefix(24)
+    }
+
+    /// True for internal factory staging snapshots filtered out of owner-facing Undo Jobs.
+    public nonisolated static func isInternalFactorySnapshotId(_ jobId: String) -> Bool {
+        jobId.lowercased().hasPrefix("fc-")
+    }
 
     /// Canonical writable folders currently locked by an active or uncleared worker.
     private var lockedWorkDirs: [String: String] = [:] // jobId -> canonicalWorkDir
@@ -1504,6 +1647,7 @@ public actor FencedAgentLauncher {
                 expectedFenceCode: String? = nil,
                 requiredProtectedStorePaths: [String] = [],
                 processRegistry: FencedWorkerProcessRegistry? = nil,
+                factorySpendRegistry: FactoryPhaseSpendRegistry? = nil,
                 runtimeDirResolver: @escaping @Sendable (String, String) throws -> [String] = { bin, h in
                     try FencedToolRuntimeResolver.resolveRuntimeDirectories(forBinary: bin, home: h)
                 }) {
@@ -1517,6 +1661,7 @@ public actor FencedAgentLauncher {
         self.expectedFenceCode = expectedFenceCode
         self.requiredProtectedStorePaths = requiredProtectedStorePaths
         self.processRegistry = processRegistry
+        self.factorySpendRegistry = factorySpendRegistry
         self.runtimeDirResolver = runtimeDirResolver
     }
 
@@ -1542,6 +1687,7 @@ public actor FencedAgentLauncher {
     /// worker mid-spawn is also terminated immediately upon returning from `spawn`.
     public func handleSystemSleep() async {
         sleepEpoch &+= 1
+        await factorySpendRegistry?.revokeAll()
         let running = activeHandles
         for (jobId, handle) in running {
             sleepInterruptedJobs.insert(jobId)
@@ -1582,8 +1728,23 @@ public actor FencedAgentLauncher {
                     inheritedEnvironment: [String] = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }) async throws -> FencedAgentRunOutcome {
         let startSleepEpoch = sleepEpoch
 
-        // 1. Requirement #5 & F5: Real provider workers are ALWAYS refused unfenced override BEFORE spawn,
-        //    and unsupported spawners are refused BEFORE consuming any single-use decision claim.
+        // 1. Requirement #5 & F5: Real provider and registered test runner workers are ALWAYS refused
+        //    unfenced override BEFORE spawn, and unsupported spawners are refused BEFORE claiming.
+        if case .registeredTestRunner(let runnerId) = request.workerKind {
+            guard FencedAgentWorkerKind.allowedTestRunnerIds.contains(runnerId) else {
+                throw FencedAgentLaunchError.unsupportedTestRunner(id: runnerId)
+            }
+            if request.unfencedOverride != nil {
+                throw FencedAgentLaunchError.realProviderUnfencedOverrideRefused(providerId: "runner:\(runnerId)")
+            }
+            guard request.network == "none",
+                  request.proxyPorts.isEmpty,
+                  request.baseURLOverrides.isEmpty,
+                  request.placeholderBindings.isEmpty,
+                  request.meteredChargeableRoute == nil else {
+                throw FencedAgentLaunchError.registeredTestRunnerRequiresOfflineNetwork
+            }
+        }
         if request.unfencedOverride != nil {
             if case .realProvider(let providerId) = request.workerKind {
                 throw FencedAgentLaunchError.realProviderUnfencedOverrideRefused(providerId: providerId)
@@ -1596,7 +1757,8 @@ public actor FencedAgentLauncher {
         // 2. Validate request paths BEFORE snapshot creation, host/spend checks, or simulated spawn.
         try validateRequestPaths(request)
 
-        // 3. Provider host approval & separate in-memory metered-route spend consent (Requirement #15).
+        // 3. Provider host approval, separate in-memory metered-route spend consent (Requirement #15),
+        //    and single-attempt factory phase spend authorization (Slice 6).
         if case .realProvider(let providerId) = request.workerKind, request.network != "none" {
             let trimmedHost = (request.providerHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedHost.isEmpty, hostApprovals.isApproved(providerId: providerId, host: trimmedHost) else {
@@ -1613,6 +1775,35 @@ public actor FencedAgentLauncher {
                   meteredSpend.isConfirmed(providerId: providerId, chargeableRoute: route, isAutomaticFallback: false) else {
                 throw FencedAgentLaunchError.meteredSpendNotConfirmed(providerId: providerId, route: route)
             }
+        }
+        if !request.runnerEnvironment.isEmpty {
+            guard case .registeredTestRunner = request.workerKind,
+                  request.runnerEnvironment.allSatisfy({ $0.key == "PYTHONDONTWRITEBYTECODE" && $0.value == "1" }) else {
+                throw FencedAgentLaunchError.environmentBuildFailed
+            }
+        }
+        if case .realProvider = request.workerKind,
+           Self.isInternalFactorySnapshotId(request.jobId),
+           request.factoryPhaseSpend == nil {
+            throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
+        }
+        if let spendAuth = request.factoryPhaseSpend {
+            guard let registry = factorySpendRegistry else {
+                throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
+            }
+            let actualChargeableRoute: String
+            if request.meteredChargeableRoute != nil {
+                actualChargeableRoute = "metered"
+            } else if request.network == "none" {
+                actualChargeableRoute = "none"
+            } else {
+                actualChargeableRoute = "subscription"
+            }
+            try await registry.consume(
+                spendAuth,
+                providerId: request.workerKind.providerIdForGates,
+                chargeableRoute: actualChargeableRoute
+            )
         }
 
         // 4. Requirement #10: Resolve and validate installed tool runtime directories (plus any
@@ -1700,7 +1891,7 @@ public actor FencedAgentLauncher {
             let toolName: String
             switch request.workerKind {
             case .realProvider(let id): toolName = id
-            case .simulatedTestWorker: toolName = "none"
+            case .registeredTestRunner, .simulatedTestWorker: toolName = "none"
             }
             let plannedProfile: FencedSeatbeltProfile
             do {
@@ -1755,6 +1946,7 @@ public actor FencedAgentLauncher {
                 extraPathDirs: resolvedInterpreterPathDirs,
                 baseURLOverrides: request.baseURLOverrides,
                 placeholderBindings: request.placeholderBindings,
+                runnerEnvironment: request.runnerEnvironment,
                 realHome: home
             ) else {
                 try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
@@ -1794,6 +1986,7 @@ public actor FencedAgentLauncher {
                 extraPathDirs: resolvedInterpreterPathDirs,
                 baseURLOverrides: request.baseURLOverrides,
                 placeholderBindings: request.placeholderBindings,
+                runnerEnvironment: request.runnerEnvironment,
                 realHome: home
             ) else {
                 try? await helper.finishSnapshot(jobId: request.jobId, status: "interrupted")
@@ -1846,9 +2039,17 @@ public actor FencedAgentLauncher {
         if let supPid = handle.supervisorPid {
             let registry = processRegistry
             let jobId = request.jobId
+            let onPgid = request.onWorkerPgidDiscovered
             registry?.record(jobId: jobId, supervisorPid: supPid)
             handle.setOnWorkerProcessGroup { workerPgid in
                 registry?.record(jobId: jobId, supervisorPid: supPid, workerPgid: workerPgid)
+                if let onPgid {
+                    Task { await onPgid(workerPgid) }
+                }
+            }
+        } else if let onPgid = request.onWorkerPgidDiscovered {
+            handle.setOnWorkerProcessGroup { workerPgid in
+                Task { await onPgid(workerPgid) }
             }
         }
 

@@ -1095,6 +1095,7 @@ public enum FencedAgentEnvironmentRule {
                              extraPathDirs: [String] = [],
                              baseURLOverrides: [String: String] = [:],
                              placeholderBindings: [String: String] = [:],
+                             runnerEnvironment: [String: String] = [:],
                              realHome: String = NSHomeDirectory()) -> [String]? {
         guard EngineHelperCommandLineRule.isValidPath(workDir),
               !FencedPathCanonicalizer.isBroadRoot(workDir, home: realHome),
@@ -1164,6 +1165,13 @@ public enum FencedAgentEnvironmentRule {
             result.append("\(key)=\(value)")
         }
 
+        for key in runnerEnvironment.keys.sorted() {
+            guard key == "PYTHONDONTWRITEBYTECODE", runnerEnvironment[key] == "1" else {
+                return nil
+            }
+            result.append("PYTHONDONTWRITEBYTECODE=1")
+        }
+
         return result
     }
 
@@ -1226,6 +1234,8 @@ public enum FencedAgentEnvironmentRule {
             } else if isAllowedBaseURLName(name), isPinnedLoopbackURL(value, allowPath: true) {
                 out.append("\(name)=\(value)")
             } else if isAllowedPlaceholderKeyName(name), value.hasPrefix(placeholderPrefix), value.count > placeholderPrefix.count {
+                out.append("\(name)=\(value)")
+            } else if name == "PYTHONDONTWRITEBYTECODE", value == "1" {
                 out.append("\(name)=\(value)")
             }
         }

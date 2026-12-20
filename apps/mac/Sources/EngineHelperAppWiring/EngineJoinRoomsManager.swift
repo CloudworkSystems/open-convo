@@ -32,9 +32,10 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            let reply = try await connection.runRooms {
-                try await $0.listRooms(cursor: afterCursor)
-            }
+            let reply = try await connection.runRoomsCumulative(
+                v4: { try await $0.listRooms(cursor: afterCursor) },
+                v5: { try await $0.listRooms(cursor: afterCursor) }
+            )
             let status: DeskRoomsStoreStatus = (afterCursor == nil && reply.rooms.isEmpty) ? .missing : .ready
             return .success(DeskRoomsListPage(
                 status: status,
@@ -52,9 +53,10 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            let reply = try await connection.runRooms {
-                try await $0.getRoom(roomId: roomId)
-            }
+            let reply = try await connection.runRoomsCumulative(
+                v4: { try await $0.getRoom(roomId: roomId) },
+                v5: { try await $0.getRoomV5(roomId: roomId, surface: .native).asV4Reply }
+            )
             return .success(Self.mapDetail(reply))
         } catch {
             return .failure(await mappedError(error))
@@ -71,16 +73,28 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.createRoom(
-                    roomId: roomId,
-                    title: title,
-                    agentsMayAddress: agentsMayAddress,
-                    turnBudget: turnBudget,
-                    domains: domains,
-                    parent: parent
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.createRoom(
+                        roomId: roomId,
+                        title: title,
+                        agentsMayAddress: agentsMayAddress,
+                        turnBudget: turnBudget,
+                        domains: domains,
+                        parent: parent
+                    )
+                },
+                v5: {
+                    try await $0.createRoom(
+                        roomId: roomId,
+                        title: title,
+                        agentsMayAddress: agentsMayAddress,
+                        turnBudget: turnBudget,
+                        domains: domains,
+                        parent: parent
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -98,17 +112,30 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.addRoomMember(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    name: name,
-                    lane: lane,
-                    model: model,
-                    folder: folder,
-                    speaksFor: speaksFor
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.addRoomMember(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        name: name,
+                        lane: lane,
+                        model: model,
+                        folder: folder,
+                        speaksFor: speaksFor
+                    )
+                },
+                v5: {
+                    try await $0.addRoomMember(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        name: name,
+                        lane: lane,
+                        model: model,
+                        folder: folder,
+                        speaksFor: speaksFor
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -141,13 +168,22 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.attachRoomFolder(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    folder: folder
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.attachRoomFolder(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        folder: folder
+                    )
+                },
+                v5: {
+                    try await $0.attachRoomFolder(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        folder: folder
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -161,13 +197,22 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.setRoomReadFirst(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    files: files
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.setRoomReadFirst(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        files: files
+                    )
+                },
+                v5: {
+                    try await $0.setRoomReadFirst(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        files: files
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -181,13 +226,22 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.setRoomDomains(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    domains: domains
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.setRoomDomains(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        domains: domains
+                    )
+                },
+                v5: {
+                    try await $0.setRoomDomains(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        domains: domains
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -201,13 +255,22 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.setRoomParent(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    parent: parent
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.setRoomParent(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        parent: parent
+                    )
+                },
+                v5: {
+                    try await $0.setRoomParent(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        parent: parent
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -221,13 +284,22 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .failure(setupError)
         }
         do {
-            _ = try await connection.runRooms {
-                try await $0.setRoomLead(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    name: name
-                )
-            }
+            _ = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.setRoomLead(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        name: name
+                    )
+                },
+                v5: {
+                    try await $0.setRoomLead(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        name: name
+                    )
+                }
+            )
             return await getRoom(roomId: roomId)
         } catch {
             return .failure(await mappedError(error))
@@ -244,14 +316,24 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
         do {
             let wireVerdict: EngineHelperRoomSubthreadVerdict = (verdict == .confirmed) ? .confirmed : .corrected
             let epochs = await coordinator.captureDispatchEpochs(for: roomId)
-            let reply = try await connection.runRooms {
-                try await $0.decideRoomSubthread(
-                    roomId: roomId,
-                    expectedRevision: expectedRevision,
-                    verdict: wireVerdict,
-                    note: note
-                )
-            }
+            let reply = try await connection.runRoomsCumulative(
+                v4: {
+                    try await $0.decideRoomSubthread(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        verdict: wireVerdict,
+                        note: note
+                    )
+                },
+                v5: {
+                    try await $0.decideRoomSubthread(
+                        roomId: roomId,
+                        expectedRevision: expectedRevision,
+                        verdict: wireVerdict,
+                        note: note
+                    )
+                }
+            )
             let startedFirstTurn: Bool
             if let nextPlan = reply.nextDeliveryPlan {
                 startedFirstTurn = await coordinator.dispatchPlannedDelivery(
@@ -274,12 +356,17 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
     }
 
     public func retryConnection() async {
-        // If Rooms settings were configured after launch while the helper is still running on
-        // Contract v1–v3, stop it cleanly first so `controls.retry()` restarts in Contract v4.
-        if roomsSetupErrorIfAny() == nil,
-           await connection.activeContractVersion != EngineHelperContractV4.version,
-           case .running = await connection.status {
-            await controls.shutDown()
+        // Keep a healthy Contract v5 helper running unless settings require an upgrade from v4->v5
+        // or the helper is on an older Contract v1–v3 version.
+        if roomsSetupErrorIfAny() == nil, case .running = await connection.status {
+            let active = await connection.activeContractVersion
+            let settings = currentSettings()
+            let wantsV5 = settings.factory != nil && settings.validatedFactoryLaunch() != nil
+            let needsRestart = (active != EngineHelperContractV4.version && active != EngineHelperContractV5.version)
+                || (wantsV5 && active != EngineHelperContractV5.version)
+            if needsRestart {
+                await controls.shutDown()
+            }
         }
         await controls.retry()
     }
@@ -288,6 +375,17 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
 
     private func roomsSetupErrorIfAny() -> DeskRoomManagerError? {
         let settings = currentSettings()
+        if let factory = settings.factory {
+            if let v5Refusal = factory.validateCumulativeV5Startup(
+                logbookPath: settings.logbookPath,
+                memorySettings: settings.memory,
+                fenceSettings: settings.fence,
+                roomsSettings: settings.rooms,
+                allowRealKeychain: false
+            ), v5Refusal != .notSet {
+                return .halfConfigured(v5Refusal.plainWords)
+            }
+        }
         guard let rooms = settings.rooms else {
             return .notSet
         }
@@ -404,6 +502,8 @@ public final class EngineJoinRoomsManager: DeskEngineRoomsProviding {
             return .versionMismatch(seen: seen)
         case .roomsRefused(let refusal):
             return refusal == .notSet ? .notSet : .halfConfigured(refusal.plainWords)
+        case .factoryRefused(let refusal):
+            return .halfConfigured(refusal.plainWords)
         case .fenceRefused(let refusal):
             return .halfConfigured(refusal.plainWords)
         case .memoryRefused(let refusal):

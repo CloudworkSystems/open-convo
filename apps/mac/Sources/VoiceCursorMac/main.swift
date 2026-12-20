@@ -11497,6 +11497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                   recoveryCompanion: Archive.recovery,
                                   log: { RunLog.write($0, $1) },
                                   roomsLane: engineJoin?.roomsWebViewLane,
+                                  factoryLane: engineJoin?.factoryWebViewLane,
                                   makeParticipantLane: LocalConversationLane.factory(for: AppIdentity.current, claude: claudeConversation))
         claudeConversation?.follow(session)
         deskSessionStorage = session

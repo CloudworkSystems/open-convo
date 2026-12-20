@@ -39,6 +39,8 @@ public final class EngineJoin {
         public static let toolHome = "EngineHelperToolHome"
         /// An isolated invented test meeting rooms folder (`--rooms-dir`), absolute; never `~/.tca/*` or `~/.dpi/*`.
         public static let roomsDir = "EngineHelperRoomsDir"
+        /// An isolated invented test build safe folder (`--factory-dir`), absolute; never `~/.tca/*` or `~/.dpi/*`.
+        public static let factoryDir = "EngineHelperFactoryDir"
         /// Optional verified Claude CLI path for fenced room seats in True Convo Test.
         public static let claudeBinary = "EngineHelperClaudeBinary"
         /// Optional verified Codex CLI path for fenced room seats in True Convo Test.
@@ -67,10 +69,18 @@ public final class EngineJoin {
     public let roomsManager: any DeskEngineRoomsProviding
     /// Gated WebView lane admitting ONLY the 6 non-authority room operations (Test only; nil in real app).
     public let roomsWebViewLane: any DeskRoomsWebViewLane
+    /// Single-active-job build coordinator for Contract v5 (Test only).
+    public let factoryCoordinator: FactoryJobCoordinator
+    /// Gated WebView lane admitting ONLY the 4 non-authority build-safe operations (Test only; nil in real app).
+    public let factoryWebViewLane: any DeskFactoryWebViewLane
     /// Invoked on the main actor when the Desk WebView sends zero-arg `rooms.manageOpen`
     /// so True Convo Test focuses `DeskRoomManageWindowController` (wired in PR 3 / PR 4).
     public var onOpenRoomManager: (@MainActor () -> Void)? {
         didSet { openManagerBox.set(onOpenRoomManager) }
+    }
+    /// Invoked on the main actor when the Desk WebView sends `factory.workOrderOpen`.
+    public var onOpenWorkOrder: (@MainActor ([String: String]) -> Void)? {
+        didSet { openWorkOrderBox.set(onOpenWorkOrder) }
     }
     private let connection: EngineHelperConnection
     private let currentSettings: @Sendable () -> EngineHelperSettings
@@ -85,6 +95,7 @@ public final class EngineJoin {
          workParent: URL? = nil,
          localModelRunner: (any RoomLocalModelDispatching)? = nil,
          cliPolicy: RoomCLILanePolicy = RoomCLILanePolicy(),
+         factoryCLIPolicy: FactoryBuilderCLILanePolicy = FactoryBuilderCLILanePolicy(),
          strictProxyTargets: [RoomAllowedProxyTarget] = [],
          log: @escaping @Sendable (_ event: String, _ detail: String) -> Void) {
         self.connection = connection
@@ -153,19 +164,57 @@ public final class EngineJoin {
                 await roomsManager?.retryConnection()
             }
         )
-        // Fire dead-PID crash recovery, 30-day prune loop, screen-lock teardown, and rooms reconciliation
-        // whenever the helper reaches `.running` — whether from launch `start()` OR a later owner `retry()`!
+        let factoryStaging = baseWork.appendingPathComponent("factory-staging", isDirectory: true).path
+        let factoryScratch = baseWork.appendingPathComponent("factory-jobs", isDirectory: true)
+        let factoryCoordinator = FactoryJobCoordinator(
+            helper: EngineHelperConnectionFactoryBridge(connection: connection),
+            spendRegistry: maintenance.factorySpendRegistry,
+            fencedLauncherProvider: {
+                await maintenance.makeRoomFencedLauncher(
+                    gates: gates,
+                    workspaceCenter: NSWorkspace.shared.notificationCenter
+                )
+            },
+            cliPolicy: factoryCLIPolicy,
+            strictProxyTargets: strictProxyTargets,
+            uploadGatekeeper: uploadGatekeeper,
+            stagingRoot: factoryStaging,
+            scratchParent: factoryScratch,
+            workspaceCenter: NSWorkspace.shared.notificationCenter
+        )
+        self.factoryCoordinator = factoryCoordinator
+        let openWorkOrderBox = OpenWorkOrderBox()
+        self.openWorkOrderBox = openWorkOrderBox
+        self.factoryWebViewLane = EngineJoinFactoryWebViewLane(
+            connection: connection,
+            coordinator: factoryCoordinator,
+            openWorkOrderBox: openWorkOrderBox,
+            currentSettings: currentSettings,
+            onRetryConnection: { [weak roomsManager] in
+                await roomsManager?.retryConnection()
+            }
+        )
+        // Fire dead-PID crash recovery, 30-day prune loop, screen-lock teardown, rooms reconciliation,
+        // and factory reconciliation whenever the helper reaches `.running` — whether from launch
+        // `start()` OR a later owner `retry()`.
         controls.onRunning = { [weak self] in
             self?.startFenceMaintenanceIfConfigured()
             self?.reconcileRoomsIfConfigured()
+            self?.reconcileFactoryIfConfigured()
         }
     }
 
     private let openManagerBox: OpenManagerBox
+    private let openWorkOrderBox: OpenWorkOrderBox
 
     /// Registers the native Room Manager opener called by zero-arg `rooms.manageOpen`.
     public func setRoomManagerOpener(_ opener: (@MainActor () -> Void)?) {
         onOpenRoomManager = opener
+    }
+
+    /// Registers the native Work Order sheet opener called by `factory.workOrderOpen`.
+    public func setWorkOrderOpener(_ opener: (@MainActor ([String: String]) -> Void)?) {
+        onOpenWorkOrder = opener
     }
 
     /// Configures verified no-history CLI lanes for fenced room seats in True Convo Test (PR 4 / trial).
@@ -176,6 +225,28 @@ public final class EngineJoin {
     /// Configures strict allowed loopback proxy targets for proxied room seats in True Convo Test (PR 4 / trial).
     public func configureRoomsProxyTargets(_ targets: [RoomAllowedProxyTarget]) async {
         await roomCoordinator.configureStrictProxyTargets(targets)
+    }
+
+    /// Configures verified writable builder / read-only checker CLI lanes for Contract v5 builds.
+    public func configureFactoryCLI(policy: FactoryBuilderCLILanePolicy) async {
+        await factoryCoordinator.configureCLI(policy: policy)
+    }
+
+    /// Configures strict allowed loopback proxy targets for proxied build phases.
+    public func configureFactoryProxyTargets(_ targets: [RoomAllowedProxyTarget]) async {
+        await factoryCoordinator.configureStrictProxyTargets(targets)
+    }
+
+    private func reconcileFactoryIfConfigured() {
+        guard currentSettings().factory != nil else { return }
+        let coordinator = self.factoryCoordinator
+        let log = self.log
+        Task {
+            if let result = try? await coordinator.reconcileOnHelperStart(),
+               !result.reconciled.isEmpty {
+                log("engine.factory.reconciled", "count=\(result.reconciled.count)")
+            }
+        }
     }
 
     private func reconcileRoomsIfConfigured() {
@@ -250,9 +321,13 @@ public final class EngineJoin {
         let rooms: EngineHelperRoomsSettings? = rawRoomsDir.isEmpty
             ? nil
             : EngineHelperRoomsSettings(roomsDir: rawRoomsDir, keysMode: .testKeychain)
+        let rawFactoryDir = path(SettingsKey.factoryDir)
+        let factory: EngineHelperFactorySettings? = rawFactoryDir.isEmpty
+            ? nil
+            : EngineHelperFactorySettings(factoryDir: rawFactoryDir, keysMode: .testKeychain)
         return EngineHelperSettings(nodePath: path(SettingsKey.node), helperPath: path(SettingsKey.helper),
                                     logbookPath: path(SettingsKey.logbook), memory: memory, fence: fence,
-                                    rooms: rooms,
+                                    rooms: rooms, factory: factory,
                                     stopAnswering: defaults.bool(forKey: SettingsKey.stopAnswering))
     }
 
@@ -292,6 +367,11 @@ public final class EngineJoin {
             codexBinary: codexBin.isEmpty ? nil : codexBin,
             providerHostOverride: isValidLoopbackProxy ? proxyHost : nil
         )
+        let factoryCLIPolicy = FactoryBuilderCLILanePolicy.defaultVerified(
+            claudeBinary: claudeBin.isEmpty ? nil : claudeBin,
+            codexBinary: codexBin.isEmpty ? nil : codexBin,
+            providerHostOverride: isValidLoopbackProxy ? proxyHost : nil
+        )
         log("engine.wiring.on", "")
         return EngineJoin(connection: connection,
                           currentSettings: readSettings,
@@ -299,6 +379,7 @@ public final class EngineJoin {
                           workParent: parent,
                           localModelRunner: localModelRunner,
                           cliPolicy: cliPolicy,
+                          factoryCLIPolicy: factoryCLIPolicy,
                           strictProxyTargets: proxyTargets,
                           log: log)
     }
@@ -325,9 +406,12 @@ public final class EngineJoin {
         let connection = self.connection
         let maintenance = self.fenceMaintenance
         let coordinator = self.roomCoordinator
+        let factoryCoordinator = self.factoryCoordinator
         let gates = self.roomGates
         Task.detached {
             gates.stopEndSignals()
+            await factoryCoordinator.stopSleepObserver()
+            await factoryCoordinator.tearDownActiveBuild(reason: "app-quit")
             await coordinator.stopSleepObserver()
             await coordinator.tearDownAllWorkers(reason: "app-quit")
             await maintenance.stopMaintenance()
@@ -345,6 +429,7 @@ public final class EngineJoin {
         case .memorySettingsRefused: return "memory-settings-refused"
         case .fenceSettingsRefused: return "fence-settings-refused"
         case .roomsSettingsRefused: return "rooms-settings-refused"
+        case .factorySettingsRefused: return "factory-settings-refused"
         case .notFound: return "not-found"
         case .starting: return "starting"
         case .running: return "running"
@@ -355,7 +440,7 @@ public final class EngineJoin {
 }
 
 /// Thread-safe holder for the native Room Manager opener closure.
-private final class OpenManagerBox: @unchecked Sendable {
+final class OpenManagerBox: @unchecked Sendable {
     private let lock = NSLock()
     private var opener: (@MainActor () -> Void)?
 
@@ -368,10 +453,31 @@ private final class OpenManagerBox: @unchecked Sendable {
     }
 }
 
+/// Thread-safe holder for the native Work Order sheet opener closure.
+final class OpenWorkOrderBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opener: (@MainActor ([String: String]) -> Void)?
+
+    func set(_ next: (@MainActor ([String: String]) -> Void)?) {
+        lock.withLock { opener = next }
+    }
+
+    func get() -> (@MainActor ([String: String]) -> Void)? {
+        lock.withLock { opener }
+    }
+}
+
+private enum RoomGetWireReply: Sendable {
+    case v4(EngineHelperRoomGetReply)
+    case v5(EngineHelperRoomGetReplyV5)
+}
+
 /// Gated WebView lane for True Convo Test meeting rooms.
 /// Admits ONLY the 6 non-authority operations (`rooms.list`, `rooms.get`, `rooms.say`,
 /// `rooms.stop`, `rooms.delivery.retry`, zero-arg `rooms.manageOpen`).
-private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked Sendable {
+/// Strips raw host paths (`folder`, `readFirst`, `members[].folder`, `events[].folder`,
+/// `events[].files`, `events[].member.folder`) from `rooms.get` responses before reaching WebView.
+final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked Sendable {
     private let connection: EngineHelperConnection
     private let coordinator: RoomTurnCoordinator
     private let openManagerBox: OpenManagerBox
@@ -396,6 +502,20 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
 
     private func roomsSetupRefusal(echo: HostEcho) -> HostResponse? {
         let settings = currentSettings()
+        if let factory = settings.factory {
+            if let v5Refusal = factory.validateCumulativeV5Startup(
+                logbookPath: settings.logbookPath,
+                memorySettings: settings.memory,
+                fenceSettings: settings.fence,
+                roomsSettings: settings.rooms,
+                allowRealKeychain: false
+            ), v5Refusal != .notSet {
+                return HostResponse(echo: echo, outcome: .refused, fields: [
+                    "reason": .string("half-configured"),
+                    "detail": .string(v5Refusal.plainWords),
+                ])
+            }
+        }
         guard let rooms = settings.rooms else {
             return HostResponse(echo: echo, outcome: .refused, fields: [
                 "reason": .string("not-set"),
@@ -462,9 +582,10 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                     guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
                     limit = n
                 }
-                let reply = try await connection.runRooms {
-                    try await $0.listRooms(domain: domain, parent: parentFilter, cursor: cursor, limit: limit)
-                }
+                let reply = try await connection.runRoomsCumulative(
+                    v4: { try await $0.listRooms(domain: domain, parent: parentFilter, cursor: cursor, limit: limit) },
+                    v5: { try await $0.listRooms(domain: domain, parent: parentFilter, cursor: cursor, limit: limit) }
+                )
                 let roomsJSON: [JSONValue] = reply.rooms.map { room in
                     var obj: [String: JSONValue] = [
                         "roomId": .string(room.roomId),
@@ -509,10 +630,16 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                     guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
                     limit = n
                 }
-                let reply = try await connection.runRooms {
-                    try await $0.getRoom(roomId: roomId, afterSeq: afterSeq, limit: limit)
+                let wireReply = try await connection.runRoomsCumulative(
+                    v4: { RoomGetWireReply.v4(try await $0.getRoom(roomId: roomId, afterSeq: afterSeq, limit: limit)) },
+                    v5: { RoomGetWireReply.v5(try await $0.getRoomV5(roomId: roomId, afterSeq: afterSeq, limit: limit, surface: .webview)) }
+                )
+                switch wireReply {
+                case .v4(let reply):
+                    return .ok(request.echo, Self.encodeRoomGet(reply))
+                case .v5(let replyV5):
+                    return .ok(request.echo, Self.encodeRoomGet(replyV5.asV4Reply, buildProposals: replyV5.buildProposals))
                 }
-                return .ok(request.echo, Self.encodeRoomGet(reply))
 
             case .say:
                 let allowedKeys: Set<String> = ["roomId", "body", "expectedRevision"]
@@ -682,6 +809,11 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
                 "reason": .string("half-configured"),
                 "detail": .string(refusal.plainWords),
             ])
+        case .factoryRefused(let refusal):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
         case .fenceRefused(let refusal):
             return HostResponse(echo: echo, outcome: .refused, fields: [
                 "reason": .string("half-configured"),
@@ -724,17 +856,18 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
         var obj: [String: JSONValue] = [
             "name": .string(m.name),
             "kind": .string(m.kind.rawValue),
+            "hasFolder": .bool(m.folder != nil),
         ]
         if let lane = m.lane { obj["lane"] = .string(lane) }
         if let model = m.model { obj["model"] = .string(model) }
-        if let folder = m.folder { obj["folder"] = .string(folder) }
         if let speaksFor = m.speaksFor { obj["speaksFor"] = .string(speaksFor) }
         if let generation = m.generation { obj["generation"] = .number(Double(generation)) }
         if let joinedSeq = m.joinedSeq { obj["joinedSeq"] = .number(Double(joinedSeq)) }
         return .object(obj)
     }
 
-    private static func encodeRoomGet(_ reply: EngineHelperRoomGetReply) -> [String: JSONValue] {
+    static func encodeRoomGet(_ reply: EngineHelperRoomGetReply,
+                              buildProposals: [EngineHelperWorkOrderProposalEntryV5]? = nil) -> [String: JSONValue] {
         let membersJSON: [JSONValue] = reply.members.map(Self.encodeRoomMember)
         let pendingJSON: [JSONValue] = reply.pendingDeliveries.map { p in
             .object([
@@ -772,9 +905,7 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
             if let turnBudget = ev.turnBudget { obj["turnBudget"] = .number(Double(turnBudget)) }
             if let member = ev.member { obj["member"] = Self.encodeRoomMember(member) }
             if let name = ev.name { obj["name"] = .string(name) }
-            if let folder = ev.folder { obj["folder"] = .string(folder) }
             if let domains = ev.domains { obj["domains"] = .array(domains.map(JSONValue.string)) }
-            if let files = ev.files { obj["files"] = .array(files.map(JSONValue.string)) }
             if let parent = ev.parent { obj["parent"] = .string(parent) }
             if let from = ev.from {
                 var f: [String: JSONValue] = ["name": .string(from.name), "kind": .string(from.kind.rawValue)]
@@ -805,9 +936,9 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
             "agentsMayAddress": .bool(reply.agentsMayAddress),
             "turnBudget": .number(Double(reply.turnBudget)),
             "turnsUsed": .number(Double(reply.turnsUsed)),
+            "hasFolder": .bool(reply.folder != nil),
             "members": .array(membersJSON),
             "domains": .array(reply.domains.map(JSONValue.string)),
-            "readFirst": .array(reply.readFirst.map(JSONValue.string)),
             "pendingDeliveries": .array(pendingJSON),
             "unknownDeliveries": .array(unknownJSON),
             "pendingSubthreads": .array(pendingSubthreadsJSON),
@@ -815,7 +946,6 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
             "truncated": .bool(reply.truncated),
         ]
         if let lead = reply.lead { fields["lead"] = .string(lead) }
-        if let folder = reply.folder { fields["folder"] = .string(folder) }
         if let parent = reply.parent { fields["parent"] = .string(parent) }
         if let origin = reply.origin {
             fields["origin"] = .object([
@@ -831,7 +961,321 @@ private final class EngineJoinRoomsWebViewLane: DeskRoomsWebViewLane, @unchecked
         }
         if let halted = reply.halted { fields["halted"] = .array(halted.map(JSONValue.string)) }
         if let nextAfterSeq = reply.nextAfterSeq { fields["nextAfterSeq"] = .number(Double(nextAfterSeq)) }
+        if let buildProposals {
+            fields["buildProposals"] = .array(buildProposals.map { prop in
+                var p: [String: JSONValue] = [
+                    "proposalId": .string(prop.proposalId),
+                    "roomId": .string(prop.roomId),
+                    "roomRevision": .number(Double(prop.roomRevision)),
+                    "ownerMessageSeq": .number(Double(prop.ownerMessageSeq)),
+                    "deliveryAttempt": .number(Double(prop.deliveryAttempt)),
+                    "status": .string(prop.status.rawValue),
+                    "hasTask": .bool(prop.hasTask),
+                    "proofCount": .number(Double(prop.proofCount)),
+                ]
+                if let leadSeat = prop.leadSeat { p["leadSeat"] = .string(leadSeat) }
+                if let drafter = prop.drafter { p["drafter"] = .string(drafter) }
+                return .object(p)
+            })
+        }
         return fields
+    }
+}
+
+/// Gated WebView lane for True Convo Test build-safe (factory) operations.
+/// Admits ONLY the 4 non-authority operations (`factory.list`, `factory.get`,
+/// `factory.stop`, `factory.workOrderOpen`) and emits metadata summaries only.
+private final class EngineJoinFactoryWebViewLane: DeskFactoryWebViewLane, @unchecked Sendable {
+    private let connection: EngineHelperConnection
+    private let coordinator: FactoryJobCoordinator
+    private let openWorkOrderBox: OpenWorkOrderBox
+    private let currentSettings: @Sendable () -> EngineHelperSettings
+    private let onRetryConnection: @Sendable () async -> Void
+
+    init(connection: EngineHelperConnection,
+         coordinator: FactoryJobCoordinator,
+         openWorkOrderBox: OpenWorkOrderBox,
+         currentSettings: @escaping @Sendable () -> EngineHelperSettings,
+         onRetryConnection: @escaping @Sendable () async -> Void) {
+        self.connection = connection
+        self.coordinator = coordinator
+        self.openWorkOrderBox = openWorkOrderBox
+        self.currentSettings = currentSettings
+        self.onRetryConnection = onRetryConnection
+    }
+
+    func handleWindowClosed() async {
+        await coordinator.tearDownActiveBuild(reason: "window-closed")
+    }
+
+    private func factorySetupRefusal(echo: HostEcho) -> HostResponse? {
+        let settings = currentSettings()
+        guard let factory = settings.factory else {
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("not-set"),
+            ])
+        }
+        guard let refusal = factory.validateCumulativeV5Startup(
+            logbookPath: settings.logbookPath,
+            memorySettings: settings.memory,
+            fenceSettings: settings.fence,
+            roomsSettings: settings.rooms,
+            allowRealKeychain: false
+        ) else {
+            return nil
+        }
+        if refusal == .notSet {
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("not-set"),
+            ])
+        }
+        return HostResponse(echo: echo, outcome: .refused, fields: [
+            "reason": .string("half-configured"),
+            "detail": .string(refusal.plainWords),
+        ])
+    }
+
+    func handle(_ request: DeskFactoryWebViewRequest) async -> HostResponse {
+        do {
+            switch request.operation {
+            case .list:
+                let allowedKeys: Set<String> = ["roomId", "cursor", "limit", "retryConnection"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                var shouldRetryConnection = false
+                if let raw = request.payload["retryConnection"] {
+                    guard case .bool(let flag) = raw else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    shouldRetryConnection = flag
+                }
+                if let setupRefusal = factorySetupRefusal(echo: request.echo) {
+                    return setupRefusal
+                }
+                if shouldRetryConnection {
+                    await onRetryConnection()
+                }
+                var roomId: String? = nil
+                if let raw = request.payload["roomId"] {
+                    guard let s = raw.stringValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    roomId = s
+                }
+                var cursor: String? = nil
+                if let raw = request.payload["cursor"] {
+                    guard let s = raw.stringValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    cursor = s
+                }
+                var limit: Int? = nil
+                if let raw = request.payload["limit"] {
+                    guard let n = raw.safeIntegerValue else { return .refused(.malformedEnvelope, echo: request.echo) }
+                    limit = n
+                }
+                let reply = try await connection.runFactory {
+                    try await $0.listJobs(roomId: roomId, cursor: cursor, limit: limit)
+                }
+                var fields: [String: JSONValue] = [
+                    "jobs": .array(reply.jobs.map(Self.encodeJobSummary)),
+                    "truncated": .bool(reply.truncated),
+                ]
+                if let nextCursor = reply.nextCursor {
+                    fields["nextCursor"] = .string(nextCursor)
+                }
+                return .ok(request.echo, fields)
+
+            case .get:
+                let allowedKeys: Set<String> = ["jobId"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                guard let jobId = request.payload["jobId"]?.stringValue, !jobId.isEmpty else {
+                    return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                if let setupRefusal = factorySetupRefusal(echo: request.echo) {
+                    return setupRefusal
+                }
+                let reply = try await connection.runFactory {
+                    try await $0.getJobWebView(jobId: jobId)
+                }
+                return .ok(request.echo, [
+                    "surface": .string(reply.surface.rawValue),
+                    "job": Self.encodeJobSummary(reply.job),
+                ])
+
+            case .stop:
+                let allowedKeys: Set<String> = ["jobId", "expectedRevision"]
+                guard Set(request.payload.keys).isSubset(of: allowedKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                guard let jobId = request.payload["jobId"]?.stringValue, !jobId.isEmpty,
+                      let expectedRevision = request.payload["expectedRevision"]?.safeIntegerValue else {
+                    return .refused(.malformedEnvelope, echo: request.echo)
+                }
+                if let setupRefusal = factorySetupRefusal(echo: request.echo) {
+                    return setupRefusal
+                }
+                let transition = try await coordinator.stopBuild(jobId: jobId, expectedRevision: expectedRevision)
+                var fields: [String: JSONValue] = [
+                    "jobId": .string(transition.jobId),
+                    "status": .string(transition.status.rawValue),
+                    "jobRevision": .number(Double(transition.jobRevision)),
+                    "recorded": .bool(transition.recorded),
+                    "reservationReleased": .bool(transition.reservationReleased),
+                    "cleanupPending": .bool(transition.cleanupPending),
+                    "coordinationPending": .bool(transition.coordinationPending),
+                ]
+                if let failure = transition.failure { fields["failure"] = .string(failure.rawValue) }
+                if let runsUpdated = transition.runsUpdated { fields["runsUpdated"] = .bool(runsUpdated) }
+                if let ledgerPending = transition.ledgerPending { fields["ledgerPending"] = .bool(ledgerPending) }
+                return .ok(request.echo, fields)
+
+            case .workOrderOpen:
+                guard Set(request.payload.keys).isSubset(of: DeskFactoryWebViewRequestDecoder.workOrderOpenPayloadKeys) else {
+                    return .refused(.unknownField, echo: request.echo)
+                }
+                var params: [String: String] = [:]
+                for (key, value) in request.payload {
+                    guard let text = value.stringValue else {
+                        return .refused(.malformedEnvelope, echo: request.echo)
+                    }
+                    params[key] = text
+                }
+                let immutableParams = params
+                let opener = openWorkOrderBox.get()
+                await MainActor.run { opener?(immutableParams) }
+                return .ok(request.echo, ["opened": .bool(opener != nil)])
+            }
+        } catch let v5Err as EngineHelperV5Error {
+            let status = await connection.status
+            switch v5Err {
+            case .refused(let reason, _, let details):
+                return mapRefusalReason(reason, details: details, echo: request.echo, status: status)
+            case .helper(let helperErr):
+                return mapHelperError(helperErr, echo: request.echo, status: status)
+            case .undoConflict:
+                return HostResponse(echo: request.echo, outcome: .refused, fields: [
+                    "reason": .string("undo-conflict"),
+                ])
+            }
+        } catch let helperErr as EngineHelperError {
+            let status = await connection.status
+            return mapHelperError(helperErr, echo: request.echo, status: status)
+        } catch {
+            let status = await connection.status
+            return Self.mapStatusFallback(status, echo: request.echo)
+        }
+    }
+
+    private func mapRefusalReason(_ reason: String,
+                                  details: EngineHelperFactoryRefusalDetails?,
+                                  echo: HostEcho,
+                                  status: EngineHelperStatus) -> HostResponse {
+        if reason == "build-deferred-slice-6" {
+            if let setupRefusal = factorySetupRefusal(echo: echo) {
+                return setupRefusal
+            }
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("disconnected"),
+            ])
+        }
+        if reason == "unsupported-version" {
+            let seen: Int
+            if case .versionMismatch(let s) = status { seen = s } else { seen = 4 }
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("version-mismatch"),
+                "seenVersion": .number(Double(seen)),
+            ])
+        }
+        let message = (details?.message.flatMap { $0.isEmpty ? nil : $0 })
+            ?? EngineHelperRefusalReasonV5.plainWords(for: reason, operation: echo.operation)
+        return HostResponse(echo: echo, outcome: .refused, fields: [
+            "reason": .string(reason),
+            "detail": .string(message),
+        ])
+    }
+
+    private func mapHelperError(_ err: EngineHelperError, echo: HostEcho, status: EngineHelperStatus) -> HostResponse {
+        switch err {
+        case .refused(let reason):
+            return mapRefusalReason(reason, details: nil, echo: echo, status: status)
+        case .stuck:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("timeout"),
+            ])
+        case .stopped:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("stopped"),
+            ])
+        case .notRunning:
+            return Self.mapStatusFallback(status, echo: echo)
+        case .badReply:
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("disconnected"),
+            ])
+        }
+    }
+
+    private static func mapStatusFallback(_ status: EngineHelperStatus, echo: HostEcho) -> HostResponse {
+        switch status {
+        case .stopped:
+            return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("stopped")])
+        case .versionMismatch(let seen):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("version-mismatch"),
+                "seenVersion": .number(Double(seen)),
+            ])
+        case .factoryRefused(let refusal):
+            if refusal == .notSet {
+                return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("not-set")])
+            }
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
+        case .roomsRefused(let refusal):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
+        case .fenceRefused(let refusal):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
+        case .memoryRefused(let refusal):
+            return HostResponse(echo: echo, outcome: .refused, fields: [
+                "reason": .string("half-configured"),
+                "detail": .string(refusal.plainWords),
+            ])
+        case .notSet:
+            return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("not-set")])
+        case .notStarted, .notFound, .starting, .running:
+            return HostResponse(echo: echo, outcome: .refused, fields: ["reason": .string("disconnected")])
+        }
+    }
+
+    private static func encodeJobSummary(_ job: EngineHelperFactoryJobSummary) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "jobId": .string(job.jobId),
+            "title": .string(job.title),
+            "roomId": .string(job.roomId),
+            "kind": .string(job.kind.rawValue),
+            "status": .string(job.status.rawValue),
+            "jobRevision": .number(Double(job.jobRevision)),
+            "round": .number(Double(job.round)),
+            "steps": .object([
+                "total": .number(Double(job.steps.total)),
+                "passed": .number(Double(job.steps.passed)),
+                "failed": .number(Double(job.steps.failed)),
+            ]),
+            "changedFileCount": .number(Double(job.changedFileCount)),
+            "canOpenBuild": .bool(job.canOpenBuild),
+            "createdAt": .string(job.createdAt),
+            "updatedAt": .string(job.updatedAt),
+        ]
+        if let phase = job.phase { obj["phase"] = .string(phase) }
+        if let testsRun = job.testsRun { obj["testsRun"] = .number(Double(testsRun)) }
+        if let testsPassed = job.testsPassed { obj["testsPassed"] = .number(Double(testsPassed)) }
+        if let failure = job.failure { obj["failure"] = .string(failure.rawValue) }
+        return .object(obj)
     }
 }
 

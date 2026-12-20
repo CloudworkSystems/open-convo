@@ -1,0 +1,301 @@
+import DeskHost
+@testable import DeskWindowKit
+@testable import EngineHelperAppWiring
+import EngineHelperClient
+@testable import EngineHelperDeskControls
+import Foundation
+import Testing
+import TrueConvoIdentity
+
+@Suite("EngineJoin Factory wiring, WebView rooms path stripping, and fc-* snapshot filtering")
+struct EngineJoinFactoryTests {
+    @Test("Real shipping app gets nil from EngineJoin.make even when EngineHelperFactoryDir is set")
+    @MainActor
+    func realAppNeverEnablesFactoryWiring() throws {
+        let suite = "com.trueconvo.test.enginejoin-factory-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("/tmp/invented-factory", forKey: EngineJoin.SettingsKey.factoryDir)
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("ejf-real-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let paths = DeskPaths(applicationSupport: base)
+        let joined = EngineJoin.make(
+            for: .release,
+            paths: paths,
+            executable: URL(fileURLWithPath: "/usr/bin/true"),
+            defaults: defaults,
+            localRoomBridge: nil,
+            log: { _, _ in }
+        )
+        #expect(joined == nil)
+    }
+
+    @Test("EngineJoin.settings parses EngineHelperFactoryDir and protects v5 store, lock, reservations, coordination dir, and SQLite journals")
+    func parsesFactoryDirAndProtectsV5Stores() throws {
+        let suite = "com.trueconvo.test.enginejoin-factory-settings-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("ejf-set-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.path
+        defaults.set("/opt/homebrew/bin/node", forKey: EngineJoin.SettingsKey.node)
+        defaults.set("/Users/invented/engine/main.js", forKey: EngineJoin.SettingsKey.helper)
+        defaults.set("\(root)/trace.db", forKey: EngineJoin.SettingsKey.logbook)
+        defaults.set("\(root)/vault", forKey: EngineJoin.SettingsKey.vault)
+        defaults.set("\(root)/memory.db", forKey: EngineJoin.SettingsKey.memoryDb)
+        defaults.set("\(root)/decisions", forKey: EngineJoin.SettingsKey.decisionsDir)
+        defaults.set("\(root)/decisions-store.json", forKey: EngineJoin.SettingsKey.decisionsStore)
+        defaults.set("\(root)/snapshots", forKey: EngineJoin.SettingsKey.snapshotsDir)
+        defaults.set("\(root)/rooms", forKey: EngineJoin.SettingsKey.roomsDir)
+        defaults.set("\(root)/factory", forKey: EngineJoin.SettingsKey.factoryDir)
+
+        let parsed = EngineJoin.settings(from: defaults)
+        #expect(parsed.factory?.factoryDir == "\(root)/factory")
+        #expect(parsed.factory?.keysMode == .testKeychain)
+        let protected = EngineJoin.requiredProtectedStorePaths(for: parsed)
+        let canonicalRoot = realpath(root, nil).map { ptr -> String in
+            defer { free(ptr) }
+            return String(cString: ptr)
+        } ?? root
+        #expect(protected.contains("\(canonicalRoot)/factory") || protected.contains("\(root)/factory"))
+        #expect(protected.contains("\(canonicalRoot)/factory/factory.lock"))
+        #expect(protected.contains("\(canonicalRoot)/factory/_reservations.sealed"))
+        #expect(protected.contains("\(canonicalRoot)/trace.db-journal"))
+        #expect(protected.contains("\(canonicalRoot)/memory.db-journal"))
+        #expect(protected.contains(where: { $0.contains("convo-core-factory-coord") }))
+        #expect(EngineJoin.logName(.factorySettingsRefused("bad")) == "factory-settings-refused")
+        #expect(DeskEngineStatusWording.offersRetry(.factorySettingsRefused("bad")))
+    }
+
+    @Test("EngineJoinRoomsWebViewLane.encodeRoomGet strips raw host paths and emits metadata-only buildProposals")
+    func webViewRoomGetStripsRawHostPaths() throws {
+        let json = """
+        {
+          "roomId": "build-room",
+          "roomRevision": 3,
+          "title": "Build Room",
+          "agentsMayAddress": false,
+          "turnBudget": 6,
+          "turnsUsed": 1,
+          "lead": "claude",
+          "folder": "/Users/owner/secret-project",
+          "domains": ["mac"],
+          "parent": null,
+          "readFirst": ["README.md", "/Users/owner/secret-project/notes.md"],
+          "origin": null,
+          "intent": null,
+          "members": [
+            { "name": "claude", "kind": "lane", "lane": "claude", "model": "sonnet", "folder": "/Users/owner/secret-member" }
+          ],
+          "halted": null,
+          "pendingDeliveries": [],
+          "unknownDeliveries": [],
+          "pendingSubthreads": [],
+          "events": [
+            {
+              "seq": 1,
+              "id": "e1",
+              "at": "2026-12-19T00:00:00.000Z",
+              "type": "attached",
+              "folder": "/Users/owner/event-folder",
+              "files": ["secrets/a.md"],
+              "member": { "name": "claude", "kind": "lane", "lane": "claude", "folder": "/Users/owner/event-member-folder" }
+            }
+          ],
+          "buildProposals": [
+            {
+              "proposalId": "prop-1",
+              "roomId": "build-room",
+              "roomRevision": 3,
+              "ownerMessageSeq": 1,
+              "leadSeat": "claude",
+              "deliveryAttempt": 1,
+              "status": "ready",
+              "drafter": "claude",
+              "hasTask": true,
+              "proofCount": 2,
+              "lead": { "seatName": "claude", "lane": "claude", "model": "sonnet" },
+              "notice": "internal notice",
+              "task": "secret task body",
+              "proof": ["proof 1", "proof 2"]
+            }
+          ],
+          "truncated": false,
+          "nextAfterSeq": null
+        }
+        """
+        let v5 = try JSONDecoder().decode(EngineHelperRoomGetReplyV5.self, from: Data(json.utf8))
+        let encoded = EngineJoinRoomsWebViewLane.encodeRoomGet(v5.asV4Reply, buildProposals: v5.buildProposals)
+        let encodedText = String(decoding: JSONValue.object(encoded).canonicalData(), as: UTF8.self)
+
+        #expect(encoded["folder"] == nil)
+        #expect(encoded["readFirst"] == nil)
+        #expect(encoded["hasFolder"] == .bool(true))
+        #expect(!encodedText.contains("/Users/owner/secret-project"))
+        #expect(!encodedText.contains("/Users/owner/secret-member"))
+        #expect(!encodedText.contains("/Users/owner/event-folder"))
+        #expect(!encodedText.contains("/Users/owner/event-member-folder"))
+        #expect(!encodedText.contains("secrets/a.md"))
+        #expect(!encodedText.contains("secret task body"))
+        #expect(!encodedText.contains("internal notice"))
+        #expect(!encodedText.contains("proof 1"))
+
+        guard case .array(let props)? = encoded["buildProposals"],
+              case .object(let prop0)? = props.first else {
+            Issue.record("Expected metadata-only buildProposals")
+            return
+        }
+        #expect(prop0["proposalId"] == .string("prop-1"))
+        #expect(prop0["hasTask"] == .bool(true))
+        #expect(prop0["proofCount"] == .number(2))
+        #expect(prop0["task"] == nil)
+        #expect(prop0["proof"] == nil)
+        #expect(prop0["lead"] == nil)
+        #expect(prop0["notice"] == nil)
+    }
+
+    @Test("DeskSession.lock transitions synchronously before slow factoryLane teardown completes")
+    @MainActor
+    func deskSessionLocksBeforeWaitingForFactoryLane() async throws {
+        actor SlowFactoryLane: DeskFactoryWebViewLane {
+            var stateObservedOnClose: DeskSession.State?
+            private var entered = false
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+            private let readState: @MainActor () -> DeskSession.State
+
+            init(readState: @escaping @MainActor () -> DeskSession.State) {
+                self.readState = readState
+            }
+
+            func handle(_ request: DeskFactoryWebViewRequest) async -> HostResponse { .ok(request.echo, [:]) }
+
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enteredCont = $0 }
+            }
+
+            func releaseClose() {
+                releaseCont?.resume()
+                releaseCont = nil
+            }
+
+            func handleWindowClosed() async {
+                if entered { return }
+                stateObservedOnClose = await readState()
+                entered = true
+                enteredCont?.resume()
+                enteredCont = nil
+                await withCheckedContinuation { releaseCont = $0 }
+            }
+        }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("desk-lock-fac-\(UUID().uuidString)", isDirectory: true)
+        let fakeBundleDir = base.appendingPathComponent("desk-bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBundleDir, withIntermediateDirectories: true)
+        try "<!doctype html><html><body>desk</body></html>".write(
+            to: fakeBundleDir.appendingPathComponent("index.html"),
+            atomically: true,
+            encoding: .utf8
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+        let paths = DeskPaths(applicationSupport: base)
+        var sessionRef: DeskSession?
+        let slowLane = SlowFactoryLane { sessionRef?.state ?? .closed }
+        let session = DeskSession(
+            paths: paths,
+            bundle: DeskBundleLocation(directory: fakeBundleDir, manifestURL: nil, source: .developmentFolder),
+            info: HostInfo(appVersion: "1.0.0-test", hostBuild: "test"),
+            factoryLane: slowLane
+        )
+        sessionRef = session
+        await session.unlock(verifier: StubUnlockVerifier(.verified))
+        #expect(session.state == .open)
+
+        let lockTask = Task { @MainActor in await session.lock(reason: .lockButton) }
+        await slowLane.waitUntilEntered()
+        #expect(session.state == .locked)
+        #expect(await slowLane.stateObservedOnClose == .locked)
+        await slowLane.releaseClose()
+        await lockTask.value
+        await session.close()
+    }
+
+    @Test("EngineHelperContractV5.isInternalFactorySnapshotId identifies fc-* staging snapshots and EngineHelperDeskControls.listSnapshots hides them")
+    @MainActor
+    func internalFactorySnapshotFiltering() async throws {
+        #expect(EngineHelperContractV5.isInternalFactorySnapshotId("fc-0123456789abcdef01234567"))
+        #expect(EngineHelperContractV5.isInternalFactorySnapshotId("FC-ABCDEF"))
+        #expect(!EngineHelperContractV5.isInternalFactorySnapshotId("job-room-123"))
+        #expect(!EngineHelperContractV5.isInternalFactorySnapshotId("owner-undo-1"))
+
+        let nodeCandidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+        let supervisorCandidates = Bundle.allBundles
+            .filter { $0.bundleURL.lastPathComponent.hasSuffix(".xctest") }
+            .map { $0.bundleURL.deletingLastPathComponent().appendingPathComponent("ParticipantSupervisor").path }
+        guard let node = nodeCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+              let supervisor = supervisorCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("snap-filter-\(UUID().uuidString)", isDirectory: true)
+        let workParent = base.appendingPathComponent("work-parent", isDirectory: true)
+        let stores = base.appendingPathComponent("stores", isDirectory: true)
+        for sub in ["vault", "decisions", "snapshots", "rooms", "factory"] {
+            try FileManager.default.createDirectory(at: stores.appendingPathComponent(sub), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try FileManager.default.createDirectory(at: workParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let allOpsJSON = String(decoding: try JSONSerialization.data(withJSONObject: EngineHelperContractV5.operations), as: UTF8.self)
+        let scriptURL = base.appendingPathComponent("snap-helper.mjs")
+        let script = """
+        import { createInterface } from "node:readline";
+        const v5Ops = \(allOpsJSON);
+        const rl = createInterface({ input: process.stdin });
+        rl.on("line", (line) => {
+          const msg = JSON.parse(line);
+          if (msg.operation === "hello") {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "hello", outcome: "ok", name: "engine-helper", helperVersion: "0.1.0-test", contractVersion: 5, operations: v5Ops, logbook: "ready", memoryVault: "ready", vaultRevision: 0, decisions: "ready", snapshots: "ready", rooms: "ready", factory: "ready" }) + "\\n");
+          } else if (msg.operation === "rooms.delivery.record") {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "rooms.delivery.record", outcome: "refused", reason: "invalid-payload" }) + "\\n");
+          } else if (msg.operation === "fence.snapshots.list") {
+            const snaps = [
+              { jobId: "fc-0123456789abcdef01234567", workDir: "/tmp/stage", createdAt: "2026-12-19T00:00:00.000Z", expiresAt: "2027-01-18T00:00:00.000Z", status: "completed", cloneMethod: "clonefile", backupExcluded: true, fileCount: 1, gitMarker: null, completedAt: "2026-12-19T00:01:00.000Z", undoneAt: null },
+              { jobId: "owner-undo-1", workDir: "/tmp/proj", createdAt: "2026-12-19T00:00:00.000Z", expiresAt: "2027-01-18T00:00:00.000Z", status: "completed", cloneMethod: "clonefile", backupExcluded: true, fileCount: 2, gitMarker: null, completedAt: "2026-12-19T00:01:00.000Z", undoneAt: null }
+            ];
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "fence.snapshots.list", outcome: "ok", status: "ready", emptyMessage: null, snapshots: snaps, truncated: false, nextCursor: null }) + "\\n");
+          } else if (msg.operation === "bye") {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "bye", outcome: "ok" }) + "\\n");
+            process.exit(0);
+          }
+        });
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let settings = EngineHelperSettings(
+            nodePath: node,
+            helperPath: scriptURL.path,
+            logbookPath: stores.appendingPathComponent("trace.db").path,
+            memory: EngineHelperMemorySettings(vaultDir: stores.appendingPathComponent("vault").path,
+                                               memoryDbPath: stores.appendingPathComponent("memory.db").path,
+                                               keysMode: .testKeychain),
+            fence: EngineHelperFenceSettings(decisionsDir: stores.appendingPathComponent("decisions").path,
+                                             decisionsStorePath: stores.appendingPathComponent("decisions-store.json").path,
+                                             snapshotsDir: stores.appendingPathComponent("snapshots").path,
+                                             keysMode: .testKeychain),
+            rooms: EngineHelperRoomsSettings(roomsDir: stores.appendingPathComponent("rooms").path, keysMode: .testKeychain),
+            factory: EngineHelperFactorySettings(factoryDir: stores.appendingPathComponent("factory").path, keysMode: .testKeychain)
+        )
+        let connection = EngineHelperConnection(currentSettings: { settings }, supervisorPath: supervisor, workParent: workParent)
+        let controls = EngineHelperDeskControls(connection: connection)
+        await controls.start()
+        defer { Task { await controls.shutDown() } }
+        let page = try await controls.listSnapshots(afterCursor: nil).get()
+        #expect(page.snapshots.map(\.jobId) == ["owner-undo-1"])
+        await controls.shutDown()
+    }
+}

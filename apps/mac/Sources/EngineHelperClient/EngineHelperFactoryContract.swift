@@ -58,6 +58,11 @@ public enum EngineHelperContractV5 {
     public static let defaultTimeout: Duration = EngineHelperContractV4.defaultTimeout
     /// Filesystem-scanning snapshot deadline (60 seconds).
     public static let filesystemTimeout: Duration = EngineHelperContractV4.filesystemTimeout
+
+    /// True for internal factory staging snapshots (`fc-*`) hidden from owner-facing Undo Jobs.
+    public static func isInternalFactorySnapshotId(_ jobId: String) -> Bool {
+        jobId.lowercased().hasPrefix("fc-")
+    }
     /// Longest request line accepted by the helper, in UTF-8 bytes (newline excluded).
     public static let maxRequestBytes = EngineHelperContractV4.maxRequestBytes
     /// Longest reply line read, in UTF-8 bytes: the helper's 1 MiB limit plus 64 KiB.
@@ -772,9 +777,15 @@ public struct EngineHelperFactoryAuthorization: Equatable, Sendable, Decodable {
     public let phase: String
     public let attempt: Int
     public let providerId: String
-    public let chargeableRoute: String
+    public let chargeableRoute: EngineHelperFactoryChargeableRoute
     public let callCeiling: Int
     public let consumedAt: String
+}
+
+public enum EngineHelperV5Handshake: Equatable, Sendable {
+    case ready(EngineHelperHelloV5)
+    case versionMismatch(seen: Int)
+    case incompatibleHelper(reason: String)
 }
 
 // MARK: - Work Order Proposal & Contract v5 Rooms Extensions
@@ -1142,6 +1153,17 @@ public struct EngineHelperRoomsSayReplyV5: Equatable, Sendable, Decodable {
     public let nextDeliveryPlan: EngineHelperRoomDeliveryPlan?
     public let halted: [String]?
     public let proposal: EngineHelperWorkOrderProposalV5?
+
+    public var asV4Reply: EngineHelperRoomSayReply {
+        EngineHelperRoomSayReply(
+            roomRevision: roomRevision,
+            message: message,
+            unavailable: unavailable,
+            unrouted: unrouted,
+            nextDeliveryPlan: nextDeliveryPlan,
+            halted: halted
+        )
+    }
 }
 
 public struct EngineHelperRoomDeliveryRecordReplyV5: Equatable, Sendable, Decodable {
@@ -1153,6 +1175,18 @@ public struct EngineHelperRoomDeliveryRecordReplyV5: Equatable, Sendable, Decoda
     public let nextDeliveryPlan: EngineHelperRoomDeliveryPlan?
     public let halted: [String]?
     public let proposal: EngineHelperWorkOrderProposalV5?
+
+    public var asV4Reply: EngineHelperRoomDeliveryRecordReply {
+        EngineHelperRoomDeliveryRecordReply(
+            roomRevision: roomRevision,
+            recorded: recorded,
+            replyMessage: replyMessage,
+            subthreadProposed: subthreadProposed,
+            subthreadRefusedReason: subthreadRefusedReason,
+            nextDeliveryPlan: nextDeliveryPlan,
+            halted: halted
+        )
+    }
 }
 
 public struct EngineHelperRoomGetReplyV5: Equatable, Sendable, Decodable {
@@ -1178,6 +1212,32 @@ public struct EngineHelperRoomGetReplyV5: Equatable, Sendable, Decodable {
     public let buildProposals: [EngineHelperWorkOrderProposalEntryV5]?
     public let truncated: Bool
     public let nextAfterSeq: Int?
+
+    public var asV4Reply: EngineHelperRoomGetReply {
+        EngineHelperRoomGetReply(
+            roomId: roomId,
+            roomRevision: roomRevision,
+            title: title,
+            agentsMayAddress: agentsMayAddress,
+            turnBudget: turnBudget,
+            turnsUsed: turnsUsed,
+            lead: lead,
+            folder: folder,
+            domains: domains,
+            parent: parent,
+            readFirst: readFirst,
+            origin: origin,
+            intent: intent,
+            members: members,
+            halted: halted,
+            pendingDeliveries: pendingDeliveries,
+            unknownDeliveries: unknownDeliveries,
+            pendingSubthreads: pendingSubthreads,
+            events: events,
+            truncated: truncated,
+            nextAfterSeq: nextAfterSeq
+        )
+    }
 }
 
 // MARK: - Errors & Strict Contract v5 Codec
@@ -1286,6 +1346,19 @@ public enum EngineHelperCodecV5 {
         return .malformedEnvelope
     }
 
+    /// Returns the envelope `v` field when the reply matches `id` and `operation`,
+    /// enabling contract-version mismatch detection during handshake.
+    public static func envelopeVersion(_ line: Data, id: String, operation: String) -> Int? {
+        let trimmed = line.last == 0x0A ? Data(line.dropLast()) : line
+        guard trimmed.count <= EngineHelperContractV5.maxReplyBytes,
+              let head = try? JSONDecoder().decode(EngineHelperV5ReplyHead.self, from: trimmed),
+              head.requestId == id,
+              head.operation == operation else {
+            return nil
+        }
+        return head.v
+    }
+
     public static func decodeHead(_ line: Data,
                                   id: String,
                                   operation: String) -> Result<Void, EngineHelperV5Error> {
@@ -1356,12 +1429,546 @@ public actor EngineHelperFactoryClient {
 
     // MARK: Core & v5 Rooms
 
+    public func handshake(verifyDeliveryCapabilities: Bool = true) async throws -> EngineHelperV5Handshake {
+        await acquireTurn()
+        defer { releaseTurn() }
+        try Task.checkCancellation()
+
+        let id = idGenerator()
+        let line: Data
+        switch EngineHelperCodecV5.encodeRequestLine(id: id, operation: "hello", payload: [:]) {
+        case .success(let encoded): line = encoded
+        case .failure(let error): throw error
+        }
+        let replyLine = try await exchangeMapped(line, operation: "hello")
+        if let seenVersion = EngineHelperCodecV5.envelopeVersion(replyLine, id: id, operation: "hello"),
+           seenVersion != EngineHelperContractV5.version {
+            return .versionMismatch(seen: seenVersion)
+        }
+        let reply: EngineHelperHelloV5
+        switch EngineHelperCodecV5.decode(EngineHelperHelloV5.self, replyLine, id: id, operation: "hello") {
+        case .success(let value): reply = value
+        case .failure(let error): throw error
+        }
+        guard reply.contractVersion == EngineHelperContractV5.version else {
+            return .versionMismatch(seen: reply.contractVersion)
+        }
+        guard Set(EngineHelperContractV5.operations).isSubset(of: Set(reply.operations)) else {
+            throw EngineHelperV5Error.helper(.badReply)
+        }
+        if verifyDeliveryCapabilities {
+            // Zero-side-effect schema probe mirroring v4 handshake.
+            let probeId = idGenerator()
+            let probeLine: Data
+            switch EngineHelperCodecV5.encodeRequestLine(
+                id: probeId,
+                operation: "rooms.delivery.record",
+                payload: ["attempt": 1, "haltTurn": true]
+            ) {
+            case .success(let encoded): probeLine = encoded
+            case .failure(let error): throw error
+            }
+            let probeReply = try await exchangeMapped(probeLine, operation: "rooms.delivery.record")
+            switch EngineHelperCodecV5.decodeHead(probeReply, id: probeId, operation: "rooms.delivery.record") {
+            case .failure(.refused(reason: EngineHelperRefusalReasonV5.invalidPayload.rawValue, operation: "rooms.delivery.record", details: _)):
+                break
+            case .failure(.refused(reason: EngineHelperRefusalReasonV5.unknownField.rawValue, operation: "rooms.delivery.record", details: _)):
+                return .incompatibleHelper(
+                    reason: "This engine helper does not support attempt-bound room deliveries. Update the engine helper and try again."
+                )
+            case .success:
+                throw EngineHelperV5Error.helper(.badReply)
+            case .failure(let error):
+                throw error
+            }
+        }
+        return .ready(reply)
+    }
+
     public func hello() async throws -> EngineHelperHelloV5 {
         try await ask(EngineHelperHelloV5.self, "hello", [:])
     }
 
+    public func listRuns(limit: Int = 50) async throws -> EngineHelperRunList {
+        try await ask(EngineHelperRunList.self, "runs.list", ["limit": max(1, min(200, limit))])
+    }
+
+    public func run(id runId: String) async throws -> EngineHelperRunDetail {
+        try await ask(EngineHelperRunDetail.self, "runs.get", ["runId": runId])
+    }
+
     public func bye() async throws {
         _ = try await ask(EngineHelperV5ReplyHead.self, "bye", [:])
+    }
+
+    // MARK: Cumulative Memory (17 ops)
+
+    public func memoryOverview() async throws -> EngineHelperMemoryOverview {
+        try await ask(EngineHelperMemoryOverview.self, "memory.overview", [:])
+    }
+
+    public func listMemories(space: String? = nil, limit: Int? = nil) async throws -> EngineHelperMemoryList {
+        var payload: [String: Any] = [:]
+        if let space { payload["space"] = space }
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperMemoryList.self, "memory.list", payload)
+    }
+
+    public func getMemory(id memoryId: String) async throws -> EngineHelperMemoryDetail {
+        try await ask(EngineHelperMemoryDetail.self, "memory.get", ["memoryId": memoryId])
+    }
+
+    public func memoryInbox(limit: Int? = nil) async throws -> EngineHelperMemoryInbox {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperMemoryInbox.self, "memory.inbox", payload)
+    }
+
+    public func memoryTrash(limit: Int? = nil) async throws -> EngineHelperMemoryTrash {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperMemoryTrash.self, "memory.trash", payload)
+    }
+
+    public func searchMemories(query: String, space: String? = nil, limit: Int? = nil) async throws -> EngineHelperMemorySearch {
+        var payload: [String: Any] = ["query": query]
+        if let space { payload["space"] = space }
+        if let limit { payload["limit"] = max(1, min(50, limit)) }
+        return try await ask(EngineHelperMemorySearch.self, "memory.search", payload)
+    }
+
+    public func decideMemory(expectedRevision: Int,
+                             proposalId: String,
+                             action: EngineHelperDecideAction,
+                             text: String? = nil,
+                             space: String? = nil,
+                             subject: String? = nil,
+                             save: Bool? = nil) async throws -> EngineHelperMemoryDecideReply {
+        var payload: [String: Any] = [
+            "expectedRevision": expectedRevision,
+            "proposalId": proposalId,
+            "action": action.rawValue,
+        ]
+        if let text { payload["text"] = text }
+        if let space { payload["space"] = space }
+        if let subject { payload["subject"] = subject }
+        if let save { payload["save"] = save }
+        return try await ask(EngineHelperMemoryDecideReply.self, "memory.decide", payload)
+    }
+
+    public func correctMemory(expectedRevision: Int, memoryId: String, text: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.correct", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "text": text,
+        ])
+    }
+
+    public func forgetMemory(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryForgetReply {
+        try await ask(EngineHelperMemoryForgetReply.self, "memory.forget", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func restoreMemory(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.restore", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func undoMemory(expectedRevision: Int, opId: String) async throws -> EngineHelperMemoryUndoReply {
+        try await ask(EngineHelperMemoryUndoReply.self, "memory.undo", [
+            "expectedRevision": expectedRevision,
+            "opId": opId,
+        ])
+    }
+
+    public func allowMemoryCloud(expectedRevision: Int, memoryId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.allowCloud", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+        ])
+    }
+
+    public func shareMemory(expectedRevision: Int, memoryId: String, spaceId: String) async throws -> EngineHelperMemoryMutationReply {
+        try await ask(EngineHelperMemoryMutationReply.self, "memory.share", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "spaceId": spaceId,
+        ])
+    }
+
+    public func moveMemory(expectedRevision: Int, memoryId: String, spaceId: String, subject: String? = nil) async throws -> EngineHelperMemoryMutationReply {
+        var payload: [String: Any] = [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "spaceId": spaceId,
+        ]
+        if let subject { payload["subject"] = subject }
+        return try await ask(EngineHelperMemoryMutationReply.self, "memory.move", payload)
+    }
+
+    public func pinMemory(expectedRevision: Int, memoryId: String, pinned: Bool) async throws -> EngineHelperMemoryPinReply {
+        try await ask(EngineHelperMemoryPinReply.self, "memory.pin", [
+            "expectedRevision": expectedRevision,
+            "memoryId": memoryId,
+            "pinned": pinned,
+        ])
+    }
+
+    public func addMemorySpace(expectedRevision: Int, id: String, name: String, kind: EngineHelperAddableSpaceKind) async throws -> EngineHelperMemorySpaceAddReply {
+        try await ask(EngineHelperMemorySpaceAddReply.self, "memory.spaceAdd", [
+            "expectedRevision": expectedRevision,
+            "id": id,
+            "name": name,
+            "kind": kind.rawValue,
+        ])
+    }
+
+    public func assignMemoryProject(expectedRevision: Int, project: String, spaceId: String?) async throws -> EngineHelperMemoryProjectAssignReply {
+        try await ask(EngineHelperMemoryProjectAssignReply.self, "memory.projectAssign", [
+            "expectedRevision": expectedRevision,
+            "project": project,
+            "spaceId": spaceId ?? NSNull(),
+        ])
+    }
+
+    // MARK: Cumulative Decision Inbox (7 ops)
+
+    public func decisionsInbox(limit: Int? = nil, afterCursor: String? = nil) async throws -> EngineHelperDecisionsInbox {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        if let afterCursor { payload["afterCursor"] = afterCursor }
+        return try await ask(EngineHelperDecisionsInbox.self, "decisions.inbox", payload)
+    }
+
+    public func decisionsHistory(fromSeq: Int? = nil, toSeq: Int? = nil, limit: Int? = nil) async throws -> EngineHelperDecisionsHistory {
+        var payload: [String: Any] = [:]
+        if let fromSeq { payload["fromSeq"] = fromSeq }
+        if let toSeq { payload["toSeq"] = toSeq }
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperDecisionsHistory.self, "decisions.history", payload)
+    }
+
+    public func decisionStatus(decisionId: String) async throws -> EngineHelperDecisionStatusReply {
+        try await ask(EngineHelperDecisionStatusReply.self, "decisions.status", ["decisionId": decisionId])
+    }
+
+    public func askDecision(decisionId: String,
+                            actionId: String,
+                            description: String,
+                            details: EngineHelperDecisionAskDetails) async throws -> EngineHelperDecisionAskReply {
+        try await ask(EngineHelperDecisionAskReply.self, "decisions.ask", [
+            "decisionId": decisionId,
+            "actionId": actionId,
+            "fenceKind": details.fenceKind.rawValue,
+            "description": description,
+            "details": details.toPayload(),
+        ])
+    }
+
+    public func decide(decisionId: String,
+                       decision: EngineHelperDecisionAction,
+                       deferMode: EngineHelperDecisionDeferMode? = nil) async throws -> EngineHelperDecisionDecideReply {
+        var payload: [String: Any] = [
+            "decisionId": decisionId,
+            "decision": decision.rawValue,
+        ]
+        if let deferMode { payload["deferMode"] = deferMode.rawValue }
+        return try await ask(EngineHelperDecisionDecideReply.self, "decisions.decide", payload)
+    }
+
+    public func claimDecision(decisionId: String, actionId: String, digest: String) async throws -> EngineHelperDecisionClaimReply {
+        try await ask(EngineHelperDecisionClaimReply.self, "decisions.claim", [
+            "decisionId": decisionId,
+            "actionId": actionId,
+            "digest": digest,
+        ])
+    }
+
+    public func finishDecision(decisionId: String,
+                               claimId: String,
+                               outcome: EngineHelperDecisionCompletionOutcome) async throws -> EngineHelperDecisionFinishReply {
+        try await ask(EngineHelperDecisionFinishReply.self, "decisions.finish", [
+            "decisionId": decisionId,
+            "claimId": claimId,
+            "outcome": outcome.rawValue,
+        ])
+    }
+
+    // MARK: Cumulative Fence & Snapshots (9 ops)
+
+    public func planFenceProfile(jobId: String,
+                                 workDir: String,
+                                 readOnly: [String]? = nil,
+                                 tool: String? = nil,
+                                 toolHome: String? = nil,
+                                 network: EngineHelperFenceNetworkMode? = nil,
+                                 proxyPorts: [Int]? = nil,
+                                 denySubprocessExec: Bool? = nil,
+                                 allowedExecBinary: String? = nil) async throws -> EngineHelperFenceProfileReply {
+        var payload: [String: Any] = ["jobId": jobId, "workDir": workDir]
+        if let readOnly { payload["readOnly"] = readOnly }
+        if let tool { payload["tool"] = tool }
+        if let toolHome { payload["toolHome"] = toolHome }
+        if let network { payload["network"] = network.rawValue }
+        if let proxyPorts { payload["proxyPorts"] = proxyPorts }
+        if let denySubprocessExec { payload["denySubprocessExec"] = denySubprocessExec }
+        if let allowedExecBinary { payload["allowedExecBinary"] = allowedExecBinary }
+        return try await ask(EngineHelperFenceProfileReply.self, "fence.profile.plan", payload)
+    }
+
+    public func createSnapshot(jobId: String, workDir: String, retentionDays: Int? = nil) async throws -> EngineHelperSnapshotCreateReply {
+        var payload: [String: Any] = ["jobId": jobId, "workDir": workDir]
+        if let retentionDays { payload["retentionDays"] = retentionDays }
+        return try await ask(EngineHelperSnapshotCreateReply.self, "fence.snapshots.create", payload)
+    }
+
+    public func finishSnapshot(jobId: String,
+                               status: EngineHelperSnapshotCompletionStatus = .completed) async throws -> EngineHelperSnapshotFinishReply {
+        try await ask(EngineHelperSnapshotFinishReply.self, "fence.snapshots.finish", [
+            "jobId": jobId,
+            "status": status.rawValue,
+        ])
+    }
+
+    public func listSnapshots(limit: Int? = nil, afterCursor: String? = nil) async throws -> EngineHelperSnapshotListReply {
+        var payload: [String: Any] = [:]
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        if let afterCursor { payload["afterCursor"] = afterCursor }
+        return try await ask(EngineHelperSnapshotListReply.self, "fence.snapshots.list", payload)
+    }
+
+    public func inspectSnapshot(jobId: String,
+                                afterPath: String? = nil,
+                                expectedConflictStateHash: String? = nil,
+                                limit: Int? = nil) async throws -> EngineHelperSnapshotInspectReply {
+        var payload: [String: Any] = ["jobId": jobId]
+        if let afterPath { payload["afterPath"] = afterPath }
+        if let expectedConflictStateHash { payload["expectedConflictStateHash"] = expectedConflictStateHash }
+        if let limit { payload["limit"] = max(1, min(200, limit)) }
+        return try await ask(EngineHelperSnapshotInspectReply.self, "fence.snapshots.inspect", payload)
+    }
+
+    public func undoSnapshot(jobId: String,
+                             confirmConflictOverwrite: Bool = false,
+                             expectedConflictStateHash: String? = nil) async throws -> EngineHelperSnapshotUndoReply {
+        var payload: [String: Any] = [
+            "jobId": jobId,
+            "confirmConflictOverwrite": confirmConflictOverwrite,
+        ]
+        if let expectedConflictStateHash { payload["expectedConflictStateHash"] = expectedConflictStateHash }
+        return try await ask(EngineHelperSnapshotUndoReply.self, "fence.snapshots.undo", payload)
+    }
+
+    public func pruneSnapshots(retentionDays: Int? = nil) async throws -> EngineHelperSnapshotPruneReply {
+        var payload: [String: Any] = [:]
+        if let retentionDays { payload["retentionDays"] = retentionDays }
+        return try await ask(EngineHelperSnapshotPruneReply.self, "fence.snapshots.prune", payload)
+    }
+
+    public func listJobKeys(jobId: String) async throws -> EngineHelperJobKeysListReply {
+        try await ask(EngineHelperJobKeysListReply.self, "fence.keys.list", ["jobId": jobId])
+    }
+
+    public func toggleJobKey(jobId: String, keyName: String, enabled: Bool) async throws -> EngineHelperJobKeyToggleReply {
+        try await ask(EngineHelperJobKeyToggleReply.self, "fence.keys.toggle", [
+            "jobId": jobId,
+            "keyName": keyName,
+            "enabled": enabled,
+        ])
+    }
+
+    // MARK: Cumulative Meeting Rooms (16 ops)
+
+    public func listRooms(domain: String? = nil,
+                          parent: String?? = nil,
+                          cursor: String? = nil,
+                          limit: Int? = nil) async throws -> EngineHelperRoomsListReply {
+        var payload: [String: Any] = [:]
+        if let domain { payload["domain"] = domain }
+        if let parentOpt = parent { payload["parent"] = parentOpt ?? NSNull() }
+        if let cursor { payload["cursor"] = cursor }
+        if let limit { payload["limit"] = max(1, min(100, limit)) }
+        return try await ask(EngineHelperRoomsListReply.self, "rooms.list", payload)
+    }
+
+    public func recordRoomDeliverySent(roomId: String,
+                                       deliveryRequestId: String,
+                                       messageSeq: Int,
+                                       seat: String,
+                                       planRevision: Int,
+                                       attempt: Int) async throws -> EngineHelperRoomDeliveryRecordReplyV5 {
+        guard attempt >= 1 else {
+            throw EngineHelperV5Error.refused(reason: EngineHelperRefusalReasonV5.invalidPayload.rawValue, operation: "rooms.delivery.record", details: nil)
+        }
+        return try await ask(EngineHelperRoomDeliveryRecordReplyV5.self, "rooms.delivery.record", [
+            "roomId": roomId,
+            "deliveryRequestId": deliveryRequestId,
+            "messageSeq": messageSeq,
+            "seat": seat,
+            "status": EngineHelperRoomDeliveryStatus.sent.rawValue,
+            "planRevision": planRevision,
+            "attempt": attempt,
+        ])
+    }
+
+    public func recordRoomDeliveryUnknown(roomId: String,
+                                          deliveryRequestId: String,
+                                          messageSeq: Int,
+                                          seat: String,
+                                          attempt: Int,
+                                          error: String? = nil,
+                                          haltTurn: Bool? = nil) async throws -> EngineHelperRoomDeliveryRecordReplyV5 {
+        guard attempt >= 1 else {
+            throw EngineHelperV5Error.refused(reason: EngineHelperRefusalReasonV5.invalidPayload.rawValue, operation: "rooms.delivery.record", details: nil)
+        }
+        var payload: [String: Any] = [
+            "roomId": roomId,
+            "deliveryRequestId": deliveryRequestId,
+            "messageSeq": messageSeq,
+            "seat": seat,
+            "status": EngineHelperRoomDeliveryStatus.unknown.rawValue,
+            "attempt": attempt,
+        ]
+        if let error { payload["error"] = error }
+        if let haltTurn { payload["haltTurn"] = haltTurn }
+        return try await ask(EngineHelperRoomDeliveryRecordReplyV5.self, "rooms.delivery.record", payload)
+    }
+
+    public func retryRoomDelivery(roomId: String,
+                                  deliveryRequestId: String,
+                                  expectedRevision: Int) async throws -> EngineHelperRoomDeliveryRetryReply {
+        try await ask(EngineHelperRoomDeliveryRetryReply.self, "rooms.delivery.retry", [
+            "roomId": roomId,
+            "deliveryRequestId": deliveryRequestId,
+            "expectedRevision": expectedRevision,
+        ])
+    }
+
+    public func resumeRooms(roomId: String? = nil,
+                            activeDeliveryRequestIds: [String]? = nil) async throws -> EngineHelperRoomResumeReply {
+        var payload: [String: Any] = [:]
+        if let roomId { payload["roomId"] = roomId }
+        if let activeDeliveryRequestIds { payload["activeDeliveryRequestIds"] = activeDeliveryRequestIds }
+        return try await ask(EngineHelperRoomResumeReply.self, "rooms.resume", payload)
+    }
+
+    public func createRoom(roomId: String,
+                           title: String? = nil,
+                           agentsMayAddress: Bool? = nil,
+                           turnBudget: Int? = nil,
+                           domains: [String]? = nil,
+                           parent: String? = nil) async throws -> EngineHelperRoomCreateReply {
+        var payload: [String: Any] = ["roomId": roomId]
+        if let title { payload["title"] = title }
+        if let agentsMayAddress { payload["agentsMayAddress"] = agentsMayAddress }
+        if let turnBudget { payload["turnBudget"] = turnBudget }
+        if let domains { payload["domains"] = domains }
+        if let parent { payload["parent"] = parent }
+        return try await ask(EngineHelperRoomCreateReply.self, "rooms.create", payload)
+    }
+
+    public func addRoomMember(roomId: String,
+                              expectedRevision: Int,
+                              name: String,
+                              lane: String,
+                              model: String? = nil,
+                              folder: String? = nil,
+                              speaksFor: String? = nil) async throws -> EngineHelperRoomMemberAddReply {
+        var payload: [String: Any] = [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "name": name,
+            "lane": lane,
+        ]
+        if let model { payload["model"] = model }
+        if let folder { payload["folder"] = folder }
+        if let speaksFor { payload["speaksFor"] = speaksFor }
+        return try await ask(EngineHelperRoomMemberAddReply.self, "rooms.member.add", payload)
+    }
+
+    public func removeRoomMember(roomId: String,
+                                 expectedRevision: Int,
+                                 name: String) async throws -> EngineHelperRoomMemberRemoveReply {
+        try await ask(EngineHelperRoomMemberRemoveReply.self, "rooms.member.remove", [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "name": name,
+        ])
+    }
+
+    public func attachRoomFolder(roomId: String,
+                                 expectedRevision: Int,
+                                 folder: String?) async throws -> EngineHelperRoomAttachReply {
+        try await ask(EngineHelperRoomAttachReply.self, "rooms.attach", [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "folder": folder ?? NSNull(),
+        ])
+    }
+
+    public func setRoomReadFirst(roomId: String,
+                                 expectedRevision: Int,
+                                 files: [String]) async throws -> EngineHelperRoomReadFirstReply {
+        try await ask(EngineHelperRoomReadFirstReply.self, "rooms.readFirst.set", [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "files": files,
+        ])
+    }
+
+    public func setRoomDomains(roomId: String,
+                               expectedRevision: Int,
+                               domains: [String]) async throws -> EngineHelperRoomLabelReply {
+        try await ask(EngineHelperRoomLabelReply.self, "rooms.label.set", [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "domains": domains,
+        ])
+    }
+
+    public func setRoomParent(roomId: String,
+                              expectedRevision: Int,
+                              parent: String?) async throws -> EngineHelperRoomNestReply {
+        try await ask(EngineHelperRoomNestReply.self, "rooms.nest.set", [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "parent": parent ?? NSNull(),
+        ])
+    }
+
+    public func setRoomLead(roomId: String,
+                            expectedRevision: Int,
+                            name: String) async throws -> EngineHelperRoomLeadReply {
+        try await ask(EngineHelperRoomLeadReply.self, "rooms.lead.set", [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "name": name,
+        ])
+    }
+
+    public func decideRoomSubthread(roomId: String,
+                                    expectedRevision: Int,
+                                    verdict: EngineHelperRoomSubthreadVerdict,
+                                    note: String? = nil) async throws -> EngineHelperRoomSubthreadDecideReply {
+        var payload: [String: Any] = [
+            "roomId": roomId,
+            "expectedRevision": expectedRevision,
+            "verdict": verdict.rawValue,
+        ]
+        if let note { payload["note"] = note }
+        return try await ask(EngineHelperRoomSubthreadDecideReply.self, "rooms.subthread.decide", payload)
+    }
+
+    public func importLegacyRooms(roomId: String? = nil,
+                                  legacyDir: String? = nil) async throws -> EngineHelperRoomImportLegacyReply {
+        var payload: [String: Any] = [:]
+        if let roomId { payload["roomId"] = roomId }
+        if let legacyDir { payload["legacyDir"] = legacyDir }
+        return try await ask(EngineHelperRoomImportLegacyReply.self, "rooms.importLegacy", payload)
     }
 
     public func sayInRoomV5(roomId: String,
