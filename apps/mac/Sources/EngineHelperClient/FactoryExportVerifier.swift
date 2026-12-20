@@ -323,22 +323,22 @@ public enum FactoryExportVerifier {
 
         let destURL = URL(fileURLWithPath: destinationPath)
         let releasesParent = destURL.deletingLastPathComponent().path
+        let projectRoot = destURL.deletingLastPathComponent().deletingLastPathComponent().path
         var tempStat = stat()
         guard lstat(tempPath, &tempStat) == 0, (tempStat.st_mode & S_IFMT) == S_IFDIR else {
             throw FactoryExportVerifierError.candidateChanged("Temporary staged release folder is missing.")
+        }
+        var projectStat = stat()
+        guard lstat(projectRoot, &projectStat) == 0, (projectStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw FactoryExportVerifierError.unsafeFile(path: projectRoot, reason: "project folder is not a real directory")
+        }
+        guard tempStat.st_dev == projectStat.st_dev else {
+            throw FactoryExportVerifierError.crossDeviceRename
         }
         var parentStat = stat()
         if lstat(releasesParent, &parentStat) != 0 {
             guard errno == ENOENT else {
                 throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder could not be inspected")
-            }
-            let projectRoot = destURL.deletingLastPathComponent().deletingLastPathComponent().path
-            var projectStat = stat()
-            guard lstat(projectRoot, &projectStat) == 0, (projectStat.st_mode & S_IFMT) == S_IFDIR else {
-                throw FactoryExportVerifierError.unsafeFile(path: projectRoot, reason: "project folder is not a real directory")
-            }
-            guard tempStat.st_dev == projectStat.st_dev else {
-                throw FactoryExportVerifierError.crossDeviceRename
             }
             if mkdir(releasesParent, 0o755) != 0 && errno != EEXIST {
                 throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder could not be created")

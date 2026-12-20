@@ -1265,6 +1265,29 @@ private struct StreamingUTF16Counter {
     }
 }
 
+private final class FencedPgidCallbackCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [Task<Void, Never>] = []
+
+    func add(_ task: Task<Void, Never>) {
+        lock.withLock { tasks.append(task) }
+    }
+
+    func waitAll() async {
+        while true {
+            let batch: [Task<Void, Never>] = lock.withLock {
+                let current = tasks
+                tasks.removeAll()
+                return current
+            }
+            if batch.isEmpty { return }
+            for task in batch {
+                await task.value
+            }
+        }
+    }
+}
+
 private final class SupervisedFencedAgentHandle: FencedAgentRunningHandle, @unchecked Sendable {
     private let spawned: SpawnedParticipant
     private let lock = NSLock()
@@ -2044,6 +2067,7 @@ public actor FencedAgentLauncher {
             throw FencedAgentLaunchError.spawnFailed(String(describing: error))
         }
         activeHandles[request.jobId] = handle
+        let pgidCallbacks = FencedPgidCallbackCollector()
         if let supPid = handle.supervisorPid {
             let registry = processRegistry
             let jobId = request.jobId
@@ -2052,12 +2076,14 @@ public actor FencedAgentLauncher {
             handle.setOnWorkerProcessGroup { workerPgid in
                 registry?.record(jobId: jobId, supervisorPid: supPid, workerPgid: workerPgid)
                 if let onPgid {
-                    Task { await onPgid(workerPgid) }
+                    let task = Task { await onPgid(workerPgid) }
+                    pgidCallbacks.add(task)
                 }
             }
         } else if let onPgid = request.onWorkerPgidDiscovered {
             handle.setOnWorkerProcessGroup { workerPgid in
-                Task { await onPgid(workerPgid) }
+                let task = Task { await onPgid(workerPgid) }
+                pgidCallbacks.add(task)
             }
         }
 
@@ -2072,6 +2098,7 @@ public actor FencedAgentLauncher {
 
         // 10. Wait for exit & REQUIRE `groupCleared == true` before calling finish or releasing workspace lock (Req #6).
         let exit = await handle.waitForExit()
+        await pgidCallbacks.waitAll()
         let interruptedBySleep = sleepInterruptedJobs.contains(request.jobId)
         let wasCancelled = cancelledJobs.contains(request.jobId)
 
