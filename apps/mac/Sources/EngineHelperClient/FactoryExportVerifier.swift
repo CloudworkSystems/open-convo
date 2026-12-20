@@ -296,11 +296,35 @@ public enum FactoryExportVerifier {
     /// Verifies `tempPath` against `expectedManifestDigest` (and optional paged `expectedFiles`),
     /// publishes it atomically to `destinationPath` with `renameatx_np(..., RENAME_EXCL)`, and
     /// re-hashes `destinationPath` before returning.
+    private static func isNormalizedAbsolutePath(_ path: String) -> Bool {
+        let bytes = Array(path.utf8)
+        guard bytes.count > 1, bytes[0] == 0x2F, bytes.last != 0x2F else { return false }
+        if bytes.contains(0x00) { return false }
+        var components: [ArraySlice<UInt8>] = []
+        var start = 1
+        var i = 1
+        while i <= bytes.count {
+            if i == bytes.count || bytes[i] == 0x2F {
+                let slice = bytes[start..<i]
+                if slice.isEmpty { return false } // rejects "//"
+                if slice.count == 1 && slice[slice.startIndex] == 0x2E { return false } // rejects "."
+                if slice.count == 2 && slice[slice.startIndex] == 0x2E && slice[slice.startIndex + 1] == 0x2E { return false } // rejects ".."
+                components.append(slice)
+                start = i + 1
+            }
+            i += 1
+        }
+        return components.count >= 3
+    }
+
     public static func publishAtomicRelease(tempPath: String,
                                             destinationPath: String,
                                             expectedManifestDigest: String,
                                             expectedFiles: [EngineHelperFactoryExportFile]? = nil,
                                             limits: FactoryExportLimits = .defaultLimits) throws -> FactoryReleaseInventory {
+        guard Self.isNormalizedAbsolutePath(destinationPath) else {
+            throw FactoryExportVerifierError.unsafeFile(path: destinationPath, reason: "destination path is not in normal form")
+        }
         let tempInventory = try readReleaseTree(at: tempPath, limits: limits)
         guard tempInventory.manifestDigest == expectedManifestDigest else {
             throw FactoryExportVerifierError.candidateChanged("Staged release digest does not match approved manifest.")

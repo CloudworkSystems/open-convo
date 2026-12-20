@@ -350,11 +350,17 @@ public actor FactoryJobCoordinator {
     private var activeJobId: String?
     private var activeSnapshotJobId: String?
     private var activeRevision: Int?
+    private var activeSlotToken: UInt64 = 0
     private var activeSidecar: LoopbackRoomProxySidecar?
     private var teardownEpoch: UInt64 = 0
     private var stopEpochs: [String: UInt64] = [:]
+    private var activeStopCounts: [String: Int] = [:]
+    private var stoppedJobs: Set<String> = []
+    private var latestKnownRevisions: [String: Int] = [:]
     private var inFlightPhaseExecutions: [String: Int] = [:]
+    private var inFlightRevisionOps: [String: Int] = [:]
     private var pendingStopContinuations: [String: [CheckedContinuation<EngineHelperFactoryTransition?, Never>]] = [:]
+    private var pendingRevisionOpWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var recentStopSettlements: [String: (epoch: UInt64, transition: EngineHelperFactoryTransition)] = [:]
     private var sleepObserver: NSObjectProtocol?
 
@@ -369,7 +375,7 @@ public actor FactoryJobCoordinator {
                 scratchParent: URL,
                 workspaceCenter: NotificationCenter,
                 coordinatorPid: Int = Int(getpid()),
-                now: @escaping @Sendable () -> Date = Date.init,
+                now: @escaping @Sendable () -> Date = { Date() },
                 exportPublisher: @escaping @Sendable (String, String, String, [EngineHelperFactoryExportFile]) throws -> FactoryReleaseInventory = { tempPath, destPath, digest, files in
                     try FactoryExportVerifier.publishAtomicRelease(
                         tempPath: tempPath,
@@ -470,48 +476,109 @@ public actor FactoryJobCoordinator {
         }
     }
 
+    private func noteKnownRevision(jobId: String, revision: Int) {
+        latestKnownRevisions[jobId] = max(latestKnownRevisions[jobId] ?? 0, revision)
+    }
+
+    private func releaseActiveJobIfOwned(jobId: String, expectedToken: UInt64) {
+        guard activeJobId == jobId, activeSlotToken == expectedToken else { return }
+        activeSlotToken &+= 1
+        activeSidecar?.stop()
+        activeSidecar = nil
+        activeJobId = nil
+        activeSnapshotJobId = nil
+        activeRevision = nil
+    }
+
+    private func recordStopSettlement(jobId: String, epoch: UInt64, transition: EngineHelperFactoryTransition) {
+        let effectiveEpoch = max(epoch, stopEpochs[jobId, default: 0])
+        let existingEpoch = recentStopSettlements[jobId]?.epoch ?? 0
+        if effectiveEpoch >= existingEpoch {
+            recentStopSettlements[jobId] = (epoch: effectiveEpoch, transition: transition)
+        }
+        noteKnownRevision(jobId: jobId, revision: transition.jobRevision)
+        let waiters = pendingStopContinuations.removeValue(forKey: jobId) ?? []
+        for waiter in waiters {
+            waiter.resume(returning: transition)
+        }
+    }
+
     /// Immediately terminates any active worker/test process group locally BEFORE awaiting
     /// `factory.stop` on the helper's serialized stdio pipe. Scopes revocation strictly to `jobId`.
     @discardableResult
     public func stopBuild(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryTransition {
         let targetEpoch = stopEpochs[jobId, default: 0] &+ 1
         stopEpochs[jobId] = targetEpoch
-        defer { releaseActiveJob(jobId: jobId) }
-        await spendRegistry.revoke(jobId: jobId)
+        activeStopCounts[jobId, default: 0] += 1
+        stoppedJobs.insert(jobId)
+        let hadInFlightExecution = (inFlightPhaseExecutions[jobId, default: 0] > 0)
+        let capturedToken: UInt64? = (activeJobId == jobId) ? activeSlotToken : nil
+        let capturedSnapId: String? = (activeJobId == jobId) ? activeSnapshotJobId : nil
         if activeJobId == jobId {
             activeSidecar?.stop()
             activeSidecar = nil
         }
-        if let snapId = activeSnapshotJobId, activeJobId == jobId {
+        defer {
+            let remaining = activeStopCounts[jobId, default: 1] - 1
+            if remaining <= 0 {
+                activeStopCounts.removeValue(forKey: jobId)
+            } else {
+                activeStopCounts[jobId] = remaining
+            }
+            if let capturedToken {
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: capturedToken)
+            }
+        }
+        await spendRegistry.revoke(jobId: jobId)
+        if let snapId = capturedSnapId {
             if let launcher = await fencedLauncherProvider() {
                 _ = await launcher.cancelJob(jobId: snapId)
             }
         }
-        let hadInFlightExecution = (inFlightPhaseExecutions[jobId, default: 0] > 0)
-        do {
-            return try await helper.stopJob(jobId: jobId, expectedRevision: expectedRevision)
-        } catch {
-            if Self.isRevisionConflict(error),
-               (hadInFlightExecution || inFlightPhaseExecutions[jobId, default: 0] > 0) {
-                if let settled = recentStopSettlements[jobId], settled.epoch == targetEpoch {
-                    recentStopSettlements.removeValue(forKey: jobId)
+        if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
+            return settled.transition
+        }
+        var attemptRev = expectedRevision
+        var attempts = 0
+        while true {
+            attempts += 1
+            do {
+                let transition = try await helper.stopJob(jobId: jobId, expectedRevision: attemptRev)
+                recordStopSettlement(jobId: jobId, epoch: targetEpoch, transition: transition)
+                return transition
+            } catch {
+                guard Self.isRevisionConflict(error) else {
+                    throw error
+                }
+                if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
                     return settled.transition
                 }
-                if inFlightPhaseExecutions[jobId, default: 0] > 0 {
+                if (hadInFlightExecution || inFlightPhaseExecutions[jobId, default: 0] > 0),
+                   inFlightPhaseExecutions[jobId, default: 0] > 0 {
                     let awaited = await withCheckedContinuation { (cont: CheckedContinuation<EngineHelperFactoryTransition?, Never>) in
                         pendingStopContinuations[jobId, default: []].append(cont)
                     }
                     if let awaited {
-                        recentStopSettlements.removeValue(forKey: jobId)
                         return awaited
                     }
+                    if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
+                        return settled.transition
+                    }
                 }
-                if let settled = recentStopSettlements[jobId], settled.epoch == targetEpoch {
-                    recentStopSettlements.removeValue(forKey: jobId)
-                    return settled.transition
+                if inFlightRevisionOps[jobId, default: 0] > 0 {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        pendingRevisionOpWaiters[jobId, default: []].append(cont)
+                    }
+                    if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
+                        return settled.transition
+                    }
                 }
+                if attempts < 4, let known = latestKnownRevisions[jobId], known > attemptRev {
+                    attemptRev = known
+                    continue
+                }
+                throw error
             }
-            throw error
         }
     }
 
@@ -519,20 +586,24 @@ public actor FactoryJobCoordinator {
     public func tearDownActiveBuild(reason: String) async {
         _ = reason
         teardownEpoch &+= 1
-        await spendRegistry.revokeAll()
+        let capturedToken = activeSlotToken
+        let capturedJobId = activeJobId
+        let capturedSnapId = activeSnapshotJobId
         activeSidecar?.stop()
         activeSidecar = nil
-        if let snapId = activeSnapshotJobId, let launcher = await fencedLauncherProvider() {
+        await spendRegistry.revokeAll()
+        if let snapId = capturedSnapId, let launcher = await fencedLauncherProvider() {
             _ = await launcher.cancelJob(jobId: snapId)
         }
-        activeJobId = nil
-        activeSnapshotJobId = nil
-        activeRevision = nil
+        if let capturedJobId {
+            releaseActiveJobIfOwned(jobId: capturedJobId, expectedToken: capturedToken)
+        }
     }
 
     /// Releases the coordinator's single-active-job slot when a build is no longer running.
     public func releaseActiveJob(jobId: String) {
         guard activeJobId == jobId else { return }
+        activeSlotToken &+= 1
         activeSidecar?.stop()
         activeSidecar = nil
         activeJobId = nil
@@ -542,11 +613,26 @@ public actor FactoryJobCoordinator {
 
     /// Fetches the next step for a build job, clearing the active slot if the build has ended.
     public func nextStep(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryNextReply {
+        inFlightRevisionOps[jobId, default: 0] += 1
+        defer {
+            let remaining = inFlightRevisionOps[jobId, default: 1] - 1
+            if remaining <= 0 {
+                inFlightRevisionOps.removeValue(forKey: jobId)
+                let waiters = pendingRevisionOpWaiters.removeValue(forKey: jobId) ?? []
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            } else {
+                inFlightRevisionOps[jobId] = remaining
+            }
+        }
         let reply = try await helper.nextStep(jobId: jobId, expectedRevision: expectedRevision)
         switch reply {
-        case .ended:
+        case .ended(let transition, _):
+            noteKnownRevision(jobId: jobId, revision: transition.jobRevision)
             releaseActiveJob(jobId: jobId)
         case .phase(_, let rev, _), .inProgress(_, let rev, _, _):
+            noteKnownRevision(jobId: jobId, revision: rev)
             if activeJobId == jobId {
                 activeRevision = rev
             }
@@ -566,6 +652,19 @@ public actor FactoryJobCoordinator {
                             testsRun: Int? = nil,
                             testsPassed: Int? = nil,
                             summary: String? = nil) async throws -> EngineHelperFactoryPhaseRecordReply {
+        inFlightRevisionOps[jobId, default: 0] += 1
+        defer {
+            let remaining = inFlightRevisionOps[jobId, default: 1] - 1
+            if remaining <= 0 {
+                inFlightRevisionOps.removeValue(forKey: jobId)
+                let waiters = pendingRevisionOpWaiters.removeValue(forKey: jobId) ?? []
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            } else {
+                inFlightRevisionOps[jobId] = remaining
+            }
+        }
         let reply = try await helper.recordPhase(
             jobId: jobId,
             expectedRevision: expectedRevision,
@@ -579,6 +678,7 @@ public actor FactoryJobCoordinator {
             testsPassed: testsPassed,
             summary: summary
         )
+        noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
         if reply.status != .running {
             releaseActiveJob(jobId: jobId)
         } else if activeJobId == jobId {
@@ -595,6 +695,12 @@ public actor FactoryJobCoordinator {
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
+        if inFlightPhaseExecutions[jobId, default: 0] > 0 {
+            throw FactoryCoordinatorError.jobAlreadyActive(jobId)
+        }
+        if activeStopCounts[jobId, default: 0] > 0 {
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
         let startTeardown = teardownEpoch
         let startStop = stopEpochs[jobId, default: 0]
         let startReply = try await helper.startJob(
@@ -603,9 +709,15 @@ public actor FactoryJobCoordinator {
             workOrderDigest: workOrderDigest,
             stagingRoot: stagingRoot
         )
-        if teardownEpoch != startTeardown || stopEpochs[jobId, default: 0] != startStop {
+        noteKnownRevision(jobId: jobId, revision: startReply.jobRevision)
+        if teardownEpoch != startTeardown || stopEpochs[jobId, default: 0] != startStop || activeStopCounts[jobId, default: 0] > 0 {
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
+        if let current = activeJobId, current != jobId {
+            throw FactoryCoordinatorError.jobAlreadyActive(current)
+        }
+        stoppedJobs.remove(jobId)
+        activeSlotToken &+= 1
         activeJobId = jobId
         activeRevision = startReply.jobRevision
         return startReply
@@ -623,6 +735,20 @@ public actor FactoryJobCoordinator {
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
+        if inFlightPhaseExecutions[jobId, default: 0] > 0 {
+            throw FactoryCoordinatorError.jobAlreadyActive(jobId)
+        }
+        if activeStopCounts[jobId, default: 0] > 0 || stoppedJobs.contains(jobId) {
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
+        let executionToken: UInt64
+        if activeJobId == jobId {
+            executionToken = activeSlotToken
+        } else {
+            activeSlotToken &+= 1
+            activeJobId = jobId
+            executionToken = activeSlotToken
+        }
         inFlightPhaseExecutions[jobId, default: 0] += 1
         defer {
             let remaining = inFlightPhaseExecutions[jobId, default: 1] - 1
@@ -639,12 +765,15 @@ public actor FactoryJobCoordinator {
         let startTeardown = teardownEpoch
         let startStop = stopEpochs[jobId, default: 0]
         func isCancelled() -> Bool {
-            teardownEpoch != startTeardown || stopEpochs[jobId, default: 0] != startStop
+            teardownEpoch != startTeardown
+                || stopEpochs[jobId, default: 0] != startStop
+                || activeStopCounts[jobId, default: 0] > 0
+                || stoppedJobs.contains(jobId)
         }
         func settleInterrupted(revision: Int) async {
             // `planner.ts:2395` requires `failureCode` to be omitted when `status` is `unknown`;
             // the engine assigns `interrupted` itself.
-            _ = try? await helper.recordPhase(
+            if let reply = try? await helper.recordPhase(
                 jobId: jobId,
                 expectedRevision: revision,
                 phase: phase,
@@ -656,24 +785,25 @@ public actor FactoryJobCoordinator {
                 testsRun: nil,
                 testsPassed: nil,
                 summary: nil
-            )
+            ) {
+                noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
+            }
         }
         func settleCancelled(revision: Int) async {
-            if stopEpochs[jobId, default: 0] != startStop {
+            if stopEpochs[jobId, default: 0] != startStop || activeStopCounts[jobId, default: 0] > 0 || stoppedJobs.contains(jobId) {
                 let settledEpoch = stopEpochs[jobId, default: 0]
+                if let settled = recentStopSettlements[jobId], settled.epoch >= settledEpoch {
+                    return
+                }
                 if let transition = try? await helper.stopJob(jobId: jobId, expectedRevision: revision) {
-                    recentStopSettlements[jobId] = (epoch: settledEpoch, transition: transition)
-                    let waiters = pendingStopContinuations.removeValue(forKey: jobId) ?? []
-                    for waiter in waiters {
-                        waiter.resume(returning: transition)
-                    }
+                    recordStopSettlement(jobId: jobId, epoch: settledEpoch, transition: transition)
                 }
             } else {
                 await settleInterrupted(revision: revision)
             }
         }
         func settleBudgetExceeded(revision: Int) async {
-            _ = try? await helper.recordPhase(
+            if let reply = try? await helper.recordPhase(
                 jobId: jobId,
                 expectedRevision: revision,
                 phase: phase,
@@ -685,15 +815,17 @@ public actor FactoryJobCoordinator {
                 testsRun: nil,
                 testsPassed: nil,
                 summary: nil
-            )
+            ) {
+                noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
+            }
         }
 
         guard let launcher = await fencedLauncherProvider() else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             throw FactoryCoordinatorError.launcherUnavailable
         }
         if isCancelled() {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         let claim: EngineHelperFactoryPhaseClaimReply
@@ -707,46 +839,51 @@ public actor FactoryJobCoordinator {
                 coordinatorPid: coordinatorPid
             )
         } catch {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             if isCancelled() {
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
             }
             throw error
         }
+        noteKnownRevision(jobId: jobId, revision: claim.jobRevision)
         if isCancelled() {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleCancelled(revision: claim.jobRevision)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         guard let plan = claim.plan else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             throw FactoryCoordinatorError.missingPlan
         }
         guard plan.jobId == jobId, plan.phase == phase, plan.attempt == attempt else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             throw FactoryCoordinatorError.invalidClaimReply("plan identity mismatch")
         }
         let expectedSnapshotId = FencedAgentLauncher.factorySnapshotId(jobId: jobId, phase: phase, attempt: attempt)
         let snapshotId = plan.fencePlan.snapshotId
         guard snapshotId == expectedSnapshotId else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.invalidClaimReply("snapshotId mismatch")
         }
         guard let deadlineDate = Self.parseDeadline(plan.deadlineAt) else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.invalidClaimReply("invalid deadlineAt")
         }
         if deadlineDate.timeIntervalSince(now()) <= 0 {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleBudgetExceeded(revision: claim.jobRevision)
             throw FactoryCoordinatorError.deadlineExceeded
         }
 
-        activeJobId = jobId
-        activeSnapshotJobId = snapshotId
-        activeRevision = claim.jobRevision
+        if activeSlotToken == executionToken {
+            activeJobId = jobId
+            activeSnapshotJobId = snapshotId
+            activeRevision = claim.jobRevision
+        }
         defer {
-            if activeSnapshotJobId == snapshotId {
+            if activeSlotToken == executionToken, activeSnapshotJobId == snapshotId {
                 activeSnapshotJobId = nil
             }
         }
@@ -758,7 +895,8 @@ public actor FactoryJobCoordinator {
             try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try FileManager.default.createDirectory(at: toolHome, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw error
         }
         defer { try? FileManager.default.removeItem(at: jobScratch) }
@@ -816,16 +954,17 @@ public actor FactoryJobCoordinator {
 
         if let testPlan = plan.test {
             guard let binary = FactoryRegisteredTestRunnerPolicy.resolvedBinary(for: testPlan.runnerId, overrides: runnerOverrides) else {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                await settleInterrupted(revision: claim.jobRevision)
                 throw FencedAgentLaunchError.unsupportedTestRunner(id: testPlan.runnerId.rawValue)
             }
             if isCancelled() {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleCancelled(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
             }
             if deadlineDate.timeIntervalSince(now()) <= 0 {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleBudgetExceeded(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.deadlineExceeded
             }
@@ -849,7 +988,7 @@ public actor FactoryJobCoordinator {
                 onWorkerPgidDiscovered: makePgidCallback(sidecar: nil)
             )
             guard let deadlineTask = startDeadlineTask(sidecar: nil) else {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleBudgetExceeded(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.deadlineExceeded
             }
@@ -859,7 +998,7 @@ public actor FactoryJobCoordinator {
                 outcome = try await launcher.run(req)
             } catch {
                 await registrationTracker.waitAll()
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 if isCancelled() {
                     await settleCancelled(revision: claim.jobRevision)
                     throw FactoryCoordinatorError.cancelledBeforeLaunch
@@ -877,17 +1016,17 @@ public actor FactoryJobCoordinator {
             }
             await registrationTracker.waitAll()
             if isCancelled() || outcome.interruptedBySleep {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleCancelled(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
             }
             if registrationTracker.hasFailed {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleInterrupted(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.workerRegistrationRefused
             }
             if timedOutFlag.isSet {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleBudgetExceeded(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.deadlineExceeded
             }
@@ -895,11 +1034,13 @@ public actor FactoryJobCoordinator {
         }
 
         guard let seat = plan.seat else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.missingPlan
         }
         guard let auth = claim.authorization else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
         }
         let seatProviderNorm = seat.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -909,25 +1050,29 @@ public actor FactoryJobCoordinator {
               auth.attempt == attempt,
               authProviderNorm == seatProviderNorm,
               auth.callCeiling >= 1 else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.invalidClaimReply("authorization identity mismatch")
         }
         guard let spend = plan.spend else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.invalidClaimReply("missing spend descriptor")
         }
         let spendProviderNorm = spend.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard authProviderNorm == spendProviderNorm,
               auth.chargeableRoute == spend.chargeableRoute,
               auth.callCeiling == spend.callCeiling else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.invalidClaimReply("authorization spend mismatch")
         }
         let spec: FactoryBuilderCLILaneSpec
         do {
             spec = try cliPolicy.verifiedSpec(for: seat.providerId)
         } catch {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw error
         }
 
@@ -944,7 +1089,8 @@ public actor FactoryJobCoordinator {
                     uploadGatekeeper: uploadGatekeeper
                 )
             } catch {
-                releaseActiveJob(jobId: jobId)
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                await settleInterrupted(revision: claim.jobRevision)
                 throw error
             }
             startedSidecar = sidecar
@@ -958,7 +1104,7 @@ public actor FactoryJobCoordinator {
             }
         }
         if isCancelled() {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleCancelled(revision: claim.jobRevision)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
@@ -973,18 +1119,19 @@ public actor FactoryJobCoordinator {
             callCeiling: auth.callCeiling
         )
         guard await spendRegistry.register(singleUse) else {
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            await settleInterrupted(revision: claim.jobRevision)
             throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
         }
         if isCancelled() {
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleCancelled(revision: claim.jobRevision)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         if deadlineDate.timeIntervalSince(now()) <= 0 {
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleBudgetExceeded(revision: claim.jobRevision)
             throw FactoryCoordinatorError.deadlineExceeded
         }
@@ -1017,7 +1164,7 @@ public actor FactoryJobCoordinator {
         )
         guard let deadlineTask = startDeadlineTask(sidecar: startedSidecar) else {
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleBudgetExceeded(revision: claim.jobRevision)
             throw FactoryCoordinatorError.deadlineExceeded
         }
@@ -1028,7 +1175,7 @@ public actor FactoryJobCoordinator {
         } catch {
             await registrationTracker.waitAll()
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             if isCancelled() {
                 await settleCancelled(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
@@ -1047,19 +1194,19 @@ public actor FactoryJobCoordinator {
         await registrationTracker.waitAll()
         if isCancelled() || outcome.interruptedBySleep {
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleCancelled(revision: claim.jobRevision)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         if registrationTracker.hasFailed {
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleInterrupted(revision: claim.jobRevision)
             throw FactoryCoordinatorError.workerRegistrationRefused
         }
         if timedOutFlag.isSet {
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJob(jobId: jobId)
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             await settleBudgetExceeded(revision: claim.jobRevision)
             throw FactoryCoordinatorError.deadlineExceeded
         }

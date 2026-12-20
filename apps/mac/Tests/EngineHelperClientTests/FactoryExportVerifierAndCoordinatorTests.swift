@@ -683,6 +683,11 @@ struct FactoryExportVerifierAndCoordinatorTests {
         var holdClaim = false
         var enforceRevisions = false
         var jobRevisions: [String: Int] = [:]
+        var recordReplyStatus: EngineHelperFactoryJobStatus = .failed
+        var holdRecord = false
+        private var recordEntered = false
+        private var recordEnteredCont: CheckedContinuation<Void, Never>?
+        private var recordReleaseCont: CheckedContinuation<Void, Never>?
         private var claimEntered = false
         private var claimEnteredCont: CheckedContinuation<Void, Never>?
         private var claimReleaseCont: CheckedContinuation<EngineHelperFactoryPhaseClaimReply, Error>?
@@ -691,6 +696,20 @@ struct FactoryExportVerifierAndCoordinatorTests {
         var recordCalls: [(status: EngineHelperFactoryPhaseRecordStatus, failure: String?)] = []
 
         func setEnforceRevisions(_ enforce: Bool) { enforceRevisions = enforce }
+        func setRecordReplyStatus(_ status: EngineHelperFactoryJobStatus) { recordReplyStatus = status }
+        func setHoldRecord(_ hold: Bool) { holdRecord = hold; recordEntered = false }
+
+        func waitRecordEntered() async {
+            if recordEntered { return }
+            await withCheckedContinuation { recordEnteredCont = $0 }
+        }
+
+        func releaseRecord() {
+            recordReleaseCont?.resume()
+            recordReleaseCont = nil
+        }
+
+        func currentRevision(for jobId: String) -> Int? { jobRevisions[jobId] }
 
         func setClaim(_ reply: EngineHelperFactoryPhaseClaimReply, hold: Bool = false) {
             claimReply = reply
@@ -760,7 +779,41 @@ struct FactoryExportVerifierAndCoordinatorTests {
             return try JSONDecoder().decode(EngineHelperFactoryStartReply.self, from: Data(json.utf8))
         }
         func nextStep(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryNextReply {
-            throw EngineHelperError.refused("unused")
+            let rev = jobRevisions[jobId] ?? expectedRevision
+            let json = """
+            {
+              "kind": "phase",
+              "jobId": "\(jobId)",
+              "jobRevision": \(rev),
+              "plan": {
+                "jobId": "\(jobId)",
+                "phase": "review_1",
+                "attempt": 1,
+                "planRevision": \(rev),
+                "workOrderDigest": "\(String(repeating: "a", count: 64))",
+                "deadlineAt": "2030-01-01T00:00:00.000Z",
+                "role": "checker",
+                "seat": { "seatName": "codex", "providerId": "codex", "modelId": "test-model" },
+                "prompt": "check it",
+                "test": null,
+                "spend": { "providerId": "codex", "chargeableRoute": "none", "callCeiling": 1 },
+                "fencePlan": {
+                  "snapshotId": "\(FencedAgentLauncher.factorySnapshotId(jobId: jobId, phase: "review_1", attempt: 1))",
+                  "worker": "agent",
+                  "tool": "codex",
+                  "writable": false,
+                  "workDir": null,
+                  "readOnly": [],
+                  "needsScratchDir": true,
+                  "network": "none",
+                  "denySubprocessExec": true,
+                  "requiresProviderHostApproval": false,
+                  "requiresMeteredSpendConfirmation": false
+                }
+              }
+            }
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryNextReply.self, from: Data(json.utf8))
         }
         func claimPhase(jobId: String, expectedRevision: Int, phase: String, attempt: Int, planRevision: Int, coordinatorPid: Int) async throws -> EngineHelperFactoryPhaseClaimReply {
             if enforceRevisions {
@@ -791,12 +844,20 @@ struct FactoryExportVerifierAndCoordinatorTests {
             if let failureCode, (status != .fail || !validStepFailures.contains(failureCode)) {
                 throw EngineHelperV5Error.refused(reason: "invalid-payload", operation: "factory.phase.record", details: nil)
             }
+            if holdRecord {
+                recordEntered = true
+                recordEnteredCont?.resume()
+                recordEnteredCont = nil
+                await withCheckedContinuation { cont in
+                    recordReleaseCont = cont
+                }
+            }
             recordCalls.append((status: status, failure: failureCode))
             if enforceRevisions {
                 jobRevisions[jobId] = expectedRevision + 1
             }
             let json = """
-            {"jobId":"\(jobId)","status":"failed","jobRevision":\(expectedRevision + 1),"failure":null,"recorded":true,"runsUpdated":true,"reservationReleased":true,"cleanupPending":false,"coordinationPending":false,"ledgerPending":false,"approval":null}
+            {"jobId":"\(jobId)","status":"\(recordReplyStatus.rawValue)","jobRevision":\(expectedRevision + 1),"failure":null,"recorded":true,"runsUpdated":true,"reservationReleased":\(recordReplyStatus != .running),"cleanupPending":false,"coordinationPending":false,"ledgerPending":false,"approval":null}
             """
             return try JSONDecoder().decode(EngineHelperFactoryPhaseRecordReply.self, from: Data(json.utf8))
         }
@@ -1507,5 +1568,434 @@ struct FactoryExportVerifierAndCoordinatorTests {
             if case .unsafeFile = err {} else { Issue.record("Unexpected error \(err)") }
         }
         #expect(!FileManager.default.fileExists(atPath: realProj.appendingPathComponent("releases/job-sym").path))
+    }
+
+    // MARK: - Re-Check 3 Regression Tests (Codex R3-F1..R3-F3, Claude R3-F1..R3-F5)
+
+    private actor GateBox {
+        private var hold = false
+        private var entered = false
+        private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+        func arm() {
+            hold = true
+            entered = false
+        }
+
+        func hitIfArmed() async {
+            guard hold else { return }
+            hold = false
+            entered = true
+            let ew = enteredWaiters
+            enteredWaiters.removeAll()
+            ew.forEach { $0.resume() }
+            await withCheckedContinuation { releaseWaiters.append($0) }
+        }
+
+        func waitEntered() async {
+            if entered { return }
+            await withCheckedContinuation { enteredWaiters.append($0) }
+        }
+
+        func release() {
+            let rw = releaseWaiters
+            releaseWaiters.removeAll()
+            rw.forEach { $0.resume() }
+        }
+    }
+
+    @Test("Duplicate claim on same job refuses without detaching active worker from Stop (Codex R3-F1; Claude R3-F1)")
+    func duplicateClaimDoesNotDetachRunningWorker() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r3-dup-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        let spawner = RecordingSpawner()
+        await spawner.configure(emitPgid: nil, waitForCancel: true)
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-dup", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-dup", readOnly: [roDir.path]))
+
+        let first = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-dup", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await spawner.waitForSpawnCount(1)
+
+        do {
+            _ = try await coord.claimAndExecutePhase(jobId: "job-dup", expectedRevision: 2, phase: "review_1", attempt: 1, planRevision: 2)
+            Issue.record("Expected jobAlreadyActive on duplicate claim")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .jobAlreadyActive("job-dup"))
+        }
+        #expect(await coord.currentActiveJobId == "job-dup")
+
+        let stopped = try await coord.stopBuild(jobId: "job-dup", expectedRevision: 2)
+        #expect(stopped.status == .stopped)
+        #expect(await spawner.didTerminateAny)
+        do {
+            _ = try await first.value
+            Issue.record("Expected cancelledBeforeLaunch")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .cancelledBeforeLaunch)
+        }
+        #expect(await coord.currentActiveJobId == nil)
+    }
+
+    @Test("Delayed tearDownActiveBuild never clears a newer build's active state (Codex R3-F2)")
+    func delayedTeardownPreservesNewerBuildOwnership() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r3-td-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        let spawner = RecordingSpawner()
+        await spawner.configure(emitPgid: nil, waitForCancel: true)
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let providerGate = GateBox()
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend,
+            fencedLauncherProvider: {
+                await providerGate.hitIfArmed()
+                return launcher
+            },
+            cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-a", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-a", readOnly: [roDir.path]))
+        let taskA = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-a", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await spawner.waitForSpawnCount(1)
+
+        await providerGate.arm()
+        let delayedTeardown = Task { await coord.tearDownActiveBuild(reason: "lock") }
+        await providerGate.waitEntered()
+
+        _ = try await coord.stopBuild(jobId: "job-a", expectedRevision: 2)
+        do { _ = try await taskA.value } catch {}
+
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-b", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-b", readOnly: [roDir.path]))
+        let taskB = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-b", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await spawner.waitForSpawnCount(2)
+        #expect(await coord.currentActiveJobId == "job-b")
+
+        await providerGate.release()
+        await delayedTeardown.value
+        #expect(await coord.currentActiveJobId == "job-b")
+
+        let stoppedB = try await coord.stopBuild(jobId: "job-b", expectedRevision: 2)
+        #expect(stoppedB.status == .stopped)
+        let handles = await spawner.handles
+        #expect(handles.count == 2)
+        #expect(handles[1].terminateCalled)
+        do { _ = try await taskB.value } catch {}
+    }
+
+    @Test("Stop suspended in launcher lookup returns already-saved settlement instead of revision-conflict (Codex R3-F3)")
+    func stopReturnsAlreadySavedSettlementAfterSuspension() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r3-settled-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        await helper.setEnforceRevisions(true)
+        let spawner = RecordingSpawner()
+        await spawner.configure(emitPgid: nil, waitForCancel: true)
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let stopGate = GateBox()
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend,
+            fencedLauncherProvider: {
+                await stopGate.hitIfArmed()
+                return launcher
+            },
+            cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-s", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-s", jobRevision: 2, readOnly: [roDir.path]))
+        let phaseTask = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-s", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await spawner.waitForSpawnCount(1)
+
+        await stopGate.arm()
+        let stopTask = Task { try await coord.stopBuild(jobId: "job-s", expectedRevision: 1) }
+        await stopGate.waitEntered()
+
+        // Exit the running worker so the phase settles Stop at revision 2 -> 3 while stopBuild is suspended.
+        let handles = await spawner.handles
+        _ = await handles[0].terminateGroup()
+        do {
+            _ = try await phaseTask.value
+            Issue.record("Expected cancelledBeforeLaunch")
+        } catch let err as FactoryCoordinatorError {
+            #expect(err == .cancelledBeforeLaunch)
+        }
+
+        await stopGate.release()
+        let result = try await stopTask.value
+        #expect(result.status == .stopped)
+        #expect(result.jobRevision == 3)
+        #expect(await coord.currentActiveJobId == nil)
+    }
+
+    @Test("50 racing trials of recordPhase/nextStep/claimAndExecutePhase against Stop never hang or launch after Stop (Claude R3-F2)")
+    func driverTransitionAndStopRaceNeverHangsOrLaunches() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r3-race-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        for i in 1...50 {
+            let jobId = "job-race-\(i)"
+            let helper = ControllableFactoryHelper()
+            await helper.setEnforceRevisions(true)
+            await helper.setRecordReplyStatus(.running)
+            let spawner = RecordingSpawner()
+            await spawner.configure(emitPgid: nil, waitForCancel: false)
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(),
+                spawner: spawner,
+                hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-\(i).json")),
+                meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+                workspaceCenter: NotificationCenter(),
+                home: "/Users/invented-home",
+                factorySpendRegistry: spend,
+                runtimeDirResolver: { _, _ in [] }
+            )
+            let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                runnerOverrides: [.nodeTest: "/bin/echo"],
+                stagingRoot: base.appendingPathComponent("staging-\(i)").path,
+                scratchParent: base.appendingPathComponent("scratch-\(i)"),
+                workspaceCenter: NotificationCenter()
+            )
+            _ = try await coord.startAndRunSinglePhase(jobId: jobId, expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+            await helper.setClaim(try makeClaimReply(jobId: jobId, jobRevision: 3, readOnly: [roDir.path]))
+
+            let driverTask = Task {
+                let recorded = try await coord.recordPhase(jobId: jobId, expectedRevision: 1, phase: "build", attempt: 1, status: .pass)
+                if i % 2 == 0 {
+                    _ = try await coord.nextStep(jobId: jobId, expectedRevision: recorded.jobRevision)
+                }
+                _ = try await coord.claimAndExecutePhase(jobId: jobId, expectedRevision: recorded.jobRevision, phase: "review_1", attempt: 1, planRevision: recorded.jobRevision)
+            }
+            let stopTask = Task {
+                try await coord.stopBuild(jobId: jobId, expectedRevision: 1)
+            }
+            let stopped = try await stopTask.value
+            #expect(stopped.status == .stopped)
+            do { _ = try await driverTask.value } catch {}
+            #expect(await coord.currentActiveJobId == nil)
+        }
+    }
+
+    @Test("Two simultaneous Stop calls on a pending claim and on a running job both return stopped (Claude R3-F3)")
+    func simultaneousStopCallsBothReturnStopped() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r3-2stop-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        await helper.setEnforceRevisions(true)
+        let spawner = RecordingSpawner()
+        await spawner.configure(emitPgid: nil, waitForCancel: true)
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+            runnerOverrides: [.nodeTest: "/bin/echo"],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+
+        // 1. Pending claim.
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-2s-1", expectedRevision: 0, workOrderDigest: String(repeating: "a", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-2s-1", jobRevision: 2, readOnly: [roDir.path]), hold: true)
+        let claimTask = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-2s-1", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await helper.waitClaimEntered()
+        let s1 = Task { try await coord.stopBuild(jobId: "job-2s-1", expectedRevision: 1) }
+        let s2 = Task { try await coord.stopBuild(jobId: "job-2s-1", expectedRevision: 1) }
+        try await Task.sleep(for: .milliseconds(30))
+        await helper.releaseClaim()
+        #expect(try await s1.value.status == .stopped)
+        #expect(try await s2.value.status == .stopped)
+        do { _ = try await claimTask.value } catch {}
+        #expect(await coord.currentActiveJobId == nil)
+
+        // 2. Running worker.
+        _ = try await coord.startAndRunSinglePhase(jobId: "job-2s-2", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+        await helper.setClaim(try makeClaimReply(jobId: "job-2s-2", jobRevision: 2, readOnly: [roDir.path]), hold: false)
+        let runTask = Task {
+            try await coord.claimAndExecutePhase(jobId: "job-2s-2", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1)
+        }
+        await spawner.waitForSpawnCount(1)
+        let r1 = Task { try await coord.stopBuild(jobId: "job-2s-2", expectedRevision: 1) }
+        let r2 = Task { try await coord.stopBuild(jobId: "job-2s-2", expectedRevision: 1) }
+        #expect(try await r1.value.status == .stopped)
+        #expect(try await r2.value.status == .stopped)
+        do { _ = try await runTask.value } catch {}
+        #expect(await coord.currentActiveJobId == nil)
+    }
+
+    @Test("publishAtomicRelease rejects non-normalized destination paths including /./, /../, //, and trailing slash (Claude R3-F4)")
+    func publishAtomicReleaseRejectsNonNormalizedDestinationPaths() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fev-r3-norm-\(UUID().uuidString)", isDirectory: true)
+        let realProj = base.appendingPathComponent("real-proj", isDirectory: true)
+        let tempDir = realProj.appendingPathComponent(".releases-export-1", isDirectory: true)
+        let releasesDir = realProj.appendingPathComponent("releases", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: releasesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try "hi".write(to: tempDir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        let inv = try FactoryExportVerifier.readReleaseTree(at: tempDir.path)
+
+        let symProj = base.appendingPathComponent("sym-proj")
+        try FileManager.default.createSymbolicLink(atPath: symProj.path, withDestinationPath: realProj.path)
+
+        let badDestinations = [
+            "\(symProj.path)/./releases/job-dot",
+            "\(realProj.path)/../real-proj/releases/job-dotdot",
+            "\(realProj.path)//releases/job-dbl",
+            "\(realProj.path)/releases/job-trail/",
+        ]
+        for bad in badDestinations {
+            do {
+                _ = try FactoryExportVerifier.publishAtomicRelease(
+                    tempPath: tempDir.path,
+                    destinationPath: bad,
+                    expectedManifestDigest: inv.manifestDigest
+                )
+                Issue.record("Expected unsafeFile for non-normalized destination \(bad)")
+            } catch let err as FactoryExportVerifierError {
+                if case .unsafeFile = err {} else { Issue.record("Unexpected error \(err) for \(bad)") }
+            }
+        }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: releasesDir.path)
+        #expect(entries.isEmpty)
+    }
+
+    @Test("Post-claim refusals settle unknown with nil failureCode and clear active slot (Claude R3-F5)")
+    func postClaimRefusalsSettleInterrupted() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-r3-settle-\(UUID().uuidString)", isDirectory: true)
+        let roDir = base.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let helper = ControllableFactoryHelper()
+        let spawner = RecordingSpawner()
+        let spend = FactoryPhaseSpendRegistry()
+        let launcher = FencedAgentLauncher(
+            helper: StubFenceHelper(),
+            spawner: spawner,
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter(),
+            home: "/Users/invented-home",
+            factorySpendRegistry: spend,
+            runtimeDirResolver: { _, _ in [] }
+        )
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+        let coord = FactoryJobCoordinator(
+            helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+            runnerOverrides: [:],
+            stagingRoot: base.appendingPathComponent("staging").path,
+            scratchParent: base.appendingPathComponent("scratch"),
+            workspaceCenter: NotificationCenter()
+        )
+
+        // 1. Missing plan.spend
+        await helper.setClaim(try makeClaimReply(jobId: "job-r3-spend", readOnly: [roDir.path], omitSpend: true))
+        do { _ = try await coord.claimAndExecutePhase(jobId: "job-r3-spend", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1); Issue.record("Expected missing spend error") } catch {}
+        #expect(await coord.currentActiveJobId == nil)
+
+        // 2. Invalid deadlineAt
+        await helper.setClaim(try makeClaimReply(jobId: "job-r3-dl", readOnly: [roDir.path], deadlineAt: "not-a-date"))
+        do { _ = try await coord.claimAndExecutePhase(jobId: "job-r3-dl", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1); Issue.record("Expected invalid deadline error") } catch {}
+        #expect(await coord.currentActiveJobId == nil)
+
+        // 3. Unsupported lane
+        await helper.setClaim(try makeClaimReply(jobId: "job-r3-lane", providerId: "unknown-lane", readOnly: [roDir.path]))
+        do { _ = try await coord.claimAndExecutePhase(jobId: "job-r3-lane", expectedRevision: 1, phase: "review_1", attempt: 1, planRevision: 1); Issue.record("Expected unsupported lane error") } catch {}
+        #expect(await coord.currentActiveJobId == nil)
+
+        let records = await helper.recordCalls
+        #expect(records.count == 3)
+        #expect(records.allSatisfy { $0.status == .unknown && $0.failure == nil })
+        #expect(await spawner.specs.isEmpty)
     }
 }
