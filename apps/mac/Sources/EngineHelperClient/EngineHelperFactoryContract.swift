@@ -83,26 +83,14 @@ public enum EngineHelperContractV5 {
     /// Exact SHA-256 hex digest format.
     public static let digestRegex = try! NSRegularExpression(pattern: #"\A[0-9a-f]{64}\z"#)
 
-    /// Factory operations that copy, scan, hash, or recursively remove staging or export
-    /// directories and therefore use the bounded 60-second filesystem deadline.
-    public static let filesystemFactoryOperations: Set<String> = [
-        "factory.get",
-        "factory.start",
-        "factory.next",
-        "factory.phase.claim",
-        "factory.phase.record",
-        "factory.stop",
-        "factory.reconcile",
-        "factory.approval.reissue",
-        "factory.export.decide",
-        "factory.export.begin",
-        "factory.export.finish",
-        "factory.discard",
-    ]
+    /// All 14 factory operations can scan projects, open saved encrypted jobs, copy/hash
+    /// staging or export trees, or remove temporary folders, so all 14 use the bounded
+    /// 60-second filesystem deadline.
+    public static let filesystemFactoryOperations: Set<String> = Set(factoryOperations)
 
     /// Returns the bounded deadline for `operation`: 60s for the five filesystem-scanning
-    /// snapshot ops and the 12 filesystem-touching `factory.*` ops, and 5s for `factory.list`,
-    /// `factory.prepare`, and all other standard and `rooms.*` operations.
+    /// snapshot ops and all 14 `factory.*` ops, and 5s for all other standard and `rooms.*`
+    /// operations.
     public static func timeout(for operation: String,
                                fast: Duration = defaultTimeout,
                                filesystem: Duration = filesystemTimeout) -> Duration {
@@ -744,6 +732,11 @@ public struct EngineHelperFactoryTestPlan: Equatable, Sendable, Decodable {
     public let testFiles: [String]
 }
 
+public enum EngineHelperFactoryNetworkMode: String, Equatable, Sendable, Decodable, CaseIterable {
+    case none
+    case proxy
+}
+
 public struct EngineHelperFactoryFencePlan: Equatable, Sendable, Decodable {
     public let snapshotId: String
     public let worker: String
@@ -752,7 +745,7 @@ public struct EngineHelperFactoryFencePlan: Equatable, Sendable, Decodable {
     public let workDir: String?
     public let readOnly: [String]
     public let needsScratchDir: Bool
-    public let network: EngineHelperFenceNetworkMode
+    public let network: EngineHelperFactoryNetworkMode
     public let denySubprocessExec: Bool
     public let requiresProviderHostApproval: Bool
     public let requiresMeteredSpendConfirmation: Bool

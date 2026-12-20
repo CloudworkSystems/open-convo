@@ -841,12 +841,13 @@ struct EngineHelperFactoryContractTests {
 
     @Test("Contract v5 applies 60s filesystem timeouts, operation-scoped refusal wording, and strict spend/network decoding")
     func timeoutsOperationScopedRefusalsAndStrictSafetyFields() throws {
-        // F1: All 12 filesystem-touching factory.* ops and 5 snapshot ops get 60s; lightweight ops get 5s.
-        #expect(EngineHelperContractV5.filesystemFactoryOperations.count == 12)
+        // F1: All 14 factory.* ops and 5 snapshot ops get 60s; other standard and rooms.* ops get 5s.
+        #expect(EngineHelperContractV5.filesystemFactoryOperations == Set(EngineHelperContractV5.factoryOperations))
+        #expect(EngineHelperContractV5.filesystemFactoryOperations.count == 14)
         for op in EngineHelperContractV5.filesystemFactoryOperations.union(EngineHelperContractV3.filesystemSnapshotOperations) {
             #expect(EngineHelperContractV5.timeout(for: op) == EngineHelperContractV5.filesystemTimeout, "expected 60s for \(op)")
         }
-        for op in ["factory.list", "factory.prepare", "hello", "rooms.say", "rooms.get", "bye"] {
+        for op in ["hello", "rooms.say", "rooms.delivery.record", "rooms.get", "bye"] {
             #expect(EngineHelperContractV5.timeout(for: op) == EngineHelperContractV5.defaultTimeout, "expected 5s for \(op)")
         }
 
@@ -889,11 +890,37 @@ struct EngineHelperFactoryContractTests {
         }
         let noneFence = Data(#"{"snapshotId":"fc-0","worker":"registered-test-runner","tool":"none","writable":true,"workDir":null,"readOnly":[],"needsScratchDir":true,"network":"none","denySubprocessExec":false,"requiresProviderHostApproval":false,"requiresMeteredSpendConfirmation":false}"#.utf8)
         let proxyFence = Data(#"{"snapshotId":"fc-1","worker":"agent","tool":"claude","writable":true,"workDir":"/tmp/s","readOnly":[],"needsScratchDir":false,"network":"proxy","denySubprocessExec":false,"requiresProviderHostApproval":true,"requiresMeteredSpendConfirmation":false}"#.utf8)
-        let badFence = Data(#"{"snapshotId":"fc-2","worker":"agent","tool":"claude","writable":true,"workDir":"/tmp/s","readOnly":[],"needsScratchDir":false,"network":"unrestricted","denySubprocessExec":false,"requiresProviderHostApproval":true,"requiresMeteredSpendConfirmation":false}"#.utf8)
+        let onFence = Data(#"{"snapshotId":"fc-2","worker":"agent","tool":"claude","writable":true,"workDir":"/tmp/s","readOnly":[],"needsScratchDir":false,"network":"on","denySubprocessExec":false,"requiresProviderHostApproval":true,"requiresMeteredSpendConfirmation":false}"#.utf8)
+        let badFence = Data(#"{"snapshotId":"fc-3","worker":"agent","tool":"claude","writable":true,"workDir":"/tmp/s","readOnly":[],"needsScratchDir":false,"network":"unrestricted","denySubprocessExec":false,"requiresProviderHostApproval":true,"requiresMeteredSpendConfirmation":false}"#.utf8)
         #expect(try decoder.decode(EngineHelperFactoryFencePlan.self, from: noneFence).network == .none)
         #expect(try decoder.decode(EngineHelperFactoryFencePlan.self, from: proxyFence).network == .proxy)
         #expect(throws: DecodingError.self) {
+            try decoder.decode(EngineHelperFactoryFencePlan.self, from: onFence)
+        }
+        #expect(throws: DecodingError.self) {
             try decoder.decode(EngineHelperFactoryFencePlan.self, from: badFence)
+        }
+
+        // Negative codec tests on mutated copies of pinned Cases 41 (agent phase) and 95 (offline test runner).
+        for caseNum in [41, 95] {
+            let entry = CasesV5.all[caseNum - 1]
+            let expect = entry["expect"] as! [String: Any]
+            let reqId = expect["requestId"] as! String
+            let op = expect["operation"] as! String
+            for invalidNetwork in ["on", "unrestricted"] {
+                var mutated = expect
+                var plan = mutated["plan"] as! [String: Any]
+                var fencePlan = plan["fencePlan"] as! [String: Any]
+                fencePlan["network"] = invalidNetwork
+                plan["fencePlan"] = fencePlan
+                mutated["plan"] = plan
+                let bytes = try JSONSerialization.data(withJSONObject: mutated)
+                if case .failure(.helper(.badReply)) = EngineHelperCodecV5.decode(EngineHelperFactoryPhaseClaimReply.self, bytes, id: reqId, operation: op) {
+                    // expected
+                } else {
+                    Issue.record("case \(caseNum) with network=\(invalidNetwork) should fail decode as badReply")
+                }
+            }
         }
     }
 
