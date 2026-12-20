@@ -323,13 +323,32 @@ public enum FactoryExportVerifier {
 
         let destURL = URL(fileURLWithPath: destinationPath)
         let releasesParent = destURL.deletingLastPathComponent().path
-        var parentStat = stat()
-        guard lstat(releasesParent, &parentStat) == 0, (parentStat.st_mode & S_IFMT) == S_IFDIR else {
-            throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder is not a real directory")
-        }
         var tempStat = stat()
         guard lstat(tempPath, &tempStat) == 0, (tempStat.st_mode & S_IFMT) == S_IFDIR else {
             throw FactoryExportVerifierError.candidateChanged("Temporary staged release folder is missing.")
+        }
+        var parentStat = stat()
+        if lstat(releasesParent, &parentStat) != 0 {
+            guard errno == ENOENT else {
+                throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder could not be inspected")
+            }
+            let projectRoot = destURL.deletingLastPathComponent().deletingLastPathComponent().path
+            var projectStat = stat()
+            guard lstat(projectRoot, &projectStat) == 0, (projectStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw FactoryExportVerifierError.unsafeFile(path: projectRoot, reason: "project folder is not a real directory")
+            }
+            guard tempStat.st_dev == projectStat.st_dev else {
+                throw FactoryExportVerifierError.crossDeviceRename
+            }
+            if mkdir(releasesParent, 0o755) != 0 && errno != EEXIST {
+                throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder could not be created")
+            }
+            guard lstat(releasesParent, &parentStat) == 0 else {
+                throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder could not be verified")
+            }
+        }
+        guard (parentStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw FactoryExportVerifierError.unsafeFile(path: releasesParent, reason: "releases folder is not a real directory")
         }
         guard tempStat.st_dev == parentStat.st_dev else {
             throw FactoryExportVerifierError.crossDeviceRename
@@ -428,17 +447,35 @@ public enum FactoryExportVerifier {
         return target
     }
 
+    private static func splitUTF8Slashes(_ value: String) -> [String] {
+        var result: [String] = []
+        var slice: [UInt8] = []
+        for byte in value.utf8 {
+            if byte == 0x2F { // ASCII '/'
+                result.append(String(decoding: slice, as: UTF8.self))
+                slice.removeAll(keepingCapacity: true)
+            } else {
+                slice.append(byte)
+            }
+        }
+        result.append(String(decoding: slice, as: UTF8.self))
+        return result
+    }
+
     private static func validateRelativeSymlink(rootPath: String,
                                                 linkRelPath: String,
                                                 target: String,
                                                 maxHops: Int) throws {
-        guard !target.isEmpty, !target.hasPrefix("/") else {
+        guard !target.isEmpty, target.utf8.first != 0x2F else {
             throw FactoryExportVerifierError.unsafeFile(path: linkRelPath, reason: "absolute symlink target refused")
         }
-        var parts = linkRelPath.split(separator: "/").map(String.init)
+        var parts = splitUTF8Slashes(linkRelPath)
         parts.removeLast() // start from link's parent directory
-        var remaining = target.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        var hops = 0
+        var remaining = splitUTF8Slashes(target)
+        var hops = 1 // count the initial symlink itself, matching CONVO-CORE diff.ts
+        guard hops <= maxHops else {
+            throw FactoryExportVerifierError.unsafeFile(path: linkRelPath, reason: "symlink exceeds max hop limit")
+        }
         var sawMissing = false
 
         while !remaining.isEmpty {
@@ -474,11 +511,11 @@ public enum FactoryExportVerifier {
                     throw FactoryExportVerifierError.unsafeFile(path: linkRelPath, reason: "symlink exceeds max hop limit")
                 }
                 let nextTarget = try readLinkTarget(at: candidateAbs, relPath: linkRelPath)
-                guard !nextTarget.hasPrefix("/") else {
+                guard !nextTarget.isEmpty, nextTarget.utf8.first != 0x2F else {
                     throw FactoryExportVerifierError.unsafeFile(path: linkRelPath, reason: "chained symlink target is absolute")
                 }
                 parts.removeLast()
-                let nextSegments = nextTarget.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                let nextSegments = splitUTF8Slashes(nextTarget)
                 remaining.insert(contentsOf: nextSegments, at: 0)
             } else if type != S_IFDIR && !remaining.isEmpty {
                 throw FactoryExportVerifierError.unsafeFile(path: linkRelPath, reason: "symlink traverses non-directory")

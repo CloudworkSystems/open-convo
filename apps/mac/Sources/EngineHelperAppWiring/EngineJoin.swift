@@ -1036,6 +1036,11 @@ private final class EngineJoinFactoryWebViewLane: DeskFactoryWebViewLane, @unche
     }
 
     func handle(_ request: DeskFactoryWebViewRequest) async -> HostResponse {
+        await handle(request, isStillActive: { true })
+    }
+
+    func handle(_ request: DeskFactoryWebViewRequest,
+                isStillActive: @escaping @MainActor @Sendable () -> Bool) async -> HostResponse {
         do {
             switch request.operation {
             case .list:
@@ -1140,7 +1145,14 @@ private final class EngineJoinFactoryWebViewLane: DeskFactoryWebViewLane, @unche
                 }
                 let immutableParams = params
                 let opener = openWorkOrderBox.get()
-                await MainActor.run { opener?(immutableParams) }
+                let opened = await MainActor.run { () -> Bool in
+                    guard isStillActive() else { return false }
+                    opener?(immutableParams)
+                    return true
+                }
+                guard opened else {
+                    return .refused(.locked, echo: request.echo)
+                }
                 return .ok(request.echo, ["opened": .bool(opener != nil)])
             }
         } catch let v5Err as EngineHelperV5Error {

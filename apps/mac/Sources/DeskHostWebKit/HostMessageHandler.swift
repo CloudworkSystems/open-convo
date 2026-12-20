@@ -324,7 +324,12 @@ public final class HostMessageHandler: NSObject, WKScriptMessageHandlerWithReply
                 replyHandler(JSONBridge.foundationObject(from: locked.jsonValue), nil)
                 return
             }
-            let response = await factoryLane.handle(factoryRequest)
+            let response = await factoryLane.handle(factoryRequest, isStillActive: { [weak self] in
+                guard let self, !self.isShutDown else { return false }
+                return hostProtocol.checkConnection(factoryRequest.connectionId, generation: factoryRequest.generation) == .valid
+                    && self.participantLane?.lifecycleEpoch == admittedEpoch
+                    && (self.deliversAnswers?() ?? true)
+            })
             guard !self.isShutDown else {
                 replyHandler(nil, Self.transportError)
                 return

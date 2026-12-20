@@ -1712,13 +1712,18 @@ public extension EngineHelperSettings {
     /// factory lock/reservations, and shared coordination dir when v5 is configured) that MUST appear in
     /// `protectedDirs` before compiling any fenced worker's SBPL (Requirement #7 / F1).
     var requiredProtectedStorePaths: [String] {
+        requiredProtectedStorePaths(home: NSHomeDirectory())
+    }
+
+    func requiredProtectedStorePaths(home: String) -> [String] {
         if let factory, let memory, let fence, let rooms,
            let v5Paths = factory.requiredProtectedStorePaths(
                memorySettings: memory,
                fenceSettings: fence,
                roomsSettings: rooms,
                logbookPath: logbookPath,
-               allowRealKeychain: false
+               allowRealKeychain: false,
+               home: home
            ) {
             return v5Paths
         }
@@ -1854,17 +1859,20 @@ public actor EngineHelperFenceMaintenance {
                                    meteredSpend: MeteredRouteSpendConfirmationOwner,
                                    workspaceCenter: NotificationCenter,
                                    allowUnfilteredNetwork: Bool = false) async -> FencedAgentLauncher? {
+        let settings = currentSettings()
+        let requiredStores = settings.requiredProtectedStorePaths(home: home)
         if let existing = activeLauncher {
+            if !requiredStores.isEmpty {
+                await existing.updateRequiredProtectedStorePaths(requiredStores)
+            }
             await existing.startSleepObserver()
             return existing
         }
         guard let supervisorPath else { return nil }
-        let settings = currentSettings()
         guard settings.validatedFenceLaunch(home: home) != nil,
               let expectedFenceCode = settings.expectedFenceCode else {
             return nil
         }
-        let requiredStores = settings.requiredProtectedStorePaths
         guard !requiredStores.isEmpty else { return nil }
 
         let spawner = SupervisedFencedAgentSpawner(supervisorPath: supervisorPath, home: home)

@@ -124,7 +124,26 @@ struct FactoryWiringAndLaunchTests {
             #expect(err == .factoryPhaseSpendAlreadyConsumed)
         }
 
-        // Revoke clears pending authorization.
+        // Revoke clears pending authorization; revoke(jobId:) clears only the named job (Claude F8).
+        let jobAAuth = FactoryPhaseSpendAuthorization(
+            authorizationId: "auth-job-a", jobId: "job-a", phase: "build", attempt: 1,
+            providerId: "claude", chargeableRoute: "subscription", callCeiling: 1
+        )
+        let jobBAuth = FactoryPhaseSpendAuthorization(
+            authorizationId: "auth-job-b", jobId: "job-b", phase: "check", attempt: 1,
+            providerId: "codex", chargeableRoute: "metered", callCeiling: 1
+        )
+        #expect(await registry.register(jobAAuth))
+        #expect(await registry.register(jobBAuth))
+        await registry.revoke(jobId: "job-b")
+        do {
+            try await registry.consume(jobBAuth, providerId: "codex", chargeableRoute: "metered")
+            Issue.record("Expected job-b revoked")
+        } catch let err as FencedAgentLaunchError {
+            #expect(err == .factoryPhaseSpendNotAuthorized)
+        }
+        try await registry.consume(jobAAuth, providerId: "claude", chargeableRoute: "subscription")
+
         let meteredAuth = FactoryPhaseSpendAuthorization(
             authorizationId: "auth-met", jobId: "job-2", phase: "check", attempt: 1,
             providerId: "codex", chargeableRoute: "metered", callCeiling: 1
@@ -395,6 +414,82 @@ struct FactoryWiringAndLaunchTests {
         #expect(await conn.activeContractVersion == EngineHelperContractV5.version)
         #expect(try await conn.listRuns(limit: 5).runs.isEmpty)
         #expect(try await conn.runFactory { try await $0.listJobs(limit: 5) }.jobs.isEmpty)
+
+        // Codex F1: live v5 fence.profile.plan must include every Swift-required protected path
+        // (including trace.db-journal and memory.db-journal) and pass strict launcher cross-check.
+        let workDir = base.appendingPathComponent("live-work", isDirectory: true)
+        let toolHome = base.appendingPathComponent("live-tool-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: toolHome, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let requiredProtected = fullSettings.requiredProtectedStorePaths(home: NSHomeDirectory())
+        let planReply = try await conn.runFactory {
+            try await $0.planFenceProfile(
+                jobId: "fc-0123456789abcdef01234567",
+                workDir: workDir.path,
+                readOnly: nil,
+                tool: "none",
+                toolHome: toolHome.path,
+                network: .none,
+                proxyPorts: nil,
+                denySubprocessExec: false,
+                allowedExecBinary: nil
+            )
+        }
+        func norm(_ path: String) -> String {
+            FencedPathCanonicalizer.normalize(FencedPathCanonicalizer.resolveCanonical(path) ?? path)
+        }
+        let actualProtected = Set(planReply.profile.protectedDirs.map(norm))
+        for expected in requiredProtected {
+            #expect(actualProtected.contains(norm(expected)), "live v5 protectedDirs missing \(expected)")
+        }
         await conn.stop()
+    }
+
+    @Test("EngineHelperFenceMaintenance refreshes requiredProtectedStorePaths on cached singleton after v4->v5 upgrade (Claude F7)")
+    func maintenanceRefreshesProtectedPathsOnUpgrade() async throws {
+        final class MutableSettingsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: EngineHelperSettings
+            init(_ value: EngineHelperSettings) { self.value = value }
+            func get() -> EngineHelperSettings { lock.withLock { value } }
+            func set(_ next: EngineHelperSettings) { lock.withLock { value = next } }
+        }
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("maint-f7-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.path
+        let memory = EngineHelperMemorySettings(vaultDir: "\(root)/vault", memoryDbPath: "\(root)/memory.db", keysMode: .testKeychain)
+        let fence = EngineHelperFenceSettings(decisionsDir: "\(root)/decisions", decisionsStorePath: "\(root)/decisions-store.json", snapshotsDir: "\(root)/snapshots", keysMode: .testKeychain)
+        let rooms = EngineHelperRoomsSettings(roomsDir: "\(root)/rooms", keysMode: .testKeychain)
+        let helper = "/tmp/invented/tca/bridge/dist/helper/main.js"
+        let v4 = EngineHelperSettings(nodePath: "/opt/homebrew/bin/node", helperPath: helper, logbookPath: "\(root)/trace.db",
+                                      memory: memory, fence: fence, rooms: rooms, factory: nil)
+        let box = MutableSettingsBox(v4)
+        let maint = EngineHelperFenceMaintenance(
+            helper: MinimalFenceHelper(),
+            currentSettings: { box.get() },
+            supervisorPath: "/usr/bin/true",
+            home: root
+        )
+        let first = try #require(await maint.makeFencedLauncher(
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter()
+        ))
+        // Upgrade settings to v5 in-session and request the singleton launcher again.
+        let v5 = EngineHelperSettings(nodePath: "/opt/homebrew/bin/node", helperPath: helper, logbookPath: "\(root)/trace.db",
+                                      memory: memory, fence: fence, rooms: rooms,
+                                      factory: EngineHelperFactorySettings(factoryDir: "\(root)/factory", keysMode: .testKeychain))
+        box.set(v5)
+        let second = try #require(await maint.makeFencedLauncher(
+            hostApprovals: ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals.json")),
+            meteredSpend: MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter()),
+            workspaceCenter: NotificationCenter()
+        ))
+        #expect(first === second)
+        let refreshed = v5.requiredProtectedStorePaths(home: root)
+        #expect(refreshed.contains(where: { $0.hasSuffix("/factory/factory.lock") }))
+        #expect(refreshed.contains(where: { $0.hasSuffix("/trace.db-journal") }))
+        #expect(refreshed.contains(where: { $0.hasSuffix("/memory.db-journal") }))
     }
 }

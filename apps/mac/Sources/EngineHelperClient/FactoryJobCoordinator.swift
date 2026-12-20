@@ -271,6 +271,56 @@ public enum FactoryCoordinatorError: Error, Equatable, Sendable {
     case launcherUnavailable
     case missingPlan
     case exportSettlementFailed(String)
+    case cancelledBeforeLaunch
+    case workerRegistrationRefused
+    case deadlineExceeded
+    case invalidClaimReply(String)
+    case outputTruncated
+}
+
+private final class CoordinatorLockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set() {
+        lock.withLock { flag = true }
+    }
+
+    var isSet: Bool {
+        lock.withLock { flag }
+    }
+}
+
+private final class CoordinatorRegistrationTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failed = false
+    private var tasks: [Task<Void, Never>] = []
+
+    func add(_ task: Task<Void, Never>) {
+        lock.withLock { tasks.append(task) }
+    }
+
+    func markFailed() {
+        lock.withLock { failed = true }
+    }
+
+    var hasFailed: Bool {
+        lock.withLock { failed }
+    }
+
+    func waitAll() async {
+        while true {
+            let batch: [Task<Void, Never>] = lock.withLock {
+                let current = tasks
+                tasks.removeAll()
+                return current
+            }
+            if batch.isEmpty { return }
+            for task in batch {
+                await task.value
+            }
+        }
+    }
 }
 
 public enum FactoryExportSettlement: Equatable, Sendable {
@@ -280,6 +330,9 @@ public enum FactoryExportSettlement: Equatable, Sendable {
 }
 
 public actor FactoryJobCoordinator {
+    public static let agentPhaseStdoutLimitBytes = 256 * 1024
+    public static let testRunnerStdoutLimitBytes = 512 * 1024
+
     private let helper: any FactoryJobHelperBridging
     private let spendRegistry: FactoryPhaseSpendRegistry
     private let fencedLauncherProvider: @Sendable () async -> FencedAgentLauncher?
@@ -292,12 +345,15 @@ public actor FactoryJobCoordinator {
     private let workspaceCenter: NotificationCenter
     private let exportPublisher: @Sendable (_ tempPath: String, _ destinationPath: String, _ expectedManifestDigest: String, _ expectedFiles: [EngineHelperFactoryExportFile]) throws -> FactoryReleaseInventory
     private let coordinatorPid: Int
+    private let now: @Sendable () -> Date
 
     private var activeJobId: String?
     private var activeSnapshotJobId: String?
     private var activeRevision: Int?
     private var activeSidecar: LoopbackRoomProxySidecar?
     private var stoppingJobs: Set<String> = []
+    private var teardownEpoch: UInt64 = 0
+    private var stopEpochs: [String: UInt64] = [:]
     private var sleepObserver: NSObjectProtocol?
 
     public init(helper: any FactoryJobHelperBridging,
@@ -311,6 +367,7 @@ public actor FactoryJobCoordinator {
                 scratchParent: URL,
                 workspaceCenter: NotificationCenter,
                 coordinatorPid: Int = Int(getpid()),
+                now: @escaping @Sendable () -> Date = Date.init,
                 exportPublisher: @escaping @Sendable (String, String, String, [EngineHelperFactoryExportFile]) throws -> FactoryReleaseInventory = { tempPath, destPath, digest, files in
                     try FactoryExportVerifier.publishAtomicRelease(
                         tempPath: tempPath,
@@ -330,7 +387,39 @@ public actor FactoryJobCoordinator {
         self.scratchParent = scratchParent
         self.workspaceCenter = workspaceCenter
         self.coordinatorPid = coordinatorPid
+        self.now = now
         self.exportPublisher = exportPublisher
+    }
+
+    /// Decodes bounded stdout from a completed build/check/test phase, failing closed on truncation
+    /// or invalid UTF-8 so incomplete reports are never treated as valid evidence.
+    public static func decodeCapturedOutput(_ outcome: FencedAgentRunOutcome) throws -> String {
+        guard !outcome.stdoutLimitReached else {
+            throw FactoryCoordinatorError.outputTruncated
+        }
+        guard let text = String(data: outcome.stdout, encoding: .utf8) else {
+            throw FactoryCoordinatorError.invalidClaimReply("worker output was not valid UTF-8")
+        }
+        return text
+    }
+
+    private static func parseDeadline(_ raw: String) -> Date? {
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractional.date(from: raw) {
+            return date
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: raw)
+    }
+
+    private func stopSidecarIfCurrent(_ sidecar: LoopbackRoomProxySidecar?) {
+        guard let sidecar else { return }
+        sidecar.stop()
+        if activeSidecar === sidecar {
+            activeSidecar = nil
+        }
     }
 
     public func configureCLI(policy: FactoryBuilderCLILanePolicy) {
@@ -369,11 +458,13 @@ public actor FactoryJobCoordinator {
     }
 
     /// Immediately terminates any active worker/test process group locally BEFORE awaiting
-    /// `factory.stop` on the helper's serialized stdio pipe.
+    /// `factory.stop` on the helper's serialized stdio pipe. Scopes revocation strictly to `jobId`.
     @discardableResult
     public func stopBuild(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryTransition {
+        stopEpochs[jobId, default: 0] &+= 1
         stoppingJobs.insert(jobId)
-        await spendRegistry.revokeAll()
+        defer { stoppingJobs.remove(jobId) }
+        await spendRegistry.revoke(jobId: jobId)
         if activeJobId == jobId {
             activeSidecar?.stop()
             activeSidecar = nil
@@ -389,13 +480,13 @@ public actor FactoryJobCoordinator {
             activeSnapshotJobId = nil
             activeRevision = nil
         }
-        stoppingJobs.remove(jobId)
         return transition
     }
 
     /// Terminates active build workers and revokes pending spend authorizations on quit/sleep/lock.
     public func tearDownActiveBuild(reason: String) async {
         _ = reason
+        teardownEpoch &+= 1
         await spendRegistry.revokeAll()
         activeSidecar?.stop()
         activeSidecar = nil
@@ -475,19 +566,26 @@ public actor FactoryJobCoordinator {
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
+        let startTeardown = teardownEpoch
+        let startStop = stopEpochs[jobId, default: 0]
         let startReply = try await helper.startJob(
             jobId: jobId,
             expectedRevision: expectedRevision,
             workOrderDigest: workOrderDigest,
             stagingRoot: stagingRoot
         )
+        if teardownEpoch != startTeardown || stopEpochs[jobId, default: 0] != startStop {
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
         activeJobId = jobId
         activeRevision = startReply.jobRevision
         return startReply
     }
 
     /// Claims and executes one phase attempt with a fresh `fc-*` snapshot ID and single-attempt
-    /// `FactoryPhaseSpendAuthorization`, registering discovered worker PIDs immediately.
+    /// `FactoryPhaseSpendAuthorization`, validating full claim/snapshot/spend identity, enforcing
+    /// Stop/lock/sleep epochs and `deadlineAt`, capturing bounded stdout, setting `allowedExecBinary`,
+    /// and terminating the worker immediately if worker PID registration is refused.
     public func claimAndExecutePhase(jobId: String,
                                      expectedRevision: Int,
                                      phase: String,
@@ -496,8 +594,51 @@ public actor FactoryJobCoordinator {
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
+        let startTeardown = teardownEpoch
+        let startStop = stopEpochs[jobId, default: 0]
+        func isCancelled() -> Bool {
+            teardownEpoch != startTeardown || stopEpochs[jobId, default: 0] != startStop
+        }
+        func settleCancelled(revision: Int) async {
+            if stopEpochs[jobId, default: 0] != startStop {
+                _ = try? await helper.stopJob(jobId: jobId, expectedRevision: revision)
+            } else {
+                _ = try? await helper.recordPhase(
+                    jobId: jobId,
+                    expectedRevision: revision,
+                    phase: phase,
+                    attempt: attempt,
+                    status: .unknown,
+                    failureCode: EngineHelperFactoryFailureCode.interrupted.rawValue,
+                    findings: nil,
+                    disputes: nil,
+                    testsRun: nil,
+                    testsPassed: nil,
+                    summary: nil
+                )
+            }
+        }
+        func settleBudgetExceeded(revision: Int) async {
+            _ = try? await helper.recordPhase(
+                jobId: jobId,
+                expectedRevision: revision,
+                phase: phase,
+                attempt: attempt,
+                status: .fail,
+                failureCode: EngineHelperFactoryFailureCode.budgetExceeded.rawValue,
+                findings: nil,
+                disputes: nil,
+                testsRun: nil,
+                testsPassed: nil,
+                summary: nil
+            )
+        }
+
         guard let launcher = await fencedLauncherProvider() else {
             throw FactoryCoordinatorError.launcherUnavailable
+        }
+        if isCancelled() {
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         let claim = try await helper.claimPhase(
             jobId: jobId,
@@ -507,13 +648,29 @@ public actor FactoryJobCoordinator {
             planRevision: planRevision,
             coordinatorPid: coordinatorPid
         )
+        if isCancelled() {
+            await settleCancelled(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
         guard let plan = claim.plan else {
             throw FactoryCoordinatorError.missingPlan
         }
-        let snapshotId = plan.fencePlan.snapshotId
-        guard EngineHelperContractV5.isInternalFactorySnapshotId(snapshotId) else {
-            throw FactoryCoordinatorError.missingPlan
+        guard plan.jobId == jobId, plan.phase == phase, plan.attempt == attempt else {
+            throw FactoryCoordinatorError.invalidClaimReply("plan identity mismatch")
         }
+        let expectedSnapshotId = FencedAgentLauncher.factorySnapshotId(jobId: jobId, phase: phase, attempt: attempt)
+        let snapshotId = plan.fencePlan.snapshotId
+        guard snapshotId == expectedSnapshotId else {
+            throw FactoryCoordinatorError.invalidClaimReply("snapshotId mismatch")
+        }
+        guard let deadlineDate = Self.parseDeadline(plan.deadlineAt) else {
+            throw FactoryCoordinatorError.invalidClaimReply("invalid deadlineAt")
+        }
+        if deadlineDate.timeIntervalSince(now()) <= 0 {
+            await settleBudgetExceeded(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.deadlineExceeded
+        }
+
         activeJobId = jobId
         activeSnapshotJobId = snapshotId
         activeRevision = claim.jobRevision
@@ -532,21 +689,69 @@ public actor FactoryJobCoordinator {
 
         let helperBridge = helper
         let coordPid = coordinatorPid
-        let pgidCallback: @Sendable (Int32) async -> Void = { pgid in
-            _ = try? await helperBridge.registerWorkers(
-                jobId: jobId,
-                expectedRevision: claim.jobRevision,
-                phase: phase,
-                attempt: attempt,
-                planRevision: claim.jobRevision,
-                coordinatorPid: coordPid,
-                workerPids: [Int(pgid)]
-            )
+        let registrationTracker = CoordinatorRegistrationTracker()
+        let timedOutFlag = CoordinatorLockedFlag()
+        var startedSidecar: LoopbackRoomProxySidecar?
+        defer {
+            if let sidecar = startedSidecar {
+                sidecar.stop()
+                if activeSidecar === sidecar {
+                    activeSidecar = nil
+                }
+            }
+        }
+
+        func makePgidCallback(sidecar: LoopbackRoomProxySidecar?) -> @Sendable (Int32) async -> Void {
+            { pgid in
+                let regTask = Task {
+                    do {
+                        _ = try await helperBridge.registerWorkers(
+                            jobId: jobId,
+                            expectedRevision: claim.jobRevision,
+                            phase: phase,
+                            attempt: attempt,
+                            planRevision: claim.jobRevision,
+                            coordinatorPid: coordPid,
+                            workerPids: [Int(pgid)]
+                        )
+                    } catch {
+                        registrationTracker.markFailed()
+                        _ = await launcher.cancelJob(jobId: snapshotId)
+                        sidecar?.stop()
+                    }
+                }
+                registrationTracker.add(regTask)
+                await regTask.value
+            }
+        }
+
+        func startDeadlineTask(sidecar: LoopbackRoomProxySidecar?) -> Task<Void, Never>? {
+            let remaining = deadlineDate.timeIntervalSince(now())
+            guard remaining > 0 else { return nil }
+            return Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(remaining))
+                    timedOutFlag.set()
+                    _ = await launcher.cancelJob(jobId: snapshotId)
+                    await self?.stopSidecarIfCurrent(sidecar)
+                } catch {}
+            }
         }
 
         if let testPlan = plan.test {
             guard let binary = FactoryRegisteredTestRunnerPolicy.resolvedBinary(for: testPlan.runnerId, overrides: runnerOverrides) else {
+                releaseActiveJob(jobId: jobId)
                 throw FencedAgentLaunchError.unsupportedTestRunner(id: testPlan.runnerId.rawValue)
+            }
+            if isCancelled() {
+                releaseActiveJob(jobId: jobId)
+                await settleCancelled(revision: claim.jobRevision)
+                throw FactoryCoordinatorError.cancelledBeforeLaunch
+            }
+            if deadlineDate.timeIntervalSince(now()) <= 0 {
+                releaseActiveJob(jobId: jobId)
+                await settleBudgetExceeded(revision: claim.jobRevision)
+                throw FactoryCoordinatorError.deadlineExceeded
             }
             let req = FencedAgentJobRequest(
                 jobId: snapshotId,
@@ -561,32 +766,96 @@ public actor FactoryJobCoordinator {
                 network: "none",
                 proxyPorts: [],
                 denySubprocessExec: plan.fencePlan.denySubprocessExec,
+                allowedExecBinary: plan.fencePlan.denySubprocessExec ? binary : nil,
                 writable: plan.fencePlan.writable,
+                maxCapturedStdoutBytes: Self.testRunnerStdoutLimitBytes,
                 runnerEnvironment: testPlan.env,
-                onWorkerPgidDiscovered: pgidCallback
+                onWorkerPgidDiscovered: makePgidCallback(sidecar: nil)
             )
-            return try await launcher.run(req)
+            guard let deadlineTask = startDeadlineTask(sidecar: nil) else {
+                releaseActiveJob(jobId: jobId)
+                await settleBudgetExceeded(revision: claim.jobRevision)
+                throw FactoryCoordinatorError.deadlineExceeded
+            }
+            defer { deadlineTask.cancel() }
+            let outcome = try await launcher.run(req)
+            await registrationTracker.waitAll()
+            if registrationTracker.hasFailed {
+                releaseActiveJob(jobId: jobId)
+                _ = try? await helper.recordPhase(
+                    jobId: jobId,
+                    expectedRevision: claim.jobRevision,
+                    phase: phase,
+                    attempt: attempt,
+                    status: .unknown,
+                    failureCode: EngineHelperFactoryFailureCode.interrupted.rawValue,
+                    findings: nil,
+                    disputes: nil,
+                    testsRun: nil,
+                    testsPassed: nil,
+                    summary: nil
+                )
+                throw FactoryCoordinatorError.workerRegistrationRefused
+            }
+            if timedOutFlag.isSet {
+                releaseActiveJob(jobId: jobId)
+                await settleBudgetExceeded(revision: claim.jobRevision)
+                throw FactoryCoordinatorError.deadlineExceeded
+            }
+            return outcome
         }
 
         guard let seat = plan.seat else {
+            releaseActiveJob(jobId: jobId)
             throw FactoryCoordinatorError.missingPlan
         }
         guard let auth = claim.authorization else {
+            releaseActiveJob(jobId: jobId)
             throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
         }
-        let spec = try cliPolicy.verifiedSpec(for: seat.providerId)
+        let seatProviderNorm = seat.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let authProviderNorm = auth.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard auth.jobId == jobId,
+              auth.phase == phase,
+              auth.attempt == attempt,
+              authProviderNorm == seatProviderNorm,
+              auth.callCeiling >= 1 else {
+            releaseActiveJob(jobId: jobId)
+            throw FactoryCoordinatorError.invalidClaimReply("authorization identity mismatch")
+        }
+        if let spend = plan.spend {
+            let spendProviderNorm = spend.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard authProviderNorm == spendProviderNorm,
+                  auth.chargeableRoute == spend.chargeableRoute,
+                  auth.callCeiling == spend.callCeiling else {
+                releaseActiveJob(jobId: jobId)
+                throw FactoryCoordinatorError.invalidClaimReply("authorization spend mismatch")
+            }
+        }
+        let spec: FactoryBuilderCLILaneSpec
+        do {
+            spec = try cliPolicy.verifiedSpec(for: seat.providerId)
+        } catch {
+            releaseActiveJob(jobId: jobId)
+            throw error
+        }
 
         var proxyPorts: [Int] = []
         var baseURLOverrides: [String: String] = [:]
         var placeholderBindings: [String: String] = [:]
-        var startedSidecar: LoopbackRoomProxySidecar?
         if plan.fencePlan.network == .proxy {
-            let sidecar = try LoopbackRoomProxySidecar(
-                strictAllowedTargets: strictProxyTargets,
-                defaultBrokerTarget: strictProxyTargets.first,
-                jobId: snapshotId,
-                uploadGatekeeper: uploadGatekeeper
-            )
+            let sidecar: LoopbackRoomProxySidecar
+            do {
+                sidecar = try LoopbackRoomProxySidecar(
+                    strictAllowedTargets: strictProxyTargets,
+                    defaultBrokerTarget: strictProxyTargets.first,
+                    jobId: snapshotId,
+                    uploadGatekeeper: uploadGatekeeper
+                )
+            } catch {
+                releaseActiveJob(jobId: jobId)
+                throw error
+            }
             startedSidecar = sidecar
             activeSidecar = sidecar
             proxyPorts = [sidecar.port]
@@ -597,13 +866,10 @@ public actor FactoryJobCoordinator {
                 placeholderBindings[keyEnv] = "\(FencedAgentEnvironmentRule.placeholderPrefix)\(snapshotId)"
             }
         }
-        defer {
-            if let sidecar = startedSidecar {
-                sidecar.stop()
-                if activeSidecar === sidecar {
-                    activeSidecar = nil
-                }
-            }
+        if isCancelled() {
+            releaseActiveJob(jobId: jobId)
+            await settleCancelled(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
 
         let singleUse = FactoryPhaseSpendAuthorization(
@@ -615,8 +881,24 @@ public actor FactoryJobCoordinator {
             chargeableRoute: auth.chargeableRoute.rawValue,
             callCeiling: auth.callCeiling
         )
-        _ = await spendRegistry.register(singleUse)
-        let effectiveRoute = claim.authorization?.chargeableRoute ?? plan.spend?.chargeableRoute
+        guard await spendRegistry.register(singleUse) else {
+            releaseActiveJob(jobId: jobId)
+            throw FencedAgentLaunchError.factoryPhaseSpendNotAuthorized
+        }
+        if isCancelled() {
+            await spendRegistry.revoke(jobId: jobId)
+            releaseActiveJob(jobId: jobId)
+            await settleCancelled(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
+        if deadlineDate.timeIntervalSince(now()) <= 0 {
+            await spendRegistry.revoke(jobId: jobId)
+            releaseActiveJob(jobId: jobId)
+            await settleBudgetExceeded(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.deadlineExceeded
+        }
+
+        let effectiveRoute = auth.chargeableRoute
         let meteredRoute: String? = (effectiveRoute == .metered)
             ? (spec.meteredChargeableRoute ?? "\(seat.providerId)-metered")
             : nil
@@ -633,14 +915,47 @@ public actor FactoryJobCoordinator {
             network: plan.fencePlan.network.rawValue,
             proxyPorts: proxyPorts,
             denySubprocessExec: plan.fencePlan.denySubprocessExec,
+            allowedExecBinary: plan.fencePlan.denySubprocessExec ? spec.binaryPath : nil,
             writable: plan.fencePlan.writable,
             stdinData: Data((plan.prompt ?? "").utf8),
+            maxCapturedStdoutBytes: Self.agentPhaseStdoutLimitBytes,
             baseURLOverrides: baseURLOverrides,
             placeholderBindings: placeholderBindings,
             factoryPhaseSpend: singleUse,
-            onWorkerPgidDiscovered: pgidCallback
+            onWorkerPgidDiscovered: makePgidCallback(sidecar: startedSidecar)
         )
-        return try await launcher.run(req)
+        guard let deadlineTask = startDeadlineTask(sidecar: startedSidecar) else {
+            await spendRegistry.revoke(jobId: jobId)
+            releaseActiveJob(jobId: jobId)
+            await settleBudgetExceeded(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.deadlineExceeded
+        }
+        defer { deadlineTask.cancel() }
+        let outcome = try await launcher.run(req)
+        await registrationTracker.waitAll()
+        if registrationTracker.hasFailed {
+            releaseActiveJob(jobId: jobId)
+            _ = try? await helper.recordPhase(
+                jobId: jobId,
+                expectedRevision: claim.jobRevision,
+                phase: phase,
+                attempt: attempt,
+                status: .unknown,
+                failureCode: EngineHelperFactoryFailureCode.interrupted.rawValue,
+                findings: nil,
+                disputes: nil,
+                testsRun: nil,
+                testsPassed: nil,
+                summary: nil
+            )
+            throw FactoryCoordinatorError.workerRegistrationRefused
+        }
+        if timedOutFlag.isSet {
+            releaseActiveJob(jobId: jobId)
+            await settleBudgetExceeded(revision: claim.jobRevision)
+            throw FactoryCoordinatorError.deadlineExceeded
+        }
+        return outcome
     }
 
     /// Two-stage atomic export: calls `factory.export.begin`, paginates `export-files`, verifies

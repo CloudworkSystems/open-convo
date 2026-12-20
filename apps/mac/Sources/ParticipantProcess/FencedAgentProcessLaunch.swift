@@ -920,6 +920,10 @@ public actor FactoryPhaseSpendRegistry {
     public func revokeAll() {
         authorized.removeAll()
     }
+
+    public func revoke(jobId: String) {
+        authorized = authorized.filter { $0.value.jobId != jobId }
+    }
 }
 
 public struct FencedAgentUnfencedOverrideApproval: Equatable, Sendable {
@@ -1611,10 +1615,14 @@ public actor FencedAgentLauncher {
     private let allowUnfilteredNetwork: Bool
     private let home: String
     private let expectedFenceCode: String?
-    private let requiredProtectedStorePaths: [String]
+    private var requiredProtectedStorePaths: [String]
     private let processRegistry: FencedWorkerProcessRegistry?
     private let factorySpendRegistry: FactoryPhaseSpendRegistry?
     private let runtimeDirResolver: @Sendable (String, String) throws -> [String]
+
+    public func updateRequiredProtectedStorePaths(_ paths: [String]) {
+        requiredProtectedStorePaths = paths
+    }
 
     /// Generates the internal per-phase snapshot ID (`fc-<sha256(jobId:phase:attempt).prefix(24)>`).
     public nonisolated static func factorySnapshotId(jobId: String, phase: String, attempt: Int) -> String {

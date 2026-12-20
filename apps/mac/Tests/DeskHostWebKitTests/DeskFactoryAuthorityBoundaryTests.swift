@@ -209,4 +209,73 @@ struct DeskFactoryAuthorityBoundaryTests {
         }
         await hostProtocol.close()
     }
+
+    @Test("HostMessageHandler passes live MainActor isStillActive check to factoryLane (Claude F6)")
+    @MainActor
+    func handlerPassesLiveIsStillActiveCheck() async throws {
+        actor GateCheckingLane: DeskFactoryWebViewLane {
+            var opened = false
+            var releaseCheck: CheckedContinuation<Void, Never>?
+            var enteredCheck: CheckedContinuation<Void, Never>?
+            private var entered = false
+
+            func waitEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enteredCheck = $0 }
+            }
+
+            func release() {
+                releaseCheck?.resume()
+                releaseCheck = nil
+            }
+
+            func handle(_ request: DeskFactoryWebViewRequest) async -> HostResponse {
+                .ok(request.echo, ["opened": .bool(true)])
+            }
+
+            func handle(_ request: DeskFactoryWebViewRequest,
+                        isStillActive: @escaping @MainActor @Sendable () -> Bool) async -> HostResponse {
+                entered = true
+                enteredCheck?.resume()
+                enteredCheck = nil
+                await withCheckedContinuation { releaseCheck = $0 }
+                let stillActive = await MainActor.run { isStillActive() }
+                if stillActive { opened = true }
+                return stillActive ? .ok(request.echo, ["opened": .bool(true)]) : .refused(.locked, echo: request.echo)
+            }
+
+            func handleWindowClosed() async {}
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("factory-f6-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try ProofStore(directory: dir, keys: InventedInMemoryKeyProvider(), seed: .inventedRevisionZero())
+        let hostProtocol = DeskHostProtocol(
+            store: store,
+            connections: ConnectionRegistry(),
+            drafts: DraftBindingRegistry(),
+            info: HostInfo(appVersion: "1.0.0-test", hostBuild: "test")
+        )
+        let conn = await hostProtocol.issueConnection()
+        let lane = GateCheckingLane()
+        let handler = HostMessageHandler(hostProtocol: hostProtocol, expectedScheme: "trueconvo-desk", expectedHost: "app", factoryLane: lane)
+        var delivers = true
+        handler.deliversAnswers = { delivers }
+
+        let req = DeskFactoryWebViewRequest(requestId: UUID(), connectionId: conn.id, generation: conn.generation, operation: .workOrderOpen, payload: [:])
+        async let replyTuple: ([String: Any]?, String?) = withCheckedContinuation { cont in
+            handler.dispatchFactoryRequest(req) { obj, err in
+                cont.resume(returning: (obj as? [String: Any], err))
+            }
+        }
+        await lane.waitEntered()
+        delivers = false
+        await lane.release()
+        let reply = await replyTuple
+        #expect(reply.0?["reason"] as? String == HostRefusal.locked.rawValue || reply.1 == HostMessageHandler.transportError)
+        #expect(await !lane.opened)
+        await hostProtocol.close()
+    }
 }

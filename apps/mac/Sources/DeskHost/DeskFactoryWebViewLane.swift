@@ -72,8 +72,19 @@ public struct DeskFactoryWebViewRequest: Equatable, Sendable {
 /// Always `nil` in the real shipping app.
 public protocol DeskFactoryWebViewLane: Sendable {
     func handle(_ request: DeskFactoryWebViewRequest) async -> HostResponse
+    /// Same handler with a MainActor liveness check evaluated right before UI side effects.
+    func handle(_ request: DeskFactoryWebViewRequest,
+                isStillActive: @escaping @MainActor @Sendable () -> Bool) async -> HostResponse
     /// Called on Desk window close, lock, or app quit so active build workers tear down cleanly.
     func handleWindowClosed() async
+}
+
+public extension DeskFactoryWebViewLane {
+    func handle(_ request: DeskFactoryWebViewRequest,
+                isStillActive: @escaping @MainActor @Sendable () -> Bool) async -> HostResponse {
+        _ = isStillActive
+        return await handle(request)
+    }
 }
 
 /// Strict envelope decoder for the 4 allowed WebView build-safe operations.
