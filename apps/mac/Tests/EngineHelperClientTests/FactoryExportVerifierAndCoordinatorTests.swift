@@ -2433,4 +2433,532 @@ struct FactoryExportVerifierAndCoordinatorTests {
         #expect(await helper.status(for: "job-r5-mock") == .stopped)
         #expect(await helper.currentRevision(for: "job-r5-mock") == 3)
     }
+
+    @Test("parseCounts combines XCTest and Swift Testing totals accurately under Swift 6 (Codex PR #388 P1 4991857942)")
+    func parseCountsCombinesXCTestAndSwiftTesting() {
+        // 1. XCTest-only Swift 6 Linux output followed by Swift Testing 0-test summary.
+        let linuxXCTestOnly = """
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+        \u{001B}[32m✔\u{001B}[0m Test run with 0 tests passed after 0.001 seconds.
+        """
+        let linuxRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: linuxXCTestOnly)
+        #expect(linuxRes?.run == 1)
+        #expect(linuxRes?.passed == 1)
+
+        // 2. XCTest-only with failure + trailing Swift Testing 0-test pass.
+        let xcWithFailure = """
+        Test Suite 'SampleTests' failed at 2026-12-20 07:15:00.000
+        \t Executed 3 tests, with 1 failure (0 unexpected) in 0.020 (0.020) seconds
+        Test Suite 'All tests' failed at 2026-12-20 07:15:00.001
+        \t Executed 3 tests, with 1 failure (0 unexpected) in 0.021 (0.021) seconds
+        ✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+        """
+        let xcFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: xcWithFailure)
+        #expect(xcFailRes?.run == 3)
+        #expect(xcFailRes?.passed == 2)
+
+        // 3. XCTest with skipped tests + Swift Testing 0-test pass.
+        let xcWithSkipped = """
+        Test Suite 'Selected tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 10 tests, with 4 tests skipped and 0 failures (0 unexpected) in 0.425 (0.426) seconds
+        ✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+        """
+        let xcSkipRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: xcWithSkipped)
+        #expect(xcSkipRes?.run == 6)
+        #expect(xcSkipRes?.passed == 6)
+
+        // 4. XCTest all skipped + Swift Testing 0 tests.
+        let xcAllSkipped = """
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 4 tests, with 4 tests skipped and 0 failures (0 unexpected) in 0.005 (0.005) seconds
+        ✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+        """
+        let xcAllSkipRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: xcAllSkipped)
+        #expect(xcAllSkipRes?.run == 0)
+        #expect(xcAllSkipRes?.passed == 0)
+
+        // 5. Swift-Testing-only with leading XCTest 0 tests.
+        let stOnly = """
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+        ✔ Test run with 12 tests in 2 suites passed after 0.015 seconds.
+        """
+        let stOnlyRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: stOnly)
+        #expect(stOnlyRes?.run == 12)
+        #expect(stOnlyRes?.passed == 12)
+
+        // 6. Hybrid multi-target XCTest + Swift Testing without double-counting nested suites.
+        let hybrid = """
+        Test Suite 'InnerSuite' passed at 2026-12-20 07:15:00.000
+        \t Executed 5 tests, with 0 failures (0 unexpected) in 0.010 (0.010) seconds
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.001
+        \t Executed 5 tests, with 0 failures (0 unexpected) in 0.011 (0.011) seconds
+        Test Suite 'Selected tests' passed at 2026-12-20 07:15:00.002
+        \t Executed 3 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.004 (0.004) seconds
+        ✔ Test run with 7 tests in 1 suite passed after 0.030 seconds.
+        ✔ Test run with 2 tests in 1 suite passed after 0.010 seconds.
+        """
+        let hybridRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: hybrid)
+        #expect(hybridRes?.run == 16)
+        #expect(hybridRes?.passed == 16)
+
+        // 7. Failing Swift Testing run combined with passing XCTest reports passed < run.
+        let hybridFail = """
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 2 tests, with 0 failures (0 unexpected) in 0.002 (0.002) seconds
+        ✘ Test "broken" failed after 0.005 seconds with 2 issues.
+        ✘ Test run with 4 tests in 1 suite failed after 0.12 seconds with 2 issues.
+        """
+        let hybridFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: hybridFail)
+        #expect(hybridFailRes?.run == 6)
+        #expect(hybridFailRes?.passed == 5)
+
+        // 8. Zero-test Swift Testing failure combined with passing XCTest never reports passed == run.
+        let stZeroFail = """
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 2 tests, with 0 failures (0 unexpected) in 0.002 (0.002) seconds
+        ✘ Test run with 0 tests in 0 suites failed after 0.001 seconds with 1 issue.
+        """
+        let stZeroFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: stZeroFail)
+        #expect(stZeroFailRes?.run == 2)
+        #expect(stZeroFailRes?.passed == 1)
+
+        // 9. Zero tests across both frameworks.
+        let bothZero = """
+        Test Suite 'All tests' passed at 2026-12-20 07:15:00.000
+        \t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+        ✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+        """
+        let bothZeroRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: bothZero)
+        #expect(bothZeroRes?.run == 0)
+        #expect(bothZeroRes?.passed == 0)
+
+        // 10. Unrecognized output returns nil.
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: "error: build failed") == nil)
+    }
+
+    private actor ApprovalPauseHelper: FactoryJobHelperBridging {
+        let nextNetwork: String
+        let nextRequiresHost: Bool
+        let nextChargeableRoute: String
+        let nextRequiresMetered: Bool
+        let claimNetwork: String
+        let claimRequiresHost: Bool
+        let claimChargeableRoute: String
+        let claimRequiresMetered: Bool
+        let workDirPath: String
+        let onClaim: (@Sendable () async -> Void)?
+
+        var revisions: [String: Int] = [:]
+        var statuses: [String: EngineHelperFactoryJobStatus] = [:]
+        var claimCount = 0
+        var recordCalls: [(status: EngineHelperFactoryPhaseRecordStatus, failure: String?)] = []
+        var stopCalls: [(String, Int)] = []
+
+        init(nextNetwork: String,
+             nextRequiresHost: Bool,
+             nextChargeableRoute: String,
+             nextRequiresMetered: Bool,
+             claimNetwork: String? = nil,
+             claimRequiresHost: Bool? = nil,
+             claimChargeableRoute: String? = nil,
+             claimRequiresMetered: Bool? = nil,
+             workDirPath: String,
+             onClaim: (@Sendable () async -> Void)? = nil) {
+            self.nextNetwork = nextNetwork
+            self.nextRequiresHost = nextRequiresHost
+            self.nextChargeableRoute = nextChargeableRoute
+            self.nextRequiresMetered = nextRequiresMetered
+            self.claimNetwork = claimNetwork ?? nextNetwork
+            self.claimRequiresHost = claimRequiresHost ?? nextRequiresHost
+            self.claimChargeableRoute = claimChargeableRoute ?? nextChargeableRoute
+            self.claimRequiresMetered = claimRequiresMetered ?? nextRequiresMetered
+            self.workDirPath = workDirPath
+            self.onClaim = onClaim
+        }
+
+        private func planJSON(jobId: String, rev: Int, network: String, requiresHost: Bool, route: String, requiresMetered: Bool) -> String {
+            """
+            {
+              "jobId": "\(jobId)",
+              "phase": "build",
+              "attempt": 1,
+              "planRevision": \(rev),
+              "workOrderDigest": "\(String(repeating: "b", count: 64))",
+              "deadlineAt": "2030-01-01T00:00:00.000Z",
+              "role": "builder",
+              "seat": { "seatName": "claude", "providerId": "claude", "modelId": "claude-test" },
+              "prompt": "build it",
+              "test": null,
+              "spend": { "providerId": "claude", "chargeableRoute": "\(route)", "callCeiling": 1 },
+              "fencePlan": {
+                "snapshotId": "\(FencedAgentLauncher.factorySnapshotId(jobId: jobId, phase: "build", attempt: 1))",
+                "worker": "agent",
+                "tool": "claude",
+                "writable": true,
+                "workDir": "\(workDirPath)",
+                "readOnly": [],
+                "needsScratchDir": false,
+                "network": "\(network)",
+                "denySubprocessExec": false,
+                "requiresProviderHostApproval": \(requiresHost),
+                "requiresMeteredSpendConfirmation": \(requiresMetered)
+              }
+            }
+            """
+        }
+
+        func startJob(jobId: String, expectedRevision: Int, workOrderDigest: String, stagingRoot: String) async throws -> EngineHelperFactoryStartReply {
+            let nextRev = expectedRevision + 1
+            revisions[jobId] = nextRev
+            statuses[jobId] = .running
+            let json = """
+            {
+              "jobId": "\(jobId)",
+              "status": "running",
+              "jobRevision": \(nextRev),
+              "failure": null,
+              "recorded": true,
+              "runsUpdated": true,
+              "reservationReleased": false,
+              "cleanupPending": false,
+              "coordinationPending": false,
+              "ledgerPending": false,
+              "decisionId": "dec-pause-start",
+              "plan": \(planJSON(jobId: jobId, rev: nextRev, network: nextNetwork, requiresHost: nextRequiresHost, route: nextChargeableRoute, requiresMetered: nextRequiresMetered))
+            }
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryStartReply.self, from: Data(json.utf8))
+        }
+
+        func nextStep(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryNextReply {
+            let rev = revisions[jobId] ?? expectedRevision
+            let json = """
+            {
+              "kind": "phase",
+              "jobId": "\(jobId)",
+              "jobRevision": \(rev),
+              "plan": \(planJSON(jobId: jobId, rev: rev, network: nextNetwork, requiresHost: nextRequiresHost, route: nextChargeableRoute, requiresMetered: nextRequiresMetered))
+            }
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryNextReply.self, from: Data(json.utf8))
+        }
+
+        func claimPhase(jobId: String, expectedRevision: Int, phase: String, attempt: Int, planRevision: Int, coordinatorPid: Int) async throws -> EngineHelperFactoryPhaseClaimReply {
+            claimCount += 1
+            let nextRev = expectedRevision + 1
+            revisions[jobId] = nextRev
+            statuses[jobId] = .running
+            if let onClaim { await onClaim() }
+            let json = """
+            {
+              "jobId": "\(jobId)",
+              "jobRevision": \(nextRev),
+              "recorded": true,
+              "workersRegistered": false,
+              "authorization": {
+                "authorizationId": "auth-\(jobId)-\(claimCount)",
+                "jobId": "\(jobId)",
+                "phase": "\(phase)",
+                "attempt": \(attempt),
+                "providerId": "claude",
+                "chargeableRoute": "\(claimChargeableRoute)",
+                "callCeiling": 1,
+                "consumedAt": "2026-12-20T00:00:00.000Z"
+              },
+              "plan": \(planJSON(jobId: jobId, rev: planRevision, network: claimNetwork, requiresHost: claimRequiresHost, route: claimChargeableRoute, requiresMetered: claimRequiresMetered))
+            }
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryPhaseClaimReply.self, from: Data(json.utf8))
+        }
+
+        func registerWorkers(jobId: String, expectedRevision: Int, phase: String, attempt: Int, planRevision: Int, coordinatorPid: Int, workerPids: [Int]) async throws -> EngineHelperFactoryPhaseClaimReply {
+            let json = """
+            {"jobId":"\(jobId)","jobRevision":\(expectedRevision),"recorded":false,"workersRegistered":true,"authorization":null,"plan":null}
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryPhaseClaimReply.self, from: Data(json.utf8))
+        }
+
+        func recordPhase(jobId: String, expectedRevision: Int, phase: String, attempt: Int, status: EngineHelperFactoryPhaseRecordStatus, failureCode: String?, findings: [EngineHelperFactoryFinding]?, disputes: [EngineHelperFactoryDispute]?, testsRun: Int?, testsPassed: Int?, summary: String?) async throws -> EngineHelperFactoryPhaseRecordReply {
+            recordCalls.append((status: status, failure: failureCode))
+            let nextRev = expectedRevision + 1
+            revisions[jobId] = nextRev
+            let resulting: EngineHelperFactoryJobStatus = (status == .unknown) ? .unknown : .running
+            statuses[jobId] = resulting
+            let json = """
+            {"jobId":"\(jobId)","status":"\(resulting.rawValue)","jobRevision":\(nextRev),"failure":null,"recorded":true,"runsUpdated":true,"reservationReleased":\(resulting != .running),"cleanupPending":false,"coordinationPending":false,"ledgerPending":false,"approval":null}
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryPhaseRecordReply.self, from: Data(json.utf8))
+        }
+
+        func stopJob(jobId: String, expectedRevision: Int) async throws -> EngineHelperFactoryTransition {
+            stopCalls.append((jobId, expectedRevision))
+            let currentRev = revisions[jobId] ?? expectedRevision
+            guard currentRev == expectedRevision else {
+                throw EngineHelperV5Error.refused(reason: "revision-conflict", operation: "factory.stop", details: nil)
+            }
+            let nextRev = currentRev + 1
+            revisions[jobId] = nextRev
+            statuses[jobId] = .stopped
+            let json = """
+            {"jobId":"\(jobId)","status":"stopped","jobRevision":\(nextRev),"failure":null,"recorded":true,"runsUpdated":true,"reservationReleased":true,"cleanupPending":false,"coordinationPending":false,"ledgerPending":false}
+            """
+            return try JSONDecoder().decode(EngineHelperFactoryTransition.self, from: Data(json.utf8))
+        }
+
+        func reconcile() async throws -> EngineHelperFactoryReconcileReply {
+            try JSONDecoder().decode(EngineHelperFactoryReconcileReply.self, from: Data(#"{"factory":"ready","reconciled":[],"activeJobs":[],"problems":[],"ledgerPending":[],"isLedgerReadable":true,"truncated":false}"#.utf8))
+        }
+
+        func beginExport(jobId: String, expectedRevision: Int, decisionId: String) async throws -> EngineHelperFactoryExportBeginReply {
+            throw EngineHelperError.refused("not-used")
+        }
+
+        func getExportFiles(jobId: String, afterCursor: String?, limit: Int?) async throws -> EngineHelperFactoryExportFilesReply {
+            throw EngineHelperError.refused("not-used")
+        }
+
+        func finishExport(jobId: String, expectedRevision: Int, exportAttemptId: String, claimId: String, outcome: EngineHelperFactoryExportOutcome, destinationManifestDigest: String?) async throws -> EngineHelperFactoryExportFinishReply {
+            throw EngineHelperError.refused("not-used")
+        }
+    }
+
+    @Test("Missing provider-host approval or metered-spend confirmation pauses running build without settling unknown (Codex PR #388 P1 4991857944)")
+    func missingLaunchApprovalsPreservePausedRunningBuild() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("fjc-p1-pause-\(UUID().uuidString)", isDirectory: true)
+        let workDir = base.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let cli = FactoryBuilderCLILanePolicy.defaultVerified(claudeBinary: "/bin/echo", codexBinary: "/bin/echo")
+
+        // 1. Pre-claim pause on missing provider-host approval -> resume after approval.
+        do {
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "proxy", nextRequiresHost: true,
+                nextChargeableRoute: "subscription", nextRequiresMetered: false,
+                workDirPath: workDir.path
+            )
+            let spawner = RecordingSpawner()
+            await spawner.configure(emitPgid: nil, waitForCancel: false)
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-1.json"))
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-1").path,
+                scratchParent: base.appendingPathComponent("scratch-1"),
+                workspaceCenter: NotificationCenter()
+            )
+            let started = try await coord.startAndRunSinglePhase(jobId: "job-host-1", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+            #expect(started.jobRevision == 1)
+
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-host-1", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected providerHostNotApproved")
+            } catch FencedAgentLaunchError.providerHostNotApproved(let providerId, let host) {
+                #expect(providerId == "claude")
+                #expect(host == "api.anthropic.com")
+            }
+            #expect(await helper.claimCount == 0)
+            #expect(await helper.recordCalls.isEmpty)
+            #expect(await coord.currentActiveJobId == "job-host-1")
+
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-other", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected jobAlreadyActive")
+            } catch let err as FactoryCoordinatorError {
+                #expect(err == .jobAlreadyActive("job-host-1"))
+            }
+
+            try approvals.approve(providerId: "claude", host: "api.anthropic.com")
+            _ = try await coord.claimAndExecutePhase(jobId: "job-host-1", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+            #expect(await helper.claimCount == 1)
+            #expect(await spawner.specs.count == 1)
+            #expect(await helper.recordCalls.isEmpty)
+        }
+
+        // 2. Pre-claim pause on missing metered-spend confirmation -> Stop Build transitions cleanly to stopped.
+        do {
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "proxy", nextRequiresHost: true,
+                nextChargeableRoute: "metered", nextRequiresMetered: true,
+                workDirPath: workDir.path
+            )
+            let spawner = RecordingSpawner()
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-2.json"))
+            try approvals.approve(providerId: "claude", host: "api.anthropic.com")
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-2").path,
+                scratchParent: base.appendingPathComponent("scratch-2"),
+                workspaceCenter: NotificationCenter()
+            )
+            _ = try await coord.startAndRunSinglePhase(jobId: "job-meter-1", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-meter-1", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected meteredSpendNotConfirmed")
+            } catch FencedAgentLaunchError.meteredSpendNotConfirmed(let providerId, let route) {
+                #expect(providerId == "claude")
+                #expect(route == "claude-metered")
+            }
+            #expect(await helper.claimCount == 0)
+            #expect(await helper.recordCalls.isEmpty)
+
+            let stopped = try await coord.stopBuild(jobId: "job-meter-1", expectedRevision: 1)
+            #expect(stopped.status == .stopped)
+            #expect(await coord.currentActiveJobId == nil)
+        }
+
+        // 3. Direct claimAndExecutePhase without calling start/nextStep uses helper.nextStep fallback.
+        do {
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "proxy", nextRequiresHost: true,
+                nextChargeableRoute: "subscription", nextRequiresMetered: false,
+                workDirPath: workDir.path
+            )
+            let spawner = RecordingSpawner()
+            await spawner.configure(emitPgid: nil, waitForCancel: false)
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-3.json"))
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-3").path,
+                scratchParent: base.appendingPathComponent("scratch-3"),
+                workspaceCenter: NotificationCenter()
+            )
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-direct-1", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected providerHostNotApproved via nextStep fallback")
+            } catch FencedAgentLaunchError.providerHostNotApproved {}
+            #expect(await helper.claimCount == 0)
+            #expect(await helper.recordCalls.isEmpty)
+            #expect(await coord.currentActiveJobId == "job-direct-1")
+
+            try approvals.approve(providerId: "claude", host: "api.anthropic.com")
+            _ = try await coord.claimAndExecutePhase(jobId: "job-direct-1", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+            #expect(await helper.claimCount == 1)
+            #expect(await spawner.specs.count == 1)
+        }
+
+        // 4. Mid-race metered-spend revocation AFTER claimPhase -> Defense 2 preserves paused claim,
+        //    never calls recordPhase(unknown), revokes spend while paused, blocks duplicate claimPhase,
+        //    and resumes cleanly once confirmed.
+        do {
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            _ = metered.confirmExplicitly(providerId: "claude", chargeableRoute: "claude-metered")
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "proxy", nextRequiresHost: true,
+                nextChargeableRoute: "metered", nextRequiresMetered: true,
+                workDirPath: workDir.path,
+                onClaim: {
+                    metered.revoke(providerId: "claude", chargeableRoute: "claude-metered")
+                }
+            )
+            let spawner = RecordingSpawner()
+            await spawner.configure(emitPgid: nil, waitForCancel: false)
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-4.json"))
+            try approvals.approve(providerId: "claude", host: "api.anthropic.com")
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-4").path,
+                scratchParent: base.appendingPathComponent("scratch-4"),
+                workspaceCenter: NotificationCenter()
+            )
+            _ = try await coord.startAndRunSinglePhase(jobId: "job-race-meter", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-race-meter", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected meteredSpendNotConfirmed after mid-race revocation")
+            } catch FencedAgentLaunchError.meteredSpendNotConfirmed {}
+            #expect(await helper.claimCount == 1)
+            #expect(await helper.recordCalls.isEmpty)
+            #expect(await coord.currentActiveJobId == "job-race-meter")
+            #expect(await spawner.specs.count == 0)
+
+            // Retry while still unconfirmed keeps paused claim without a second claimPhase call.
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-race-meter", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected meteredSpendNotConfirmed while still unconfirmed")
+            } catch FencedAgentLaunchError.meteredSpendNotConfirmed {}
+            #expect(await helper.claimCount == 1)
+            #expect(await helper.recordCalls.isEmpty)
+
+            // Confirm and resume: reuses paused claim (still claimCount == 1) and launches once.
+            _ = metered.confirmExplicitly(providerId: "claude", chargeableRoute: "claude-metered")
+            _ = try await coord.claimAndExecutePhase(jobId: "job-race-meter", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+            #expect(await helper.claimCount == 1)
+            #expect(await spawner.specs.count == 1)
+            #expect(await helper.recordCalls.isEmpty)
+        }
+
+        // 5. Mid-race provider-host refusal AFTER claimPhase -> Stop Build transitions cleanly to stopped.
+        do {
+            let helper = ApprovalPauseHelper(
+                nextNetwork: "none", nextRequiresHost: false,
+                nextChargeableRoute: "none", nextRequiresMetered: false,
+                claimNetwork: "proxy", claimRequiresHost: true,
+                claimChargeableRoute: "subscription", claimRequiresMetered: false,
+                workDirPath: workDir.path
+            )
+            let spawner = RecordingSpawner()
+            let approvals = ProviderHostApprovalStore(fileURL: base.appendingPathComponent("approvals-5.json"))
+            let metered = MeteredRouteSpendConfirmationOwner(workspaceCenter: NotificationCenter())
+            let spend = FactoryPhaseSpendRegistry()
+            let launcher = FencedAgentLauncher(
+                helper: StubFenceHelper(), spawner: spawner, hostApprovals: approvals, meteredSpend: metered,
+                workspaceCenter: NotificationCenter(), home: "/Users/invented-home",
+                factorySpendRegistry: spend, runtimeDirResolver: { _, _ in [] }
+            )
+            let coord = FactoryJobCoordinator(
+                helper: helper, spendRegistry: spend, fencedLauncherProvider: { launcher }, cliPolicy: cli,
+                strictProxyTargets: [RoomAllowedProxyTarget(host: "127.0.0.1", port: 9)],
+                stagingRoot: base.appendingPathComponent("staging-5").path,
+                scratchParent: base.appendingPathComponent("scratch-5"),
+                workspaceCenter: NotificationCenter()
+            )
+            _ = try await coord.startAndRunSinglePhase(jobId: "job-race-host", expectedRevision: 0, workOrderDigest: String(repeating: "b", count: 64))
+            do {
+                _ = try await coord.claimAndExecutePhase(jobId: "job-race-host", expectedRevision: 1, phase: "build", attempt: 1, planRevision: 1)
+                Issue.record("Expected providerHostNotApproved after claim")
+            } catch FencedAgentLaunchError.providerHostNotApproved {}
+            #expect(await helper.claimCount == 1)
+            #expect(await helper.recordCalls.isEmpty)
+            #expect(await coord.currentActiveJobId == "job-race-host")
+
+            // Stop from stale rev 1 retries with claimed rev 2 and settles as stopped.
+            let stopped = try await coord.stopBuild(jobId: "job-race-host", expectedRevision: 1)
+            #expect(stopped.status == .stopped)
+            #expect(stopped.jobRevision == 3)
+            #expect(await coord.currentActiveJobId == nil)
+        }
+    }
 }

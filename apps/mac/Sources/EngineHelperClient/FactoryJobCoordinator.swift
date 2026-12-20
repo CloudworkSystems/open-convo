@@ -166,14 +166,89 @@ public enum FactoryRegisteredTestRunnerPolicy {
             }
             return (run: total, passed: passed)
         case .swiftTest:
-            if let total = firstInt(pattern: #"Test run with\s+(\d+)\s+tests?.*passed"#, in: output) {
-                return (run: total, passed: total)
+            let cleaned = output.replacingOccurrences(of: "\u{001B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+            let fullRange = NSRange(cleaned.startIndex..., in: cleaned)
+
+            var xcRun = 0
+            var xcPassed = 0
+            var xcFound = false
+            let topLevelXCTestPattern = #"(?m)^[ \t]*Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\r?\n[ \t]*Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\b"#
+            if let regex = try? NSRegularExpression(pattern: topLevelXCTestPattern) {
+                let matches = regex.matches(in: cleaned, range: fullRange)
+                for match in matches {
+                    guard let executed = intGroup(1, in: match, text: cleaned),
+                          let failed = intGroup(3, in: match, text: cleaned) else {
+                        continue
+                    }
+                    let skipped = intGroup(2, in: match, text: cleaned) ?? 0
+                    let run = max(0, executed - skipped)
+                    xcRun += run
+                    xcPassed += max(0, run - failed)
+                    xcFound = true
+                }
             }
-            if let total = firstInt(pattern: #"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failure"#, in: output) {
-                let failed = secondInt(pattern: #"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failure"#, in: output) ?? 0
-                return (run: total, passed: max(0, total - failed))
+            if !xcFound {
+                let fallbackXCTestPattern = #"Executed\s+(\d+)\s+tests?,\s+with\s+(?:(\d+)\s+tests?\s+skipped\s+and\s+)?(\d+)\s+failures?\b"#
+                if let regex = try? NSRegularExpression(pattern: fallbackXCTestPattern),
+                   let match = regex.matches(in: cleaned, range: fullRange).last,
+                   let executed = intGroup(1, in: match, text: cleaned),
+                   let failed = intGroup(3, in: match, text: cleaned) {
+                    let skipped = intGroup(2, in: match, text: cleaned) ?? 0
+                    let run = max(0, executed - skipped)
+                    xcRun = run
+                    xcPassed = max(0, run - failed)
+                    xcFound = true
+                }
             }
-            return nil
+
+            var stRun = 0
+            var stPassed = 0
+            var stFound = false
+            var stSawZeroTestFailure = false
+            let swiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]\s+)?Test run with\s+(\d+)\s+tests?(?:\s+in\s+\d+\s+suites?)?\s+(passed|failed)\s+after\s+\S+\s+seconds?(?:\s+with\s+(\d+)\s+issues?)?\.?[ \t]*$"#
+            let failedTestLinePattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]\s+)?Test\s+".*"\s+failed\b"#
+            if let summaryRegex = try? NSRegularExpression(pattern: swiftTestingPattern) {
+                let failedRegex = try? NSRegularExpression(pattern: failedTestLinePattern)
+                let matches = summaryRegex.matches(in: cleaned, range: fullRange)
+                var blockStart = cleaned.startIndex
+                for match in matches {
+                    guard let matchRange = Range(match.range, in: cleaned),
+                          let count = intGroup(1, in: match, text: cleaned),
+                          let verdictRange = Range(match.range(at: 2), in: cleaned) else {
+                        continue
+                    }
+                    let verdict = String(cleaned[verdictRange])
+                    let issues = intGroup(3, in: match, text: cleaned)
+                    let block = cleaned[blockStart..<matchRange.lowerBound]
+                    blockStart = matchRange.upperBound
+                    stFound = true
+                    if verdict == "passed" {
+                        stRun += count
+                        stPassed += count
+                    } else if count == 0 {
+                        stSawZeroTestFailure = true
+                    } else {
+                        let failedLineCount: Int
+                        if let failedRegex {
+                            let blockRange = NSRange(block.startIndex..., in: cleaned)
+                            failedLineCount = failedRegex.numberOfMatches(in: cleaned, range: blockRange)
+                        } else {
+                            failedLineCount = 0
+                        }
+                        let failedTests = failedLineCount > 0 ? min(count, failedLineCount) : min(count, max(1, issues ?? 1))
+                        stRun += count
+                        stPassed += max(0, count - failedTests)
+                    }
+                }
+            }
+
+            guard xcFound || stFound else { return nil }
+            let totalRun = xcRun + stRun
+            var totalPassed = xcPassed + stPassed
+            if stSawZeroTestFailure && totalRun > 0 && totalPassed == totalRun {
+                totalPassed = max(0, totalRun - 1)
+            }
+            return (run: totalRun, passed: totalPassed)
         case .pytest:
             let passed = firstInt(pattern: #"(\d+)\s+passed\b"#, in: output) ?? 0
             let failed = firstInt(pattern: #"(\d+)\s+failed\b"#, in: output) ?? 0
@@ -184,19 +259,18 @@ public enum FactoryRegisteredTestRunnerPolicy {
         }
     }
 
-    private static func firstInt(pattern: String, in text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else {
+    private static func intGroup(_ group: Int, in match: NSTextCheckingResult, text: String) -> Int? {
+        guard group < match.numberOfRanges,
+              let range = Range(match.range(at: group), in: text) else {
             return nil
         }
         return Int(text[range])
     }
 
-    private static func secondInt(pattern: String, in text: String) -> Int? {
+    private static func firstInt(pattern: String, in text: String) -> Int? {
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 2), in: text) else {
+              let range = Range(match.range(at: 1), in: text) else {
             return nil
         }
         return Int(text[range])
@@ -364,6 +438,14 @@ public actor FactoryJobCoordinator {
     private let coordinatorPid: Int
     private let now: @Sendable () -> Date
 
+    private struct PausedClaim {
+        let expectedRevision: Int
+        let phase: String
+        let attempt: Int
+        let planRevision: Int
+        let claim: EngineHelperFactoryPhaseClaimReply
+    }
+
     private var activeJobId: String?
     private var activeSnapshotJobId: String?
     private var activeRevision: Int?
@@ -377,6 +459,8 @@ public actor FactoryJobCoordinator {
     private var knownJobIds: Set<String> = []
     private var terminalJobStates: [String: (status: EngineHelperFactoryJobStatus, jobRevision: Int)] = [:]
     private var latestKnownRevisions: [String: Int] = [:]
+    private var pendingPlans: [String: (revision: Int, plan: EngineHelperFactoryPhasePlan)] = [:]
+    private var pausedClaims: [String: PausedClaim] = [:]
     private var inFlightPhaseExecutions: [String: Int] = [:]
     private var inFlightRevisionOps: [String: Int] = [:]
     private var pendingStopContinuations: [String: [CheckedContinuation<EngineHelperFactoryTransition?, Never>]] = [:]
@@ -537,6 +621,16 @@ public actor FactoryJobCoordinator {
         }
     }
 
+    private static func isResumableApprovalRefusal(_ error: Error) -> Bool {
+        switch error {
+        case FencedAgentLaunchError.providerHostNotApproved,
+             FencedAgentLaunchError.meteredSpendNotConfirmed:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func releaseActiveJobIfOwned(jobId: String, expectedToken: UInt64) {
         guard activeJobId == jobId, activeSlotToken == expectedToken else { return }
         activeSlotToken &+= 1
@@ -545,6 +639,8 @@ public actor FactoryJobCoordinator {
         activeJobId = nil
         activeSnapshotJobId = nil
         activeRevision = nil
+        pendingPlans.removeValue(forKey: jobId)
+        pausedClaims.removeValue(forKey: jobId)
     }
 
     private func recordStopSettlement(jobId: String, epoch: UInt64, transition: EngineHelperFactoryTransition) {
@@ -568,6 +664,8 @@ public actor FactoryJobCoordinator {
         stopEpochs[jobId] = targetEpoch
         activeStopCounts[jobId, default: 0] += 1
         stoppedJobs.insert(jobId)
+        pendingPlans.removeValue(forKey: jobId)
+        pausedClaims.removeValue(forKey: jobId)
         let hadInFlightExecution = (inFlightPhaseExecutions[jobId, default: 0] > 0)
         let capturedToken: UInt64? = (activeJobId == jobId) ? activeSlotToken : nil
         let capturedSnapId: String? = (activeJobId == jobId) ? activeSnapshotJobId : nil
@@ -694,6 +792,8 @@ public actor FactoryJobCoordinator {
         }
         activeSidecar?.stop()
         activeSidecar = nil
+        pendingPlans.removeAll()
+        pausedClaims.removeAll()
         await spendRegistry.revokeAll()
         if let snapId = capturedSnapId, let launcher = await fencedLauncherProvider() {
             _ = await launcher.cancelJob(jobId: snapId)
@@ -712,6 +812,8 @@ public actor FactoryJobCoordinator {
         activeJobId = nil
         activeSnapshotJobId = nil
         activeRevision = nil
+        pendingPlans.removeValue(forKey: jobId)
+        pausedClaims.removeValue(forKey: jobId)
     }
 
     /// Fetches the next step for a build job, clearing the active slot if the build has ended.
@@ -735,9 +837,19 @@ public actor FactoryJobCoordinator {
         case .ended(let transition, _):
             noteKnownRevision(jobId: jobId, revision: transition.jobRevision)
             noteTerminalIfEnded(jobId: jobId, status: transition.status, revision: transition.jobRevision)
+            pendingPlans.removeValue(forKey: jobId)
+            pausedClaims.removeValue(forKey: jobId)
             releaseActiveJob(jobId: jobId)
-        case .phase(_, let rev, _), .inProgress(_, let rev, _, _):
+        case .phase(_, let rev, let plan):
             noteKnownRevision(jobId: jobId, revision: rev)
+            pendingPlans[jobId] = (revision: rev, plan: plan)
+            pausedClaims.removeValue(forKey: jobId)
+            if activeJobId == jobId {
+                activeRevision = rev
+            }
+        case .inProgress(_, let rev, _, _):
+            noteKnownRevision(jobId: jobId, revision: rev)
+            pendingPlans.removeValue(forKey: jobId)
             if activeJobId == jobId {
                 activeRevision = rev
             }
@@ -786,6 +898,8 @@ public actor FactoryJobCoordinator {
         )
         noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
         noteTerminalIfEnded(jobId: jobId, status: reply.status, revision: reply.jobRevision)
+        pendingPlans.removeValue(forKey: jobId)
+        pausedClaims.removeValue(forKey: jobId)
         if reply.status != .running {
             releaseActiveJob(jobId: jobId)
         } else if activeJobId == jobId {
@@ -852,6 +966,8 @@ public actor FactoryJobCoordinator {
         stoppedJobs.remove(jobId)
         tornDownJobs.remove(jobId)
         terminalJobStates.removeValue(forKey: jobId)
+        pausedClaims.removeValue(forKey: jobId)
+        pendingPlans[jobId] = (revision: startReply.jobRevision, plan: startReply.plan)
         activeSlotToken &+= 1
         activeJobId = jobId
         activeRevision = startReply.jobRevision
@@ -866,7 +982,8 @@ public actor FactoryJobCoordinator {
                                      expectedRevision: Int,
                                      phase: String,
                                      attempt: Int,
-                                     planRevision: Int) async throws -> FencedAgentRunOutcome {
+                                     planRevision: Int,
+                                     plan preflightPlanOverride: EngineHelperFactoryPhasePlan? = nil) async throws -> FencedAgentRunOutcome {
         knownJobIds.insert(jobId)
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
@@ -968,25 +1085,110 @@ public actor FactoryJobCoordinator {
             releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
-        let claim: EngineHelperFactoryPhaseClaimReply
-        do {
-            claim = try await helper.claimPhase(
-                jobId: jobId,
-                expectedRevision: expectedRevision,
-                phase: phase,
-                attempt: attempt,
-                planRevision: planRevision,
-                coordinatorPid: coordinatorPid
+        func preflightApprovalsIfApplicable(for candidatePlan: EngineHelperFactoryPhasePlan) async throws {
+            guard candidatePlan.test == nil, let seat = candidatePlan.seat else { return }
+            guard let spec = try? cliPolicy.verifiedSpec(for: seat.providerId) else { return }
+            let requiresHost = candidatePlan.fencePlan.network != .none || candidatePlan.fencePlan.requiresProviderHostApproval
+            let requiresMetered = candidatePlan.spend?.chargeableRoute == .metered || candidatePlan.fencePlan.requiresMeteredSpendConfirmation
+            let meteredRoute: String? = requiresMetered ? (spec.meteredChargeableRoute ?? "\(seat.providerId)-metered") : nil
+            try await launcher.checkPreLaunchApprovals(
+                providerId: seat.providerId,
+                providerHost: spec.providerHost,
+                network: candidatePlan.fencePlan.network.rawValue,
+                requiresProviderHostApproval: requiresHost,
+                meteredChargeableRoute: meteredRoute
             )
-        } catch {
+        }
+
+        let claim: EngineHelperFactoryPhaseClaimReply
+        if let paused = pausedClaims[jobId],
+           paused.phase == phase,
+           paused.attempt == attempt,
+           (expectedRevision == paused.expectedRevision || expectedRevision == paused.claim.jobRevision) {
+            if let pausedPlan = paused.claim.plan {
+                do {
+                    try await preflightApprovalsIfApplicable(for: pausedPlan)
+                } catch {
+                    if isCancelled() {
+                        releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                        await settleCancelled(revision: paused.claim.jobRevision)
+                        throw FactoryCoordinatorError.cancelledBeforeLaunch
+                    }
+                    throw error
+                }
+            }
+            if isCancelled() {
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                await settleCancelled(revision: paused.claim.jobRevision)
+                throw FactoryCoordinatorError.cancelledBeforeLaunch
+            }
+            pausedClaims.removeValue(forKey: jobId)
+            claim = paused.claim
+        } else {
+            pausedClaims.removeValue(forKey: jobId)
+            var preflightPlan: EngineHelperFactoryPhasePlan?
+            if let override = preflightPlanOverride,
+               override.jobId == jobId,
+               override.phase == phase,
+               override.attempt == attempt,
+               override.planRevision == planRevision {
+                preflightPlan = override
+            } else if let cached = pendingPlans[jobId],
+                      cached.revision == planRevision,
+                      cached.plan.jobId == jobId,
+                      cached.plan.phase == phase,
+                      cached.plan.attempt == attempt {
+                preflightPlan = cached.plan
+            } else if let fetched = try? await helper.nextStep(jobId: jobId, expectedRevision: expectedRevision),
+                      case .phase(_, let fetchedRev, let fetchedPlan) = fetched {
+                noteKnownRevision(jobId: jobId, revision: fetchedRev)
+                if fetchedPlan.jobId == jobId,
+                   fetchedPlan.phase == phase,
+                   fetchedPlan.attempt == attempt,
+                   fetchedRev == planRevision {
+                    preflightPlan = fetchedPlan
+                    pendingPlans[jobId] = (revision: fetchedRev, plan: fetchedPlan)
+                }
+            }
             if isCancelled() {
                 releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
             }
-            if !(ownedExistingSlot && Self.isRevisionConflict(error)) {
-                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+            if let preflightPlan {
+                do {
+                    try await preflightApprovalsIfApplicable(for: preflightPlan)
+                } catch {
+                    if isCancelled() {
+                        releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                        throw FactoryCoordinatorError.cancelledBeforeLaunch
+                    }
+                    throw error
+                }
             }
-            throw error
+            if isCancelled() {
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                throw FactoryCoordinatorError.cancelledBeforeLaunch
+            }
+            do {
+                claim = try await helper.claimPhase(
+                    jobId: jobId,
+                    expectedRevision: expectedRevision,
+                    phase: phase,
+                    attempt: attempt,
+                    planRevision: planRevision,
+                    coordinatorPid: coordinatorPid
+                )
+            } catch {
+                if isCancelled() {
+                    releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                    throw FactoryCoordinatorError.cancelledBeforeLaunch
+                }
+                if !(ownedExistingSlot && Self.isRevisionConflict(error)) {
+                    releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
+                }
+                throw error
+            }
+            pendingPlans.removeValue(forKey: jobId)
         }
         noteKnownRevision(jobId: jobId, revision: claim.jobRevision)
         if isCancelled() {
@@ -1280,7 +1482,7 @@ public actor FactoryJobCoordinator {
         }
 
         let effectiveRoute = auth.chargeableRoute
-        let meteredRoute: String? = (effectiveRoute == .metered)
+        let meteredRoute: String? = (effectiveRoute == .metered || plan.fencePlan.requiresMeteredSpendConfirmation)
             ? (spec.meteredChargeableRoute ?? "\(seat.providerId)-metered")
             : nil
         let req = FencedAgentJobRequest(
@@ -1318,11 +1520,23 @@ public actor FactoryJobCoordinator {
         } catch {
             await registrationTracker.waitAll()
             await spendRegistry.revoke(jobId: jobId)
-            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             if isCancelled() {
+                releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
                 await settleCancelled(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.cancelledBeforeLaunch
             }
+            if Self.isResumableApprovalRefusal(error) {
+                // Keep the build paused in `running` without settling `unknown` or releasing the slot.
+                pausedClaims[jobId] = PausedClaim(
+                    expectedRevision: expectedRevision,
+                    phase: phase,
+                    attempt: attempt,
+                    planRevision: planRevision,
+                    claim: claim
+                )
+                throw error
+            }
+            releaseActiveJobIfOwned(jobId: jobId, expectedToken: executionToken)
             if registrationTracker.hasFailed {
                 await settleInterrupted(revision: claim.jobRevision)
                 throw FactoryCoordinatorError.workerRegistrationRefused

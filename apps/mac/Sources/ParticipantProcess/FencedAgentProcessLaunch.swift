@@ -1647,6 +1647,28 @@ public actor FencedAgentLauncher {
         requiredProtectedStorePaths = paths
     }
 
+    /// Non-mutating pre-flight check for provider-host approval and metered-route spend consent.
+    /// Allows coordinators to pause a `running` build BEFORE claiming a phase when approval is missing.
+    public func checkPreLaunchApprovals(providerId: String,
+                                        providerHost: String?,
+                                        network: String,
+                                        requiresProviderHostApproval: Bool = false,
+                                        meteredChargeableRoute: String?) throws {
+        if network != "none" || requiresProviderHostApproval {
+            let trimmedHost = (providerHost ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedHost.isEmpty, hostApprovals.isApproved(providerId: providerId, host: trimmedHost) else {
+                throw FencedAgentLaunchError.providerHostNotApproved(providerId: providerId, host: trimmedHost)
+            }
+        }
+        if let rawRoute = meteredChargeableRoute {
+            let route = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !route.isEmpty,
+                  meteredSpend.isConfirmed(providerId: providerId, chargeableRoute: route, isAutomaticFallback: false) else {
+                throw FencedAgentLaunchError.meteredSpendNotConfirmed(providerId: providerId, route: route)
+            }
+        }
+    }
+
     /// Generates the internal per-phase snapshot ID (`fc-<sha256(jobId:phase:attempt).prefix(24)>`).
     public nonisolated static func factorySnapshotId(jobId: String, phase: String, attempt: Int) -> String {
         let digest = SHA256.hash(data: Data("\(jobId):\(phase):\(attempt)".utf8))
