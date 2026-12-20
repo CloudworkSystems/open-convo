@@ -232,14 +232,10 @@ struct EngineJoinFactoryTests {
         #expect(!EngineHelperContractV5.isInternalFactorySnapshotId("job-room-123"))
         #expect(!EngineHelperContractV5.isInternalFactorySnapshotId("owner-undo-1"))
 
-        let nodeCandidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
-        let supervisorCandidates = Bundle.allBundles
-            .filter { $0.bundleURL.lastPathComponent.hasSuffix(".xctest") }
-            .map { $0.bundleURL.deletingLastPathComponent().appendingPathComponent("ParticipantSupervisor").path }
-        guard let node = nodeCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-              let supervisor = supervisorCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            return
-        }
+        let node = try #require(Node.path, "node executable is required for supervised EngineJoin tests")
+        let supervisorURL = Built.directory.appendingPathComponent("ParticipantSupervisor")
+        try #require(FileManager.default.isExecutableFile(atPath: supervisorURL.path), "ParticipantSupervisor binary missing at \(supervisorURL.path)")
+        let supervisor = supervisorURL.path
 
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("snap-filter-\(UUID().uuidString)", isDirectory: true)
         let workParent = base.appendingPathComponent("work-parent", isDirectory: true)
@@ -302,14 +298,10 @@ struct EngineJoinFactoryTests {
     @Test("Desk WebView factory.stop on an already-ended unknown job returns invalid-transition, never disconnected (Codex R5-F2; Claude F1)")
     @MainActor
     func webViewStopOnEndedJobReturnsInvalidTransition() async throws {
-        let nodeCandidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
-        let supervisorCandidates = Bundle.allBundles
-            .filter { $0.bundleURL.lastPathComponent.hasSuffix(".xctest") }
-            .map { $0.bundleURL.deletingLastPathComponent().appendingPathComponent("ParticipantSupervisor").path }
-        guard let node = nodeCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-              let supervisor = supervisorCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            return
-        }
+        let node = try #require(Node.path, "node executable is required for supervised EngineJoin tests")
+        let supervisorURL = Built.directory.appendingPathComponent("ParticipantSupervisor")
+        try #require(FileManager.default.isExecutableFile(atPath: supervisorURL.path), "ParticipantSupervisor binary missing at \(supervisorURL.path)")
+        let supervisor = supervisorURL.path
 
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("wv-stop-ended-\(UUID().uuidString)", isDirectory: true)
         let workParent = base.appendingPathComponent("work-parent", isDirectory: true)
@@ -386,6 +378,145 @@ struct EngineJoinFactoryTests {
         } else {
             Issue.record("Expected non-empty detail string")
         }
+        #expect(await connection.status == .running(version: "0.1.0-test"))
+        await join.controls.shutDown()
+    }
+
+    @Test("Startup reconcile records recovered terminal state and forwards refusal job position to WebView (Codex R6-F1, R6-F2)")
+    @MainActor
+    func webViewStopAfterStartupReconcileReturnsUnknownState() async throws {
+        let node = try #require(Node.path, "node executable is required for supervised EngineJoin tests")
+        let supervisorURL = Built.directory.appendingPathComponent("ParticipantSupervisor")
+        try #require(FileManager.default.isExecutableFile(atPath: supervisorURL.path), "ParticipantSupervisor binary missing at \(supervisorURL.path)")
+        let supervisor = supervisorURL.path
+
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("wv-stop-rec-\(UUID().uuidString)", isDirectory: true)
+        let workParent = base.appendingPathComponent("work-parent", isDirectory: true)
+        let stores = base.appendingPathComponent("stores", isDirectory: true)
+        for sub in ["vault", "decisions", "snapshots", "rooms", "factory"] {
+            try FileManager.default.createDirectory(at: stores.appendingPathComponent(sub), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try FileManager.default.createDirectory(at: workParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let allOpsJSON = String(decoding: try JSONSerialization.data(withJSONObject: EngineHelperContractV5.operations), as: UTF8.self)
+        let scriptURL = base.appendingPathComponent("reconcile-stop-helper.mjs")
+        let script = """
+        import { createInterface } from "node:readline";
+        const v5Ops = \(allOpsJSON);
+        const rl = createInterface({ input: process.stdin });
+        rl.on("line", (line) => {
+          const msg = JSON.parse(line);
+          if (msg.operation === "hello") {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "hello", outcome: "ok", name: "engine-helper", helperVersion: "0.1.0-test", contractVersion: 5, operations: v5Ops, logbook: "ready", memoryVault: "ready", vaultRevision: 0, decisions: "ready", snapshots: "ready", rooms: "ready", factory: "ready" }) + "\\n");
+          } else if (msg.operation === "rooms.delivery.record") {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "rooms.delivery.record", outcome: "refused", reason: "invalid-payload" }) + "\\n");
+          } else if (msg.operation === "factory.reconcile") {
+            process.stdout.write(JSON.stringify({
+              v: 5,
+              requestId: msg.requestId,
+              operation: "factory.reconcile",
+              outcome: "ok",
+              factory: "ready",
+              reconciled: [{ jobId: "job-rec", from: "running", to: "unknown", jobRevision: 3, failure: "interrupted" }],
+              activeJobs: [],
+              problems: [],
+              ledgerPending: [],
+              isLedgerReadable: true,
+              truncated: false
+            }) + "\\n");
+          } else if (msg.operation === "factory.stop") {
+            if (msg.payload?.jobId === "job-unseen") {
+              process.stdout.write(JSON.stringify({
+                v: 5,
+                requestId: msg.requestId,
+                operation: "factory.stop",
+                outcome: "refused",
+                reason: "invalid-transition",
+                job: { jobId: "job-unseen", status: "unknown", jobRevision: 5 }
+              }) + "\\n");
+            } else {
+              process.stdout.write(JSON.stringify({
+                v: 5,
+                requestId: msg.requestId,
+                operation: "factory.stop",
+                outcome: "refused",
+                reason: "invalid-transition"
+              }) + "\\n");
+            }
+          } else if (msg.operation === "bye") {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: "bye", outcome: "ok" }) + "\\n");
+            process.exit(0);
+          } else {
+            process.stdout.write(JSON.stringify({ v: 5, requestId: msg.requestId, operation: msg.operation, outcome: "refused", reason: "invalid-payload" }) + "\\n");
+          }
+        });
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let settings = EngineHelperSettings(
+            nodePath: node,
+            helperPath: scriptURL.path,
+            logbookPath: stores.appendingPathComponent("trace.db").path,
+            memory: EngineHelperMemorySettings(vaultDir: stores.appendingPathComponent("vault").path,
+                                               memoryDbPath: stores.appendingPathComponent("memory.db").path,
+                                               keysMode: .testKeychain),
+            fence: EngineHelperFenceSettings(decisionsDir: stores.appendingPathComponent("decisions").path,
+                                             decisionsStorePath: stores.appendingPathComponent("decisions-store.json").path,
+                                             snapshotsDir: stores.appendingPathComponent("snapshots").path,
+                                             keysMode: .testKeychain),
+            rooms: EngineHelperRoomsSettings(roomsDir: stores.appendingPathComponent("rooms").path, keysMode: .testKeychain),
+            factory: EngineHelperFactorySettings(factoryDir: stores.appendingPathComponent("factory").path, keysMode: .testKeychain)
+        )
+        let connection = EngineHelperConnection(currentSettings: { settings }, supervisorPath: supervisor, workParent: workParent)
+        let join = EngineJoin(connection: connection, currentSettings: { settings }, supervisorPath: supervisor, workParent: workParent, log: { _, _ in })
+        await join.controls.start()
+        defer { Task { await join.controls.shutDown() } }
+        #expect(await connection.status == .running(version: "0.1.0-test"))
+
+        let reconciled = try await join.factoryCoordinator.reconcileOnHelperStart()
+        #expect(reconciled.reconciled.count == 1)
+
+        // Recovered job stopped at current revision (3) and stale revision (1).
+        for rev in [3.0, 1.0] {
+            let req = DeskFactoryWebViewRequest(
+                requestId: UUID(),
+                connectionId: "conn-1",
+                generation: 1,
+                operation: .stop,
+                payload: ["jobId": .string("job-rec"), "expectedRevision": .number(rev)]
+            )
+            let resp = await join.factoryWebViewLane.handle(req)
+            #expect(resp.outcome == .refused)
+            #expect(resp.fields["reason"] == .string("invalid-transition"))
+            #expect(resp.fields["status"] == .string("unknown"))
+            #expect(resp.fields["jobRevision"] == .number(3))
+            if case .string(let detail) = resp.fields["detail"] {
+                #expect(!detail.isEmpty)
+            } else {
+                Issue.record("Expected non-empty detail string for rev \(rev)")
+            }
+        }
+
+        // Unseen job refused directly by helper with `job` position metadata.
+        let unseenReq = DeskFactoryWebViewRequest(
+            requestId: UUID(),
+            connectionId: "conn-1",
+            generation: 1,
+            operation: .stop,
+            payload: ["jobId": .string("job-unseen"), "expectedRevision": .number(2)]
+        )
+        let unseenResp = await join.factoryWebViewLane.handle(unseenReq)
+        #expect(unseenResp.outcome == .refused)
+        #expect(unseenResp.fields["reason"] == .string("invalid-transition"))
+        #expect(unseenResp.fields["status"] == .string("unknown"))
+        #expect(unseenResp.fields["jobRevision"] == .number(5))
+        if case .string(let detail) = unseenResp.fields["detail"] {
+            #expect(!detail.isEmpty)
+        } else {
+            Issue.record("Expected non-empty detail string for job-unseen")
+        }
+
         #expect(await connection.status == .running(version: "0.1.0-test"))
         await join.controls.shutDown()
     }

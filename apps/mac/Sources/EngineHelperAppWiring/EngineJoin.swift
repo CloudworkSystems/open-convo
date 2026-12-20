@@ -1248,10 +1248,15 @@ private final class EngineJoinFactoryWebViewLane: DeskFactoryWebViewLane, @unche
         }
         let message = (details?.message.flatMap { $0.isEmpty ? nil : $0 })
             ?? EngineHelperRefusalReasonV5.plainWords(for: reason, operation: echo.operation)
-        return HostResponse(echo: echo, outcome: .refused, fields: [
+        var fields: [String: JSONValue] = [
             "reason": .string(reason),
             "detail": .string(message),
-        ])
+        ]
+        if let job = details?.job {
+            fields["status"] = .string(job.status.rawValue)
+            fields["jobRevision"] = .number(Double(job.jobRevision))
+        }
+        return HostResponse(echo: echo, outcome: .refused, fields: fields)
     }
 
     private func mapHelperError(_ err: EngineHelperError, echo: HostEcho, status: EngineHelperStatus) -> HostResponse {

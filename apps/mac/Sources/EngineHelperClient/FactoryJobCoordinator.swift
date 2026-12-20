@@ -466,7 +466,16 @@ public actor FactoryJobCoordinator {
     @discardableResult
     public func reconcileOnHelperStart() async throws -> EngineHelperFactoryReconcileReply {
         startSleepObserver()
-        return try await helper.reconcile()
+        let reply = try await helper.reconcile()
+        for item in reply.reconciled {
+            knownJobIds.insert(item.jobId)
+            noteKnownRevision(jobId: item.jobId, revision: item.jobRevision)
+            noteTerminalIfEnded(jobId: item.jobId, status: item.to, revision: item.jobRevision)
+        }
+        for activeId in reply.activeJobs {
+            knownJobIds.insert(activeId)
+        }
+        return reply
     }
 
     private static func isRevisionConflict(_ error: Error) -> Bool {
