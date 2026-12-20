@@ -35,7 +35,7 @@ public protocol RoomCoordinatorHelperBridging: Sendable {
     func resumeRooms(roomId: String?, activeDeliveryRequestIds: [String]?) async throws -> EngineHelperRoomResumeReply
 }
 
-/// Concrete production `RoomCoordinatorHelperBridging` backed by `EngineHelperConnection` (`--contract 4`).
+/// Concrete production `RoomCoordinatorHelperBridging` backed by `EngineHelperConnection` (`--contract 4` or `5`).
 public final class EngineHelperConnectionRoomsBridge: RoomCoordinatorHelperBridging, Sendable {
     private let connection: EngineHelperConnection
 
@@ -47,27 +47,40 @@ public final class EngineHelperConnectionRoomsBridge: RoomCoordinatorHelperBridg
                           parent: String?? = nil,
                           cursor: String? = nil,
                           limit: Int? = nil) async throws -> EngineHelperRoomsListReply {
-        try await connection.runRooms { try await $0.listRooms(domain: domain, parent: parent, cursor: cursor, limit: limit) }
+        try await connection.runRoomsCumulative(
+            v4: { try await $0.listRooms(domain: domain, parent: parent, cursor: cursor, limit: limit) },
+            v5: { try await $0.listRooms(domain: domain, parent: parent, cursor: cursor, limit: limit) }
+        )
     }
 
     public func getRoom(roomId: String, afterSeq: Int? = nil, limit: Int? = nil) async throws -> EngineHelperRoomGetReply {
-        try await connection.runRooms { try await $0.getRoom(roomId: roomId, afterSeq: afterSeq, limit: limit) }
+        try await connection.runRoomsCumulative(
+            v4: { try await $0.getRoom(roomId: roomId, afterSeq: afterSeq, limit: limit) },
+            v5: { try await $0.getRoomV5(roomId: roomId, afterSeq: afterSeq, limit: limit, surface: .native).asV4Reply }
+        )
     }
 
     public func sayInRoom(roomId: String, body: String, expectedRevision: Int) async throws -> EngineHelperRoomSayReply {
-        try await connection.runRooms { try await $0.sayInRoom(roomId: roomId, body: body, expectedRevision: expectedRevision) }
+        try await connection.runRoomsCumulative(
+            v4: { try await $0.sayInRoom(roomId: roomId, body: body, expectedRevision: expectedRevision) },
+            v5: { try await $0.sayInRoomV5(roomId: roomId, expectedRevision: expectedRevision, body: body).asV4Reply }
+        )
     }
 
     public func removeRoomMember(roomId: String, expectedRevision: Int, name: String) async throws -> EngineHelperRoomMemberRemoveReply {
-        try await connection.runRooms { try await $0.removeRoomMember(roomId: roomId, expectedRevision: expectedRevision, name: name) }
+        try await connection.runRoomsCumulative(
+            v4: { try await $0.removeRoomMember(roomId: roomId, expectedRevision: expectedRevision, name: name) },
+            v5: { try await $0.removeRoomMember(roomId: roomId, expectedRevision: expectedRevision, name: name) }
+        )
     }
 
     public func retryRoomDelivery(roomId: String,
                                   deliveryRequestId: String,
                                   expectedRevision: Int) async throws -> EngineHelperRoomDeliveryRetryReply {
-        try await connection.runRooms {
-            try await $0.retryRoomDelivery(roomId: roomId, deliveryRequestId: deliveryRequestId, expectedRevision: expectedRevision)
-        }
+        try await connection.runRoomsCumulative(
+            v4: { try await $0.retryRoomDelivery(roomId: roomId, deliveryRequestId: deliveryRequestId, expectedRevision: expectedRevision) },
+            v5: { try await $0.retryRoomDelivery(roomId: roomId, deliveryRequestId: deliveryRequestId, expectedRevision: expectedRevision) }
+        )
     }
 
     public func recordRoomDeliverySent(roomId: String,
@@ -76,16 +89,28 @@ public final class EngineHelperConnectionRoomsBridge: RoomCoordinatorHelperBridg
                                        seat: String,
                                        planRevision: Int,
                                        attempt: Int) async throws -> EngineHelperRoomDeliveryRecordReply {
-        try await connection.runRooms {
-            try await $0.recordRoomDeliverySent(
-                roomId: roomId,
-                deliveryRequestId: deliveryRequestId,
-                messageSeq: messageSeq,
-                seat: seat,
-                planRevision: planRevision,
-                attempt: attempt
-            )
-        }
+        try await connection.runRoomsCumulative(
+            v4: {
+                try await $0.recordRoomDeliverySent(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    messageSeq: messageSeq,
+                    seat: seat,
+                    planRevision: planRevision,
+                    attempt: attempt
+                )
+            },
+            v5: {
+                try await $0.recordRoomDeliverySent(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    messageSeq: messageSeq,
+                    seat: seat,
+                    planRevision: planRevision,
+                    attempt: attempt
+                ).asV4Reply
+            }
+        )
     }
 
     public func recordRoomDeliveryDelivered(roomId: String,
@@ -94,16 +119,28 @@ public final class EngineHelperConnectionRoomsBridge: RoomCoordinatorHelperBridg
                                             seat: String,
                                             body: String,
                                             attempt: Int) async throws -> EngineHelperRoomDeliveryRecordReply {
-        try await connection.runRooms {
-            try await $0.recordRoomDeliveryDelivered(
-                roomId: roomId,
-                deliveryRequestId: deliveryRequestId,
-                messageSeq: messageSeq,
-                seat: seat,
-                body: body,
-                attempt: attempt
-            )
-        }
+        try await connection.runRoomsCumulative(
+            v4: {
+                try await $0.recordRoomDeliveryDelivered(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    messageSeq: messageSeq,
+                    seat: seat,
+                    body: body,
+                    attempt: attempt
+                )
+            },
+            v5: {
+                try await $0.recordRoomDeliveryDeliveredV5(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    messageSeq: messageSeq,
+                    seat: seat,
+                    attempt: attempt,
+                    body: body
+                ).asV4Reply
+            }
+        )
     }
 
     public func recordRoomDeliveryUnknown(roomId: String,
@@ -113,24 +150,38 @@ public final class EngineHelperConnectionRoomsBridge: RoomCoordinatorHelperBridg
                                           attempt: Int,
                                           error: String? = nil,
                                           haltTurn: Bool? = nil) async throws -> EngineHelperRoomDeliveryRecordReply {
-        try await connection.runRooms {
-            try await $0.recordRoomDeliveryUnknown(
-                roomId: roomId,
-                deliveryRequestId: deliveryRequestId,
-                messageSeq: messageSeq,
-                seat: seat,
-                attempt: attempt,
-                error: error,
-                haltTurn: haltTurn
-            )
-        }
+        try await connection.runRoomsCumulative(
+            v4: {
+                try await $0.recordRoomDeliveryUnknown(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    messageSeq: messageSeq,
+                    seat: seat,
+                    attempt: attempt,
+                    error: error,
+                    haltTurn: haltTurn
+                )
+            },
+            v5: {
+                try await $0.recordRoomDeliveryUnknown(
+                    roomId: roomId,
+                    deliveryRequestId: deliveryRequestId,
+                    messageSeq: messageSeq,
+                    seat: seat,
+                    attempt: attempt,
+                    error: error,
+                    haltTurn: haltTurn
+                ).asV4Reply
+            }
+        )
     }
 
     public func resumeRooms(roomId: String? = nil,
                             activeDeliveryRequestIds: [String]? = nil) async throws -> EngineHelperRoomResumeReply {
-        try await connection.runRooms {
-            try await $0.resumeRooms(roomId: roomId, activeDeliveryRequestIds: activeDeliveryRequestIds)
-        }
+        try await connection.runRoomsCumulative(
+            v4: { try await $0.resumeRooms(roomId: roomId, activeDeliveryRequestIds: activeDeliveryRequestIds) },
+            v5: { try await $0.resumeRooms(roomId: roomId, activeDeliveryRequestIds: activeDeliveryRequestIds) }
+        )
     }
 }
 
