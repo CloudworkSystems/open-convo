@@ -140,8 +140,8 @@ public struct FactoryBuilderCLILanePolicy: Equatable, Sendable {
 public enum FactoryRegisteredTestRunnerPolicy {
     public static func resolvedBinary(for runnerId: EngineHelperFactoryRunnerId,
                                       overrides: [EngineHelperFactoryRunnerId: String] = [:]) -> String? {
-        if let explicit = overrides[runnerId], explicit.hasPrefix("/") {
-            return explicit
+        if let explicit = overrides[runnerId] {
+            return explicit.hasPrefix("/") ? explicit : nil
         }
         let candidates: [String]
         switch runnerId {
@@ -268,6 +268,7 @@ public final class EngineHelperConnectionFactoryBridge: FactoryJobHelperBridging
 
 public enum FactoryCoordinatorError: Error, Equatable, Sendable {
     case jobAlreadyActive(String)
+    case jobAlreadyEnded(status: EngineHelperFactoryJobStatus, jobRevision: Int)
     case launcherUnavailable
     case missingPlan
     case exportSettlementFailed(String)
@@ -356,6 +357,8 @@ public actor FactoryJobCoordinator {
     private var stopEpochs: [String: UInt64] = [:]
     private var activeStopCounts: [String: Int] = [:]
     private var stoppedJobs: Set<String> = []
+    private var tornDownJobs: Set<String> = []
+    private var terminalJobStates: [String: (status: EngineHelperFactoryJobStatus, jobRevision: Int)] = [:]
     private var latestKnownRevisions: [String: Int] = [:]
     private var inFlightPhaseExecutions: [String: Int] = [:]
     private var inFlightRevisionOps: [String: Int] = [:]
@@ -476,8 +479,27 @@ public actor FactoryJobCoordinator {
         }
     }
 
+    private static func isInvalidTransition(_ error: Error) -> Bool {
+        switch error {
+        case let EngineHelperV5Error.refused(reason, _, _):
+            return reason == "invalid-transition"
+        case let EngineHelperError.refused(reason):
+            return reason == "invalid-transition"
+        default:
+            return false
+        }
+    }
+
     private func noteKnownRevision(jobId: String, revision: Int) {
         latestKnownRevisions[jobId] = max(latestKnownRevisions[jobId] ?? 0, revision)
+    }
+
+    private func noteTerminalIfEnded(jobId: String, status: EngineHelperFactoryJobStatus, revision: Int) {
+        // Mirrors CONVO-CORE/tca/bridge/src/factory/planner.ts:137-151: only `running` and `stopping`
+        // can transition to `stopped`; all other non-stopped states are already ended for Stop.
+        if status != .running && status != .stopping && status != .stopped {
+            terminalJobStates[jobId] = (status: status, jobRevision: revision)
+        }
     }
 
     private func releaseActiveJobIfOwned(jobId: String, expectedToken: UInt64) {
@@ -538,6 +560,11 @@ public actor FactoryJobCoordinator {
         if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
             return settled.transition
         }
+        if inFlightPhaseExecutions[jobId, default: 0] == 0,
+           inFlightRevisionOps[jobId, default: 0] == 0,
+           let terminal = terminalJobStates[jobId] {
+            throw FactoryCoordinatorError.jobAlreadyEnded(status: terminal.status, jobRevision: terminal.jobRevision)
+        }
         var attemptRev = expectedRevision
         var attempts = 0
         while true {
@@ -547,7 +574,7 @@ public actor FactoryJobCoordinator {
                 recordStopSettlement(jobId: jobId, epoch: targetEpoch, transition: transition)
                 return transition
             } catch {
-                guard Self.isRevisionConflict(error) else {
+                guard Self.isRevisionConflict(error) || Self.isInvalidTransition(error) else {
                     throw error
                 }
                 if let settled = recentStopSettlements[jobId], settled.epoch >= targetEpoch {
@@ -573,7 +600,10 @@ public actor FactoryJobCoordinator {
                         return settled.transition
                     }
                 }
-                if attempts < 4, let known = latestKnownRevisions[jobId], known > attemptRev {
+                if let terminal = terminalJobStates[jobId] {
+                    throw FactoryCoordinatorError.jobAlreadyEnded(status: terminal.status, jobRevision: terminal.jobRevision)
+                }
+                if Self.isRevisionConflict(error), attempts < 4, let known = latestKnownRevisions[jobId], known > attemptRev {
                     attemptRev = known
                     continue
                 }
@@ -589,6 +619,15 @@ public actor FactoryJobCoordinator {
         let capturedToken = activeSlotToken
         let capturedJobId = activeJobId
         let capturedSnapId = activeSnapshotJobId
+        if let capturedJobId {
+            tornDownJobs.insert(capturedJobId)
+        }
+        for jobId in inFlightPhaseExecutions.keys {
+            tornDownJobs.insert(jobId)
+        }
+        for jobId in inFlightRevisionOps.keys {
+            tornDownJobs.insert(jobId)
+        }
         activeSidecar?.stop()
         activeSidecar = nil
         await spendRegistry.revokeAll()
@@ -630,6 +669,7 @@ public actor FactoryJobCoordinator {
         switch reply {
         case .ended(let transition, _):
             noteKnownRevision(jobId: jobId, revision: transition.jobRevision)
+            noteTerminalIfEnded(jobId: jobId, status: transition.status, revision: transition.jobRevision)
             releaseActiveJob(jobId: jobId)
         case .phase(_, let rev, _), .inProgress(_, let rev, _, _):
             noteKnownRevision(jobId: jobId, revision: rev)
@@ -679,6 +719,7 @@ public actor FactoryJobCoordinator {
             summary: summary
         )
         noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
+        noteTerminalIfEnded(jobId: jobId, status: reply.status, revision: reply.jobRevision)
         if reply.status != .running {
             releaseActiveJob(jobId: jobId)
         } else if activeJobId == jobId {
@@ -695,11 +736,24 @@ public actor FactoryJobCoordinator {
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
-        if inFlightPhaseExecutions[jobId, default: 0] > 0 {
+        if inFlightPhaseExecutions[jobId, default: 0] > 0 || inFlightRevisionOps[jobId, default: 0] > 0 {
             throw FactoryCoordinatorError.jobAlreadyActive(jobId)
         }
         if activeStopCounts[jobId, default: 0] > 0 {
             throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
+        inFlightRevisionOps[jobId, default: 0] += 1
+        defer {
+            let remaining = inFlightRevisionOps[jobId, default: 1] - 1
+            if remaining <= 0 {
+                inFlightRevisionOps.removeValue(forKey: jobId)
+                let waiters = pendingRevisionOpWaiters.removeValue(forKey: jobId) ?? []
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            } else {
+                inFlightRevisionOps[jobId] = remaining
+            }
         }
         let startTeardown = teardownEpoch
         let startStop = stopEpochs[jobId, default: 0]
@@ -710,13 +764,27 @@ public actor FactoryJobCoordinator {
             stagingRoot: stagingRoot
         )
         noteKnownRevision(jobId: jobId, revision: startReply.jobRevision)
-        if teardownEpoch != startTeardown || stopEpochs[jobId, default: 0] != startStop || activeStopCounts[jobId, default: 0] > 0 {
+        let stoppedDuringStart = (stopEpochs[jobId, default: 0] != startStop || activeStopCounts[jobId, default: 0] > 0)
+        let tornDownDuringStart = (teardownEpoch != startTeardown)
+        if stoppedDuringStart {
+            let settledEpoch = stopEpochs[jobId, default: 0]
+            if (recentStopSettlements[jobId]?.epoch ?? 0) < settledEpoch {
+                if let transition = try? await helper.stopJob(jobId: jobId, expectedRevision: startReply.jobRevision) {
+                    recordStopSettlement(jobId: jobId, epoch: settledEpoch, transition: transition)
+                }
+            }
+            throw FactoryCoordinatorError.cancelledBeforeLaunch
+        }
+        if tornDownDuringStart {
+            tornDownJobs.insert(jobId)
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         if let current = activeJobId, current != jobId {
             throw FactoryCoordinatorError.jobAlreadyActive(current)
         }
         stoppedJobs.remove(jobId)
+        tornDownJobs.remove(jobId)
+        terminalJobStates.removeValue(forKey: jobId)
         activeSlotToken &+= 1
         activeJobId = jobId
         activeRevision = startReply.jobRevision
@@ -738,7 +806,7 @@ public actor FactoryJobCoordinator {
         if inFlightPhaseExecutions[jobId, default: 0] > 0 {
             throw FactoryCoordinatorError.jobAlreadyActive(jobId)
         }
-        if activeStopCounts[jobId, default: 0] > 0 || stoppedJobs.contains(jobId) {
+        if activeStopCounts[jobId, default: 0] > 0 || stoppedJobs.contains(jobId) || tornDownJobs.contains(jobId) {
             throw FactoryCoordinatorError.cancelledBeforeLaunch
         }
         let executionToken: UInt64
@@ -769,6 +837,7 @@ public actor FactoryJobCoordinator {
                 || stopEpochs[jobId, default: 0] != startStop
                 || activeStopCounts[jobId, default: 0] > 0
                 || stoppedJobs.contains(jobId)
+                || tornDownJobs.contains(jobId)
         }
         func settleInterrupted(revision: Int) async {
             // `planner.ts:2395` requires `failureCode` to be omitted when `status` is `unknown`;
@@ -787,6 +856,7 @@ public actor FactoryJobCoordinator {
                 summary: nil
             ) {
                 noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
+                noteTerminalIfEnded(jobId: jobId, status: reply.status, revision: reply.jobRevision)
             }
         }
         func settleCancelled(revision: Int) async {
@@ -817,6 +887,7 @@ public actor FactoryJobCoordinator {
                 summary: nil
             ) {
                 noteKnownRevision(jobId: jobId, revision: reply.jobRevision)
+                noteTerminalIfEnded(jobId: jobId, status: reply.status, revision: reply.jobRevision)
             }
         }
 
@@ -1270,6 +1341,8 @@ public actor FactoryJobCoordinator {
             outcome: finishOutcome,
             destinationManifestDigest: destinationDigest
         )
+        noteKnownRevision(jobId: jobId, revision: settled.jobRevision)
+        noteTerminalIfEnded(jobId: jobId, status: settled.status, revision: settled.jobRevision)
         switch settled.status {
         case .exported:
             releaseActiveJob(jobId: jobId)

@@ -293,9 +293,6 @@ public enum FactoryExportVerifier {
         )
     }
 
-    /// Verifies `tempPath` against `expectedManifestDigest` (and optional paged `expectedFiles`),
-    /// publishes it atomically to `destinationPath` with `renameatx_np(..., RENAME_EXCL)`, and
-    /// re-hashes `destinationPath` before returning.
     private static func isNormalizedAbsolutePath(_ path: String) -> Bool {
         let bytes = Array(path.utf8)
         guard bytes.count > 1, bytes[0] == 0x2F, bytes.last != 0x2F else { return false }
@@ -317,6 +314,9 @@ public enum FactoryExportVerifier {
         return components.count >= 3
     }
 
+    /// Verifies `tempPath` against `expectedManifestDigest` (and optional paged `expectedFiles`),
+    /// publishes it atomically to `destinationPath` with `renameatx_np(..., RENAME_EXCL)`, and
+    /// re-hashes `destinationPath` before returning.
     public static func publishAtomicRelease(tempPath: String,
                                             destinationPath: String,
                                             expectedManifestDigest: String,
