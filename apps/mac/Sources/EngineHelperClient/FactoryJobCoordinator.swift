@@ -201,19 +201,23 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return String(decoding: result, as: UTF8.self)
     }
 
-    private static func trimHorizontalWhitespace(_ s: Substring) -> Substring {
-        let start = s.drop(while: { $0 == " " || $0 == "\t" })
-        var end = start.endIndex
-        while end > start.startIndex {
-            let prev = start.index(before: end)
-            let ch = start[prev]
+    private static func trimTrailingHorizontalWhitespace(_ s: Substring) -> Substring {
+        var end = s.endIndex
+        while end > s.startIndex {
+            let prev = s.index(before: end)
+            let ch = s[prev]
             if ch == " " || ch == "\t" || ch == "\r" {
                 end = prev
             } else {
                 break
             }
         }
-        return start[..<end]
+        return s[..<end]
+    }
+
+    private static func trimHorizontalWhitespace(_ s: Substring) -> Substring {
+        let start = s.drop(while: { $0 == " " || $0 == "\t" })
+        return trimTrailingHorizontalWhitespace(start)
     }
 
     private static func isAllASCIIDigits(_ s: Substring) -> Bool {
@@ -226,7 +230,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
     }
 
     private static func parseNodeSummaryMetric(_ line: Substring) -> (key: Substring, value: Substring)? {
-        let trimmed = trimHorizontalWhitespace(line)
+        let trimmed = trimTrailingHorizontalWhitespace(line)
         guard trimmed.hasPrefix("ℹ") || trimmed.hasPrefix("#") else { return nil }
         let afterMarker = trimmed.dropFirst().drop(while: { $0 == " " || $0 == "\t" })
         guard let sep = afterMarker.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
@@ -299,6 +303,64 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return (run: effectiveRun, passed: passed)
     }
 
+    private static func extractPytestFullSummaryCore(_ trimmed: Substring) -> Substring? {
+        let core: Substring
+        if trimmed.hasPrefix("=") {
+            guard trimmed.hasSuffix("=") else { return nil }
+            let strippedStart = trimmed.drop(while: { $0 == "=" })
+            var end = strippedStart.endIndex
+            while end > strippedStart.startIndex {
+                let prev = strippedStart.index(before: end)
+                if strippedStart[prev] == "=" {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            core = trimHorizontalWhitespace(strippedStart[..<end])
+        } else {
+            core = trimmed
+        }
+        guard let inRange = core.range(of: " in ", options: .backwards) else { return nil }
+        let itemsPart = trimHorizontalWhitespace(core[..<inRange.lowerBound])
+        let timePart = trimHorizontalWhitespace(core[inRange.upperBound...])
+        guard !itemsPart.isEmpty, !timePart.isEmpty else { return nil }
+
+        let timeTokenEnd = timePart.firstIndex(where: { $0 == " " || $0 == "\t" }) ?? timePart.endIndex
+        let timeToken = timePart[..<timeTokenEnd]
+        guard timeToken.hasSuffix("s") else { return nil }
+        let duration = timeToken.dropLast()
+        guard !duration.isEmpty,
+              duration.contains(where: { $0.isASCII && $0.isNumber }),
+              duration.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "." }) else {
+            return nil
+        }
+        if timeTokenEnd < timePart.endIndex {
+            let remainder = trimHorizontalWhitespace(timePart[timeTokenEnd...])
+            guard remainder.hasPrefix("(") && remainder.hasSuffix(")") else { return nil }
+        }
+
+        let segments = itemsPart.split(separator: ",", omittingEmptySubsequences: false)
+        guard !segments.isEmpty else { return nil }
+        for rawSeg in segments {
+            let seg = trimHorizontalWhitespace(rawSeg)
+            guard !seg.isEmpty else { return nil }
+            if seg == "no tests ran" { continue }
+            guard let sep = seg.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
+            let num = seg[..<sep]
+            let label = seg[sep...].drop(while: { $0 == " " || $0 == "\t" })
+            guard isAllASCIIDigits(num) else { return nil }
+            switch label {
+            case "passed", "failed", "error", "errors", "skipped", "deselected",
+                 "xfailed", "xpassed", "warning", "warnings", "rerun", "reruns":
+                continue
+            default:
+                return nil
+            }
+        }
+        return itemsPart
+    }
+
     private static func parsePytestCounts(output: String) -> (run: Int, passed: Int)? {
         let cleaned = stripANSI(output)
         let metricPattern = #"(?<!\d)\d+[ \t]+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b"#
@@ -306,20 +368,64 @@ public enum FactoryRegisteredTestRunnerPolicy {
             return nil
         }
         let lines = cleaned.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
-        var summaryBarLine: String?
         var fallbackLine: String?
         for rawLine in lines.reversed() {
             let trimmed = trimHorizontalWhitespace(rawLine)
             guard !trimmed.isEmpty else { continue }
-            let isBar = trimmed.hasPrefix("=") && trimmed.hasSuffix("=")
-                && (trimmed.contains(" in ") || trimmed.contains("no tests ran"))
-            if summaryBarLine == nil && isBar {
-                let candidate = String(trimmed)
-                let range = NSRange(candidate.startIndex..., in: candidate)
-                if candidate.contains("no tests ran") || metricRegex.firstMatch(in: candidate, range: range) != nil {
-                    summaryBarLine = candidate
-                    break
+            if let itemsPart = extractPytestFullSummaryCore(trimmed) {
+                var passed = 0
+                var failed = 0
+                var errors = 0
+                var skipped = 0
+                var deselected = 0
+                var sawNoTestsRan = false
+                var sawKeys: Set<String> = []
+                for rawSeg in itemsPart.split(separator: ",", omittingEmptySubsequences: false) {
+                    let seg = trimHorizontalWhitespace(rawSeg)
+                    if seg == "no tests ran" {
+                        if !sawKeys.insert("no_tests_ran").inserted { return nil }
+                        sawNoTestsRan = true
+                        continue
+                    }
+                    guard let sep = seg.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
+                    guard let value = parseStrictNonNegativeInt(seg[..<sep]) else { return nil }
+                    let label = seg[sep...].drop(while: { $0 == " " || $0 == "\t" })
+                    let canonicalKey: String
+                    switch label {
+                    case "passed": canonicalKey = "passed"
+                    case "failed": canonicalKey = "failed"
+                    case "error", "errors": canonicalKey = "error"
+                    case "skipped": canonicalKey = "skipped"
+                    case "deselected": canonicalKey = "deselected"
+                    case "xfailed": canonicalKey = "xfailed"
+                    case "xpassed": canonicalKey = "xpassed"
+                    case "warning", "warnings": canonicalKey = "warning"
+                    case "rerun", "reruns": canonicalKey = "rerun"
+                    default: return nil
+                    }
+                    if !sawKeys.insert(canonicalKey).inserted { return nil }
+                    switch canonicalKey {
+                    case "passed": passed = value
+                    case "failed": failed = value
+                    case "error":
+                        guard let nextErrors = checkedAdd(errors, value) else { return nil }
+                        errors = nextErrors
+                    case "skipped": skipped = value
+                    case "deselected": deselected = value
+                    default: break
+                    }
                 }
+                guard let partial = checkedAdd(passed, failed),
+                      let total = checkedAdd(partial, errors) else {
+                    return nil
+                }
+                if total > 0 {
+                    return (run: total, passed: passed)
+                }
+                if sawNoTestsRan || skipped > 0 || deselected > 0 {
+                    return (run: 0, passed: 0)
+                }
+                return nil
             }
             if fallbackLine == nil {
                 let candidate = String(trimmed)
@@ -329,18 +435,61 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 }
             }
         }
-        guard let summaryLine = summaryBarLine ?? fallbackLine else { return nil }
+        guard let summaryLine = fallbackLine else { return nil }
         guard let passed = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+passed\b"#, in: summaryLine),
               let failed = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+failed\b"#, in: summaryLine),
-              let errors = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+errors?\b"#, in: summaryLine) else {
+              let errors = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+errors?\b"#, in: summaryLine),
+              let skipped = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+skipped\b"#, in: summaryLine),
+              let deselected = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+deselected\b"#, in: summaryLine) else {
             return nil
         }
         guard let partial = checkedAdd(passed, failed),
               let total = checkedAdd(partial, errors) else {
             return nil
         }
-        guard total > 0 || summaryLine.contains("no tests ran") else { return nil }
-        return (run: total, passed: passed)
+        if total > 0 {
+            return (run: total, passed: passed)
+        }
+        if summaryLine.contains("no tests ran") || skipped > 0 || deselected > 0 {
+            return (run: 0, passed: 0)
+        }
+        return nil
+    }
+
+    private struct SwiftTestingExtractedEvent {
+        let body: Substring
+        let symbol: Character?
+        let isExplicitIcon: Bool
+        let isGlued: Bool
+    }
+
+    private struct SwiftTestingBlockCounts {
+        var iconPassed = 0
+        var iconFailed = 0
+        var iconSkipped = 0
+        var otherPassed = 0
+        var otherFailed = 0
+        var otherSkipped = 0
+    }
+
+    private static let swiftTestingExplicitSymbols: [Character] = ["➜", "✘", "✔", "━", "◇", "⚠︎", "⚠"]
+    private static let swiftTestingGluedMarkers: [(symbol: Character, text: String)] = [
+        ("➜", "➜ Test "),
+        ("✘", "✘ Test "),
+        ("✔", "✔ Test "),
+        ("━", "━ Test "),
+        ("◇", "◇ Test "),
+        ("⚠︎", "⚠︎ Test "),
+        ("⚠", "⚠ Test ")
+    ]
+
+    private static func isValidSwiftTestingEventBody(_ candidate: Substring) -> Bool {
+        candidate.hasPrefix("Test ")
+            && !candidate.hasPrefix("Test Suite ")
+            && !candidate.hasPrefix("Test Case ")
+            && !candidate.hasPrefix("Test case ")
+            && !candidate.hasPrefix("Test run with ")
+            && !candidate.hasPrefix("Test run started")
     }
 
     private static func stripEventSymbolPrefix(_ line: Substring) -> Substring {
@@ -358,44 +507,82 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return trimmed
     }
 
-    private static func isSuiteOrRunMarker(_ rawLine: Substring) -> Bool {
-        let line = stripEventSymbolPrefix(rawLine)
-        return line.hasPrefix("Suite ")
-            || line.hasPrefix("Test run ")
-            || line.hasPrefix("Test Suite ")
-            || line.hasPrefix("Test Case ")
-            || line.hasPrefix("Test case ")
-            || line.hasPrefix("↳ ")
-            || line.hasPrefix("Note: Some test targets reported failures:")
-    }
-
-    private static func extractTestEventLine(from rawLine: Substring) -> Substring? {
-        let trimmedStart = stripEventSymbolPrefix(rawLine)
-        let candidate: Substring
-        if trimmedStart.hasPrefix("Test ") {
-            candidate = trimmedStart
-        } else {
-            let gluedMarkers = ["➜ Test ", "✘ Test ", "✔ Test ", "━ Test ", "◇ Test "]
-            var found: Substring?
-            for marker in gluedMarkers {
-                if let range = rawLine.range(of: marker) {
-                    let testStart = rawLine.index(range.lowerBound, offsetBy: 2)
-                    found = rawLine[testStart...]
-                    break
+    private static func hasExplicitRunnerBoundary(_ rawLine: Substring) -> Bool {
+        let trimmedStart = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+        if let first = trimmedStart.first, swiftTestingExplicitSymbols.contains(first) {
+            let afterSym = trimmedStart.dropFirst()
+            if afterSym.first == " " || afterSym.first == "\t" {
+                let rest = afterSym.drop(while: { $0 == " " || $0 == "\t" })
+                if rest.hasPrefix("Test ") || rest.hasPrefix("Suite ") {
+                    return true
                 }
             }
-            guard let matched = found else { return nil }
-            candidate = matched
         }
-        guard candidate.hasPrefix("Test "),
-              !candidate.hasPrefix("Test Suite "),
-              !candidate.hasPrefix("Test Case "),
-              !candidate.hasPrefix("Test case "),
-              !candidate.hasPrefix("Test run with "),
-              !candidate.hasPrefix("Test run started") else {
-            return nil
+        if trimmedStart.hasPrefix("↳ ") {
+            let afterArrow = trimmedStart.dropFirst(2)
+            if afterArrow.hasPrefix("Testing Library Version:") || afterArrow.hasPrefix("Target Platform:") {
+                return true
+            }
         }
-        return trimHorizontalWhitespace(candidate)
+        if trimmedStart.hasPrefix("Test Suite '")
+            || trimmedStart.hasPrefix("Test Case '")
+            || trimmedStart.hasPrefix("Note: Some test targets reported failures:") {
+            return true
+        }
+        for marker in swiftTestingGluedMarkers where rawLine.contains(marker.text) {
+            return true
+        }
+        return rawLine.contains("✔ Test run with")
+            || rawLine.contains("✘ Test run with")
+            || rawLine.contains("━ Test run with")
+    }
+
+    private static func extractTestEventLine(from rawLine: Substring) -> SwiftTestingExtractedEvent? {
+        let trimmedStart = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+        if let first = trimmedStart.first, swiftTestingExplicitSymbols.contains(first) {
+            let afterSym = trimmedStart.dropFirst()
+            if afterSym.first == " " || afterSym.first == "\t" {
+                let rest = afterSym.drop(while: { $0 == " " || $0 == "\t" })
+                if isValidSwiftTestingEventBody(rest) {
+                    return SwiftTestingExtractedEvent(
+                        body: trimTrailingHorizontalWhitespace(rest),
+                        symbol: first,
+                        isExplicitIcon: true,
+                        isGlued: false
+                    )
+                }
+            }
+        }
+        var rightmost: (symbol: Character, range: Range<Substring.Index>)?
+        for marker in swiftTestingGluedMarkers {
+            if let range = rawLine.range(of: marker.text, options: .backwards) {
+                if rightmost == nil || range.lowerBound > rightmost!.range.lowerBound {
+                    rightmost = (marker.symbol, range)
+                }
+            }
+        }
+        if let matched = rightmost {
+            let testStart = rawLine.index(matched.range.upperBound, offsetBy: -5)
+            let candidate = rawLine[testStart...]
+            if isValidSwiftTestingEventBody(candidate) {
+                return SwiftTestingExtractedEvent(
+                    body: trimTrailingHorizontalWhitespace(candidate),
+                    symbol: matched.symbol,
+                    isExplicitIcon: false,
+                    isGlued: true
+                )
+            }
+        }
+        let bare = stripEventSymbolPrefix(rawLine)
+        if isValidSwiftTestingEventBody(bare) {
+            return SwiftTestingExtractedEvent(
+                body: trimTrailingHorizontalWhitespace(bare),
+                symbol: nil,
+                isExplicitIcon: false,
+                isGlued: false
+            )
+        }
+        return nil
     }
 
     private static func stripParameterizedTestCasesPrefix(_ status: Substring) -> Substring {
@@ -413,8 +600,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return status
     }
 
-    private static func isCompleteAfterClause(_ rest: Substring) -> Bool {
-        guard !rest.contains("\"") else { return false }
+    private static func isCompleteAfterClause(_ rest: Substring, allowQuotedReason: Bool) -> Bool {
         guard let spaceIdx = rest.firstIndex(of: " ") else { return false }
         let duration = rest[..<spaceIdx]
         guard !duration.isEmpty,
@@ -432,38 +618,56 @@ public enum FactoryRegisteredTestRunnerPolicy {
         } else {
             return false
         }
-        return tail.isEmpty || tail == "." || tail.hasPrefix(" with ")
+        if tail.isEmpty || tail == "." {
+            return true
+        }
+        if allowQuotedReason && tail.hasPrefix(": \"") {
+            return true
+        }
+        return !tail.contains("\"") && tail.hasPrefix(" with ")
     }
 
     /// Classifies the event verb immediately following a Swift Testing test name:
-    /// `0` = passed/started/issue (ignore), `1` = failed, `2` = skipped/cancelled, `-1` = unrecognized.
-    private static func classifySwiftTestingStatus(_ rawStatus: Substring) -> Int {
+    /// `0` = passed, `1` = failed, `2` = skipped/cancelled, `3` = non-terminal, `-1` = unrecognized.
+    private static func classifySwiftTestingStatus(_ rawStatus: Substring, eventSymbol: Character?) -> Int {
         let status = stripParameterizedTestCasesPrefix(rawStatus)
-        if status == "skipped" || status == "skipped." || status.hasPrefix("skipped:") {
+        let allowPassed = (eventSymbol == nil || eventSymbol == "✔" || eventSymbol == "━")
+        let allowFailed = (eventSymbol == nil || eventSymbol == "✘")
+        let allowSkipped = (eventSymbol == nil || eventSymbol == "➜")
+        let allowCancelled = (eventSymbol == nil || eventSymbol == "➜" || eventSymbol == "◇")
+        let allowNonTerminal = (eventSymbol == nil || eventSymbol == "◇" || eventSymbol == "✘" || eventSymbol == "━" || eventSymbol == "⚠︎" || eventSymbol == "⚠")
+        if allowSkipped && (status == "skipped" || status == "skipped." || status.hasPrefix("skipped:")) {
             return 2
         }
-        if status.hasPrefix("was cancelled after ") {
-            return isCompleteAfterClause(status.dropFirst("was cancelled after ".count)) ? 2 : -1
+        if allowCancelled && status.hasPrefix("was cancelled after ") {
+            return isCompleteAfterClause(status.dropFirst("was cancelled after ".count), allowQuotedReason: true) ? 2 : -1
         }
-        if status.hasPrefix("was canceled after ") {
-            return isCompleteAfterClause(status.dropFirst("was canceled after ".count)) ? 2 : -1
+        if allowCancelled && status.hasPrefix("was canceled after ") {
+            return isCompleteAfterClause(status.dropFirst("was canceled after ".count), allowQuotedReason: true) ? 2 : -1
         }
-        if status.hasPrefix("failed after ") {
-            return isCompleteAfterClause(status.dropFirst("failed after ".count)) ? 1 : -1
+        if allowFailed && status.hasPrefix("failed after ") {
+            return isCompleteAfterClause(status.dropFirst("failed after ".count), allowQuotedReason: false) ? 1 : -1
         }
-        if status.hasPrefix("passed after ") {
-            return isCompleteAfterClause(status.dropFirst("passed after ".count)) ? 0 : -1
+        if allowPassed && status.hasPrefix("passed after ") {
+            return isCompleteAfterClause(status.dropFirst("passed after ".count), allowQuotedReason: false) ? 0 : -1
         }
-        if status == "started."
+        if allowNonTerminal && (status == "started."
             || status == "started"
-            || status.hasPrefix("recorded an issue")
-            || status.hasPrefix("recorded a known issue") {
-            return 0
+            || status.hasPrefix("recorded an issue at ")
+            || status.hasPrefix("recorded an issue with ")
+            || status.hasPrefix("recorded an issue:")
+            || status.hasPrefix("recorded a known issue at ")
+            || status.hasPrefix("recorded a known issue with ")
+            || status.hasPrefix("recorded a known issue:")
+            || status.hasPrefix("recorded a warning at ")
+            || status.hasPrefix("recorded a warning with ")
+            || status.hasPrefix("recorded a warning:")) {
+            return 3
         }
         return -1
     }
 
-    private static func scanQuotedStatus(in text: Substring, startingAt start: Substring.Index) -> Int {
+    private static func scanQuotedStatus(in text: Substring, startingAt start: Substring.Index, eventSymbol: Character?) -> Int {
         var idx = start
         var lastVerdict = -1
         while idx < text.endIndex {
@@ -471,9 +675,14 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 let next = text.index(after: idx)
                 if next < text.endIndex && text[next] == " " {
                     let status = text[text.index(after: next)...]
-                    let verdict = classifySwiftTestingStatus(status)
+                    let verdict = classifySwiftTestingStatus(status, eventSymbol: eventSymbol)
                     if verdict != -1 {
-                        lastVerdict = verdict
+                        if eventSymbol == "➜" && verdict == 2 {
+                            return 2
+                        }
+                        if !(lastVerdict == 2 && verdict == 3) {
+                            lastVerdict = verdict
+                        }
                     }
                 }
             }
@@ -482,39 +691,36 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return lastVerdict
     }
 
-    private static func classifySwiftTestingBlock(_ block: Substring) -> (failed: Int, skipped: Int) {
-        var failed = 0
-        var skipped = 0
+    private static func classifySwiftTestingBlock(_ block: Substring) -> SwiftTestingBlockCounts? {
+        var counts = SwiftTestingBlockCounts()
         let lines = block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
         var i = 0
         while i < lines.count {
             defer { i += 1 }
-            guard let trimmed = extractTestEventLine(from: lines[i]) else { continue }
-            let afterTest = trimmed.dropFirst("Test ".count)
+            guard let event = extractTestEventLine(from: lines[i]) else { continue }
+            let afterTest = event.body.dropFirst("Test ".count)
             guard let firstChar = afterTest.first else { continue }
             let verdict: Int
             if firstChar != "\"" {
                 guard let firstSpace = afterTest.firstIndex(of: " ") else { continue }
                 let status = afterTest[afterTest.index(after: firstSpace)...]
-                verdict = classifySwiftTestingStatus(status)
+                verdict = classifySwiftTestingStatus(status, eventSymbol: event.symbol)
             } else {
-                let inlineVerdict = scanQuotedStatus(in: afterTest, startingAt: afterTest.index(after: afterTest.startIndex))
+                let inlineVerdict = scanQuotedStatus(in: afterTest, startingAt: afterTest.index(after: afterTest.startIndex), eventSymbol: event.symbol)
                 if inlineVerdict != -1 {
                     verdict = inlineVerdict
                 } else {
                     var matchedVerdict = -1
-                    var totalBytes = afterTest.utf8.count
+                    var stoppedAtBoundary = false
                     var j = i + 1
-                    while j < lines.count && (j - i) <= 64 && totalBytes <= 64 * 1024 {
-                        let contLine = trimHorizontalWhitespace(lines[j])
-                        if extractTestEventLine(from: contLine) != nil || isSuiteOrRunMarker(contLine) {
+                    while j < lines.count {
+                        let contLine = trimTrailingHorizontalWhitespace(lines[j])
+                        if hasExplicitRunnerBoundary(contLine) {
+                            i = j - 1
+                            stoppedAtBoundary = true
                             break
                         }
-                        totalBytes += contLine.utf8.count
-                        if totalBytes > 64 * 1024 {
-                            break
-                        }
-                        let contVerdict = scanQuotedStatus(in: contLine, startingAt: contLine.startIndex)
+                        let contVerdict = scanQuotedStatus(in: contLine, startingAt: contLine.startIndex, eventSymbol: event.symbol)
                         if contVerdict != -1 {
                             matchedVerdict = contVerdict
                             i = j
@@ -522,16 +728,62 @@ public enum FactoryRegisteredTestRunnerPolicy {
                         }
                         j += 1
                     }
+                    if matchedVerdict == -1 && !stoppedAtBoundary {
+                        i = lines.count - 1
+                    }
+                    if matchedVerdict == -1 && event.isExplicitIcon {
+                        return nil
+                    }
                     verdict = matchedVerdict
                 }
             }
-            if verdict == 1 {
-                failed += 1
-            } else if verdict == 2 {
-                skipped += 1
+            if event.isExplicitIcon {
+                switch verdict {
+                case 0: counts.iconPassed += 1
+                case 1: counts.iconFailed += 1
+                case 2: counts.iconSkipped += 1
+                default: break
+                }
+            } else {
+                switch verdict {
+                case 0: counts.otherPassed += 1
+                case 1: counts.otherFailed += 1
+                case 2: counts.otherSkipped += 1
+                default: break
+                }
             }
         }
-        return (failed: failed, skipped: skipped)
+        return counts
+    }
+
+    private static func countCandidateSwiftTestingSummaries(in cleaned: String) -> Int {
+        guard let candidateRegex = try? NSRegularExpression(pattern: #"Test run with[ \t]+\d+[ \t]+tests?\b"#) else {
+            return 0
+        }
+        var total = 0
+        for rawLine in cleaned.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            guard rawLine.contains("Test run with") else { continue }
+            let trimmedStart = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+            var isTestEventLine = false
+            if let first = trimmedStart.first, swiftTestingExplicitSymbols.contains(first) {
+                let afterSym = trimmedStart.dropFirst()
+                if afterSym.first == " " || afterSym.first == "\t" {
+                    let rest = afterSym.drop(while: { $0 == " " || $0 == "\t" })
+                    if rest.hasPrefix("Test ") && !rest.hasPrefix("Test run with") {
+                        isTestEventLine = true
+                    }
+                }
+            }
+            let hasGluedSummary = rawLine.contains("✔ Test run with")
+                || rawLine.contains("✘ Test run with")
+                || rawLine.contains("━ Test run with")
+            if isTestEventLine && !hasGluedSummary {
+                continue
+            }
+            let lineStr = String(rawLine)
+            total += candidateRegex.numberOfMatches(in: lineStr, range: NSRange(lineStr.startIndex..., in: lineStr))
+        }
+        return total
     }
 
     private static func countXCTestFailedCases(in block: Substring) -> Int {
@@ -658,13 +910,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 testingLibVersionCount = 0
             }
 
-            let candidateTestRunPattern = #"(?m)Test run with\b"#
-            let candidateTestRunCount: Int
-            if let candidateRegex = try? NSRegularExpression(pattern: candidateTestRunPattern) {
-                candidateTestRunCount = candidateRegex.numberOfMatches(in: cleaned, range: fullRange)
-            } else {
-                candidateTestRunCount = 0
-            }
+            let candidateTestRunCount = countCandidateSwiftTestingSummaries(in: cleaned)
 
             var stRun = 0
             var stPassed = 0
@@ -696,8 +942,27 @@ public enum FactoryRegisteredTestRunnerPolicy {
                     let verdict = String(cleaned[verdictRange])
                     let block = cleaned[blockStart..<matchRange.lowerBound]
                     blockStart = matchRange.upperBound
-                    let blockCounts = classifySwiftTestingBlock(block)
-                    let effectiveRun = max(0, count - blockCounts.skipped)
+                    guard let blockCounts = classifySwiftTestingBlock(block) else {
+                        return nil
+                    }
+                    let iconTotal = blockCounts.iconPassed + blockCounts.iconFailed + blockCounts.iconSkipped
+                    if iconTotal > count {
+                        return nil
+                    }
+                    let resolvedFailed: Int
+                    let resolvedSkipped: Int
+                    if iconTotal == count {
+                        resolvedFailed = blockCounts.iconFailed
+                        resolvedSkipped = blockCounts.iconSkipped
+                    } else {
+                        let otherTotal = blockCounts.otherPassed + blockCounts.otherFailed + blockCounts.otherSkipped
+                        if iconTotal + otherTotal > count {
+                            return nil
+                        }
+                        resolvedFailed = blockCounts.iconFailed + blockCounts.otherFailed
+                        resolvedSkipped = blockCounts.iconSkipped + blockCounts.otherSkipped
+                    }
+                    let effectiveRun = max(0, count - resolvedSkipped)
                     stFound = true
                     if verdict == "passed" {
                         guard let nextRun = checkedAdd(stRun, effectiveRun),
@@ -709,7 +974,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
                     } else if effectiveRun == 0 {
                         stSawZeroTestFailure = true
                     } else {
-                        let failedTests = blockCounts.failed > 0 ? min(effectiveRun, blockCounts.failed) : min(effectiveRun, max(1, issues ?? 1))
+                        let failedTests = resolvedFailed > 0 ? min(effectiveRun, resolvedFailed) : min(effectiveRun, max(1, issues ?? 1))
                         guard let nextRun = checkedAdd(stRun, effectiveRun),
                               let nextPassed = checkedAdd(stPassed, max(0, effectiveRun - failedTests)) else {
                             return nil

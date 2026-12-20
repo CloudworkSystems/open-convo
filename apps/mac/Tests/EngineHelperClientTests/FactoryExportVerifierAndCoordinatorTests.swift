@@ -2972,6 +2972,312 @@ struct FactoryExportVerifierAndCoordinatorTests {
         let gluedCancelRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: gluedCancelled)
         #expect(gluedCancelRes?.run == 0)
         #expect(gluedCancelRes?.passed == 0)
+
+        // 36. Quoted skip reasons cannot override skip status (Codex R13-F1 / Claude R13-F4a).
+        let skipAliasReason = """
+        ◇ Test run started.
+        ➜ Test "disabled" skipped: "The alias "bob" recorded an issue yesterday"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let skipAliasRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: skipAliasReason)
+        #expect(skipAliasRes?.run == 0)
+        #expect(skipAliasRes?.passed == 0)
+        let skipIssueReason = """
+        ◇ Test run started.
+        ➜ Test "x" skipped: "see "foo" recorded an issue"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let skipIssueRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: skipIssueReason)
+        #expect(skipIssueRes?.run == 0)
+        #expect(skipIssueRes?.passed == 0)
+        let skipNameIssue = """
+        ◇ Test run started.
+        ➜ Test "a" recorded an issue" skipped.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let skipNameIssueRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: skipNameIssue)
+        #expect(skipNameIssueRes?.run == 0)
+        #expect(skipNameIssueRes?.passed == 0)
+        let passNameSkip = """
+        ◇ Test run started.
+        ✔ Test "foo" skipped: "bar" passed after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let passNameSkipRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: passNameSkip)
+        #expect(passNameSkipRes?.run == 1)
+        #expect(passNameSkipRes?.passed == 1)
+
+        // 37. Cancellations with quoted reasons count as skipped (Claude R13-F1).
+        let cancelReason = """
+        ◇ Test run started.
+        ➜ Test c() was cancelled after 0.001 seconds: "tool missing"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let cancelReasonRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: cancelReason)
+        #expect(cancelReasonRes?.run == 0)
+        #expect(cancelReasonRes?.passed == 0)
+        let cancelReasonQuoted = """
+        ◇ Test run started.
+        ➜ Test "my name" was cancelled after 0.001 seconds: "tool missing"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let cancelQuotedRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: cancelReasonQuoted)
+        #expect(cancelQuotedRes?.run == 0)
+        #expect(cancelQuotedRes?.passed == 0)
+        let cancelNestedQuotes = """
+        ◇ Test run started.
+        ◇ Test "say "hi" was cancelled" started.
+        ➜ Test "say "hi" was cancelled" was cancelled after 0.001 seconds: "a "b" c"
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let cancelNestedRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: cancelNestedQuotes)
+        #expect(cancelNestedRes?.run == 0)
+        #expect(cancelNestedRes?.passed == 0)
+        let cancelMixed = """
+        ◇ Test run started.
+        ↳ Testing Library Version: 2403
+        ↳ Target Platform: arm64e-apple-macos14.0
+        ◇ Suite CancelMixed started.
+        ◇ Test good() started.
+        ◇ Test "named" started.
+        ◇ Test c() started.
+        ✔ Test good() passed after 0.001 seconds.
+        ◇ Test case passing 1 argument x → 1 to "named" started.
+        ✔ Test "named" with 1 test case passed after 0.001 seconds.
+        ➜ Test c() was cancelled after 0.001 seconds: "tool missing"
+        ✔ Suite CancelMixed passed after 0.001 seconds.
+        ✔ Test run with 3 tests in 1 suite passed after 0.001 seconds.
+        """
+        let cancelMixedRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: cancelMixed)
+        #expect(cancelMixedRes?.run == 2)
+        #expect(cancelMixedRes?.passed == 2)
+
+        // 38. Multiline disabled names with Test/Suite lines, 65 lines, >64 KiB, unclosed, and multiline fail (Codex R13-F2 / Claude R13-F4c).
+        let multiTestLine = """
+        ◇ Test run started.
+        ➜ Test "first line
+        Test something else" skipped: "waiting"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let multiTestRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multiTestLine)
+        #expect(multiTestRes?.run == 0)
+        #expect(multiTestRes?.passed == 0)
+        let multiSuiteLine = """
+        ◇ Test run started.
+        ➜ Test "first line
+        Suite results" skipped: "waiting"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let multiSuiteRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multiSuiteLine)
+        #expect(multiSuiteRes?.run == 0)
+        #expect(multiSuiteRes?.passed == 0)
+        let multi65 = "◇ Test run started.\n➜ Test \"first\n" + String(repeating: "line\n", count: 65) + "last\" skipped: \"pending\"\n✔ Test run with 1 test in 0 suites passed after 0.001 seconds.\n"
+        let multi65Res = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multi65)
+        #expect(multi65Res?.run == 0)
+        #expect(multi65Res?.passed == 0)
+        let multi70K = "◇ Test run started.\n➜ Test \"first\n" + String(repeating: "a", count: 70 * 1024) + "\" skipped: \"pending\"\n✔ Test run with 1 test in 0 suites passed after 0.001 seconds.\n"
+        let multi70KRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multi70K)
+        #expect(multi70KRes?.run == 0)
+        #expect(multi70KRes?.passed == 0)
+        let unclosedQuoted = """
+        ◇ Test run started.
+        ➜ Test "broken
+        ✔ Test ok() passed after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: unclosedQuoted) == nil)
+        let multiFailNormal = """
+        ◇ Test run started.
+        ◇ Test normal() started.
+        ◇ Test "first line
+        and more" started.
+        ✔ Test normal() passed after 0.001 seconds.
+        ✘ Test "first line
+        and more" recorded an issue at Example.swift:7:62: Issue recorded
+        ↳ one
+        ✘ Test "first line
+        and more" recorded an issue at Example.swift:7:83: Issue recorded
+        ↳ two
+        ✘ Test "first line
+        and more" failed after 0.001 seconds with 2 issues.
+        ✘ Test run with 2 tests in 0 suites failed after 0.001 seconds with 2 issues.
+        Note: Some test targets reported failures:
+          - Examples (Swift Testing)
+        """
+        let multiFailNormalRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multiFailNormal)
+        #expect(multiFailNormalRes?.run == 2)
+        #expect(multiFailNormalRes?.passed == 1)
+
+        // 39. Pytest quiet-mode summaries win in output order over earlier printed bars (Codex R13-F3 / Claude R13-F3).
+        let pyQuietSkipped = """
+        === 9 passed in 0.01s ===
+        s
+        1 skipped in 0.00s
+        """
+        let pyQuietSkipRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: pyQuietSkipped)
+        #expect(pyQuietSkipRes?.run == 0)
+        #expect(pyQuietSkipRes?.passed == 0)
+        let pyQuietFailed = """
+        === 9 passed in 0.01s ===
+        F
+        === FAILURES ===
+        1 failed in 0.01s
+        """
+        let pyQuietFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: pyQuietFailed)
+        #expect(pyQuietFailRes?.run == 1)
+        #expect(pyQuietFailRes?.passed == 0)
+        let pyQuietBarVsBare = """
+        === 1 passed in 0.01s ===
+        1 failed in 0.05s
+        """
+        let pyBarVsBareRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: pyQuietBarVsBare)
+        #expect(pyBarVsBareRes?.run == 1)
+        #expect(pyBarVsBareRes?.passed == 0)
+        let pyDeselected = "======================= 1 failed, 4 deselected in 0.02s ========================\n"
+        let pyDeselRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: pyDeselected)
+        #expect(pyDeselRes?.run == 1)
+        #expect(pyDeselRes?.passed == 0)
+
+        // 40. Node failure details indented under failing tests never override column-0 summary (Codex R13-F4 / Claude R13-F2).
+        let nodeSpecIndented = """
+        ✖ check (0.323167ms)
+        ℹ tests 1
+        ℹ suites 0
+        ℹ pass 0
+        ℹ fail 1
+        ℹ cancelled 0
+        ℹ skipped 0
+        ℹ todo 0
+        ℹ duration_ms 51.164584
+
+        ✖ failing tests:
+
+        test at nodeError.test.mjs:2:1
+        ✖ check (0.323167ms)
+          Error: expected failure
+          ℹ tests 4
+          ℹ pass 4
+          end
+        """
+        let nodeSpecRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .nodeTest, output: nodeSpecIndented)
+        #expect(nodeSpecRes?.run == 1)
+        #expect(nodeSpecRes?.passed == 0)
+        let nodeTapIndented = """
+        # tests 1
+        # suites 0
+        # pass 0
+        # fail 1
+        # cancelled 0
+        # skipped 0
+        # todo 0
+        # duration_ms 51.164584
+          # tests 4
+          # pass 4
+        """
+        let nodeTapRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .nodeTest, output: nodeTapIndented)
+        #expect(nodeTapRes?.run == 1)
+        #expect(nodeTapRes?.passed == 0)
+
+        // 41. Ordinary display names containing "Test run with" pass while glued summaries fail closed (Codex R13-F5 / Claude R13-F5).
+        let nameRunWithSpaces = """
+        ◇ Test run started.
+        ◇ Test "Test run with spaces" started.
+        ✔ Test "Test run with spaces" passed after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let nameSpacesRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: nameRunWithSpaces)
+        #expect(nameSpacesRes?.run == 1)
+        #expect(nameSpacesRes?.passed == 1)
+        let nameRunWithNoNet = """
+        ◇ Test run started.
+        ◇ Test "Test run with no network" started.
+        ✔ Test "Test run with no network" passed after 0.001 seconds.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let nameNoNetRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: nameRunWithNoNet)
+        #expect(nameNoNetRes?.run == 1)
+        #expect(nameNoNetRes?.passed == 1)
+        let nameRunWithTwo = """
+        ◇ Test run started.
+        ◇ Test "Test run with 2 tests" started.
+        ✔ Test "Test run with 2 tests" passed after 0.001 seconds.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let nameTwoRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: nameRunWithTwo)
+        #expect(nameTwoRes?.run == 1)
+        #expect(nameTwoRes?.passed == 1)
+        let gluedSummaryFail = "ok✔ Test run with 1 test in 0 suites failed after 0.001 seconds.\n"
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: gluedSummaryFail) == nil)
+
+        // 42. Glued markers reconcile against explicit icon counts (Codex R13-F6 / Claude R13-F4b).
+        let messageLog = """
+        ◇ Test run started.
+        ◇ Test message() started.
+        example ➜ Test off() skipped: "pending"
+        ✔ Test message() passed after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let messageRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: messageLog)
+        #expect(messageRes?.run == 1)
+        #expect(messageRes?.passed == 1)
+        let cancelGluedTest = """
+        ◇ Test run started.
+        Test partial ➜ Test c() was cancelled after 0.001 seconds.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let cancelGluedTestRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: cancelGluedTest)
+        #expect(cancelGluedTestRes?.run == 0)
+        #expect(cancelGluedTestRes?.passed == 0)
+        let printBeforeEnd = """
+        ◇ Test run started.
+        ◇ Test c() started.
+        tail✔ Test c() passed after 0.001 seconds.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let printBeforeEndRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: printBeforeEnd)
+        #expect(printBeforeEndRes?.run == 1)
+        #expect(printBeforeEndRes?.passed == 1)
+        let ambiguousGluedMix = """
+        ◇ Test run started.
+        partial➜ Test a() skipped: "pending"
+        tail✔ Test b() passed after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: ambiguousGluedMix) == nil)
+
+        // 43. WarnThenPrint, IssueText, and 512 KiB unclosed quoted test names stay accurate and fast.
+        let warnThenPrint = """
+        ◇ Test run started.
+        ◇ Test "w" started.
+        ⚠︎ Test "w" recorded a warning at P.swift:20:65: Issue recorded
+        ↳ careful
+        ✔ Test "w" passed after 0.001 seconds with 1 warning.
+        ✔ Suite WarnThenPrint passed after 0.001 seconds with 1 warning.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds with 1 warning.
+        """
+        let warnRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: warnThenPrint)
+        #expect(warnRes?.run == 1)
+        #expect(warnRes?.passed == 1)
+        let issueTextLog = """
+        ◇ Test run started.
+        ◇ Test "known" started.
+        ━ Test "known" recorded a known issue at P.swift:17:82: Issue recorded
+        ↳ log said "b" skipped: offline
+        ━ Test "known" passed after 0.001 seconds with 1 known issue.
+        ━ Suite IssueText passed after 0.001 seconds with 1 known issue.
+        ━ Test run with 1 test in 1 suite passed after 0.001 seconds with 1 known issue.
+        """
+        let issueTextRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: issueTextLog)
+        #expect(issueTextRes?.run == 1)
+        #expect(issueTextRes?.passed == 1)
+        let unclosedUnit = "➜ Test \"x\n"
+        let hugeUnclosed = "◇ Test run started.\n" + String(repeating: unclosedUnit, count: (512 * 1024) / unclosedUnit.utf8.count) + "✔ Test run with 1 test in 0 suites passed after 0.001 seconds.\n"
+        var unclosedRes: (run: Int, passed: Int)?
+        let unclosedElapsed = clock.measure {
+            unclosedRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: hugeUnclosed)
+        }
+        #expect(unclosedElapsed < .seconds(1))
+        #expect(unclosedRes == nil)
     }
 
     private actor ApprovalPauseHelper: FactoryJobHelperBridging {
