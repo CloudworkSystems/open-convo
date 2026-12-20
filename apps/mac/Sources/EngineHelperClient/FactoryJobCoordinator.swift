@@ -171,20 +171,290 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return Int(text[range])
     }
 
+    private static func stripANSI(_ text: String) -> String {
+        guard text.utf8.contains(0x1B) else { return text }
+        let bytes = Array(text.utf8)
+        var result: [UInt8] = []
+        result.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x1B, i + 1 < bytes.count, bytes[i + 1] == UInt8(ascii: "[") {
+                var j = i + 2
+                while j < bytes.count {
+                    let b = bytes[j]
+                    if (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")) || b == UInt8(ascii: ";") {
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if j < bytes.count,
+                   (bytes[j] >= UInt8(ascii: "A") && bytes[j] <= UInt8(ascii: "Z"))
+                    || (bytes[j] >= UInt8(ascii: "a") && bytes[j] <= UInt8(ascii: "z")) {
+                    i = j + 1
+                    continue
+                }
+            }
+            result.append(bytes[i])
+            i += 1
+        }
+        return String(decoding: result, as: UTF8.self)
+    }
+
+    private static func trimHorizontalWhitespace(_ s: Substring) -> Substring {
+        let start = s.drop(while: { $0 == " " || $0 == "\t" })
+        var end = start.endIndex
+        while end > start.startIndex {
+            let prev = start.index(before: end)
+            let ch = start[prev]
+            if ch == " " || ch == "\t" || ch == "\r" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return start[..<end]
+    }
+
+    private static func isAllASCIIDigits(_ s: Substring) -> Bool {
+        !s.isEmpty && s.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func parseStrictNonNegativeInt(_ s: Substring) -> Int? {
+        guard isAllASCIIDigits(s) else { return nil }
+        return Int(s)
+    }
+
+    private static func parseNodeSummaryMetric(_ line: Substring) -> (key: Substring, value: Substring)? {
+        let trimmed = trimHorizontalWhitespace(line)
+        guard trimmed.hasPrefix("ℹ") || trimmed.hasPrefix("#") else { return nil }
+        let afterMarker = trimmed.dropFirst().drop(while: { $0 == " " || $0 == "\t" })
+        guard let sep = afterMarker.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
+        let key = afterMarker[..<sep]
+        let value = trimHorizontalWhitespace(afterMarker[sep...])
+        guard !value.isEmpty else { return nil }
+        switch key {
+        case "tests", "suites", "pass", "fail", "cancelled", "skipped", "todo", "duration_ms":
+            return (key, value)
+        default:
+            return nil
+        }
+    }
+
+    private static func parseNodeTestCounts(output: String) -> (run: Int, passed: Int)? {
+        let cleaned = stripANSI(output)
+        let lines = cleaned.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        var lastTestsIdx: Int?
+        var lastTestsValue: Substring = ""
+        for idx in lines.indices.reversed() {
+            if let metric = parseNodeSummaryMetric(lines[idx]),
+               metric.key == "tests",
+               isAllASCIIDigits(metric.value) {
+                lastTestsIdx = idx
+                lastTestsValue = metric.value
+                break
+            }
+        }
+        guard let startIdx = lastTestsIdx,
+              let tests = parseStrictNonNegativeInt(lastTestsValue) else {
+            return nil
+        }
+        var pass: Int?
+        var fail = 0
+        var skipped = 0
+        var todo = 0
+        var sawKeys: Set<Substring> = ["tests"]
+        var j = startIdx + 1
+        while j < lines.count {
+            guard let metric = parseNodeSummaryMetric(lines[j]) else { break }
+            if metric.key == "tests" { break }
+            if sawKeys.contains(metric.key) { return nil }
+            sawKeys.insert(metric.key)
+            if metric.key == "duration_ms" {
+                j += 1
+                continue
+            }
+            guard let parsed = parseStrictNonNegativeInt(metric.value) else {
+                if isAllASCIIDigits(metric.value) { return nil }
+                break
+            }
+            switch metric.key {
+            case "pass": pass = parsed
+            case "fail": fail = parsed
+            case "skipped": skipped = parsed
+            case "todo": todo = parsed
+            default: break
+            }
+            j += 1
+        }
+        guard let passed = pass,
+              let notRun = checkedAdd(skipped, todo) else {
+            return nil
+        }
+        let effectiveRun = max(0, tests - notRun)
+        guard passed <= effectiveRun else { return nil }
+        if fail > 0 && effectiveRun > 0 && passed == effectiveRun {
+            return nil
+        }
+        return (run: effectiveRun, passed: passed)
+    }
+
+    private static func parsePytestCounts(output: String) -> (run: Int, passed: Int)? {
+        let cleaned = stripANSI(output)
+        let metricPattern = #"(?<!\d)\d+[ \t]+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b"#
+        guard let metricRegex = try? NSRegularExpression(pattern: metricPattern) else {
+            return nil
+        }
+        let lines = cleaned.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
+        var summaryBarLine: String?
+        var fallbackLine: String?
+        for rawLine in lines.reversed() {
+            let trimmed = trimHorizontalWhitespace(rawLine)
+            guard !trimmed.isEmpty else { continue }
+            let isBar = trimmed.hasPrefix("=") && trimmed.hasSuffix("=")
+                && (trimmed.contains(" in ") || trimmed.contains("no tests ran"))
+            if summaryBarLine == nil && isBar {
+                let candidate = String(trimmed)
+                let range = NSRange(candidate.startIndex..., in: candidate)
+                if candidate.contains("no tests ran") || metricRegex.firstMatch(in: candidate, range: range) != nil {
+                    summaryBarLine = candidate
+                    break
+                }
+            }
+            if fallbackLine == nil {
+                let candidate = String(trimmed)
+                let range = NSRange(candidate.startIndex..., in: candidate)
+                if candidate.contains("no tests ran") || metricRegex.firstMatch(in: candidate, range: range) != nil {
+                    fallbackLine = candidate
+                }
+            }
+        }
+        guard let summaryLine = summaryBarLine ?? fallbackLine else { return nil }
+        guard let passed = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+passed\b"#, in: summaryLine),
+              let failed = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+failed\b"#, in: summaryLine),
+              let errors = parseOptionalInt(pattern: #"(?<!\d)(\d+)[ \t]+errors?\b"#, in: summaryLine) else {
+            return nil
+        }
+        guard let partial = checkedAdd(passed, failed),
+              let total = checkedAdd(partial, errors) else {
+            return nil
+        }
+        guard total > 0 || summaryLine.contains("no tests ran") else { return nil }
+        return (run: total, passed: passed)
+    }
+
+    private static func stripEventSymbolPrefix(_ line: Substring) -> Substring {
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        if let first = trimmed.unicodeScalars.first,
+           !first.isASCII || (!CharacterSet.alphanumerics.contains(first) && first != "\"") {
+            if let prefixEnd = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) {
+                let prefix = trimmed[..<prefixEnd]
+                let scalars = prefix.unicodeScalars
+                if scalars.count <= 8 && scalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) && $0 != "\"" }) {
+                    return trimmed[prefixEnd...].drop(while: { $0 == " " || $0 == "\t" })
+                }
+            }
+        }
+        return trimmed
+    }
+
+    private static func isSuiteOrRunMarker(_ rawLine: Substring) -> Bool {
+        let line = stripEventSymbolPrefix(rawLine)
+        return line.hasPrefix("Suite ")
+            || line.hasPrefix("Test run ")
+            || line.hasPrefix("Test Suite ")
+            || line.hasPrefix("Test Case ")
+            || line.hasPrefix("Test case ")
+            || line.hasPrefix("↳ ")
+            || line.hasPrefix("Note: Some test targets reported failures:")
+    }
+
+    private static func extractTestEventLine(from rawLine: Substring) -> Substring? {
+        let trimmedStart = stripEventSymbolPrefix(rawLine)
+        let candidate: Substring
+        if trimmedStart.hasPrefix("Test ") {
+            candidate = trimmedStart
+        } else {
+            let gluedMarkers = ["➜ Test ", "✘ Test ", "✔ Test ", "━ Test ", "◇ Test "]
+            var found: Substring?
+            for marker in gluedMarkers {
+                if let range = rawLine.range(of: marker) {
+                    let testStart = rawLine.index(range.lowerBound, offsetBy: 2)
+                    found = rawLine[testStart...]
+                    break
+                }
+            }
+            guard let matched = found else { return nil }
+            candidate = matched
+        }
+        guard candidate.hasPrefix("Test "),
+              !candidate.hasPrefix("Test Suite "),
+              !candidate.hasPrefix("Test Case "),
+              !candidate.hasPrefix("Test case "),
+              !candidate.hasPrefix("Test run with "),
+              !candidate.hasPrefix("Test run started") else {
+            return nil
+        }
+        return trimHorizontalWhitespace(candidate)
+    }
+
+    private static func stripParameterizedTestCasesPrefix(_ status: Substring) -> Substring {
+        guard status.hasPrefix("with ") else { return status }
+        let afterWith = status.dropFirst("with ".count)
+        let digitsEnd = afterWith.prefix(while: { $0.isASCII && $0.isNumber }).endIndex
+        guard digitsEnd > afterWith.startIndex else { return status }
+        let rest = afterWith[digitsEnd...]
+        if rest.hasPrefix(" test cases ") {
+            return rest.dropFirst(" test cases ".count)
+        }
+        if rest.hasPrefix(" test case ") {
+            return rest.dropFirst(" test case ".count)
+        }
+        return status
+    }
+
+    private static func isCompleteAfterClause(_ rest: Substring) -> Bool {
+        guard !rest.contains("\"") else { return false }
+        guard let spaceIdx = rest.firstIndex(of: " ") else { return false }
+        let duration = rest[..<spaceIdx]
+        guard !duration.isEmpty,
+              duration.allSatisfy({ ch in
+                  (ch.isASCII && ch.isNumber) || ch == "." || ch == "<" || ch == "e" || ch == "E" || ch == "+" || ch == "-"
+              }) else {
+            return false
+        }
+        let afterDuration = rest[rest.index(after: spaceIdx)...]
+        let tail: Substring
+        if afterDuration.hasPrefix("seconds") {
+            tail = afterDuration.dropFirst("seconds".count)
+        } else if afterDuration.hasPrefix("second") {
+            tail = afterDuration.dropFirst("second".count)
+        } else {
+            return false
+        }
+        return tail.isEmpty || tail == "." || tail.hasPrefix(" with ")
+    }
+
     /// Classifies the event verb immediately following a Swift Testing test name:
     /// `0` = passed/started/issue (ignore), `1` = failed, `2` = skipped/cancelled, `-1` = unrecognized.
-    private static func classifySwiftTestingStatus(_ status: Substring) -> Int {
+    private static func classifySwiftTestingStatus(_ rawStatus: Substring) -> Int {
+        let status = stripParameterizedTestCasesPrefix(rawStatus)
         if status == "skipped" || status == "skipped." || status.hasPrefix("skipped:") {
             return 2
         }
-        if status.hasPrefix("was cancelled after ") || status.hasPrefix("was canceled after ") {
-            return 2
+        if status.hasPrefix("was cancelled after ") {
+            return isCompleteAfterClause(status.dropFirst("was cancelled after ".count)) ? 2 : -1
+        }
+        if status.hasPrefix("was canceled after ") {
+            return isCompleteAfterClause(status.dropFirst("was canceled after ".count)) ? 2 : -1
         }
         if status.hasPrefix("failed after ") {
-            return 1
+            return isCompleteAfterClause(status.dropFirst("failed after ".count)) ? 1 : -1
         }
-        if status.hasPrefix("passed after ")
-            || status == "started."
+        if status.hasPrefix("passed after ") {
+            return isCompleteAfterClause(status.dropFirst("passed after ".count)) ? 0 : -1
+        }
+        if status == "started."
             || status == "started"
             || status.hasPrefix("recorded an issue")
             || status.hasPrefix("recorded a known issue") {
@@ -193,70 +463,72 @@ public enum FactoryRegisteredTestRunnerPolicy {
         return -1
     }
 
+    private static func scanQuotedStatus(in text: Substring, startingAt start: Substring.Index) -> Int {
+        var idx = start
+        var lastVerdict = -1
+        while idx < text.endIndex {
+            if text[idx] == "\"" {
+                let next = text.index(after: idx)
+                if next < text.endIndex && text[next] == " " {
+                    let status = text[text.index(after: next)...]
+                    let verdict = classifySwiftTestingStatus(status)
+                    if verdict != -1 {
+                        lastVerdict = verdict
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return lastVerdict
+    }
+
     private static func classifySwiftTestingBlock(_ block: Substring) -> (failed: Int, skipped: Int) {
         var failed = 0
         var skipped = 0
-        for rawLine in block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
-            var line = rawLine.drop(while: { $0 == " " || $0 == "\t" })
-            if let first = line.unicodeScalars.first,
-               !first.isASCII || (!CharacterSet.alphanumerics.contains(first) && first != "\"") {
-                if let prefixEnd = line.firstIndex(where: { $0 == " " || $0 == "\t" }) {
-                    let prefix = line[..<prefixEnd]
-                    let scalars = prefix.unicodeScalars
-                    if scalars.count <= 8 && scalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) && $0 != "\"" }) {
-                        line = line[prefixEnd...].drop(while: { $0 == " " || $0 == "\t" })
-                    }
-                }
-            }
-            guard line.hasPrefix("Test "),
-                  !line.hasPrefix("Test Suite "),
-                  !line.hasPrefix("Test Case "),
-                  !line.hasPrefix("Test run with "),
-                  !line.hasPrefix("Test run started") else {
-                continue
-            }
-            var end = line.endIndex
-            while end > line.startIndex {
-                let prev = line.index(before: end)
-                let ch = line[prev]
-                if ch == " " || ch == "\t" || ch == "\r" {
-                    end = prev
-                } else {
-                    break
-                }
-            }
-            let trimmed = line[..<end]
+        let lines = block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
+        var i = 0
+        while i < lines.count {
+            defer { i += 1 }
+            guard let trimmed = extractTestEventLine(from: lines[i]) else { continue }
             let afterTest = trimmed.dropFirst("Test ".count)
             guard let firstChar = afterTest.first else { continue }
+            let verdict: Int
             if firstChar != "\"" {
                 guard let firstSpace = afterTest.firstIndex(of: " ") else { continue }
                 let status = afterTest[afterTest.index(after: firstSpace)...]
-                let verdict = classifySwiftTestingStatus(status)
-                if verdict == 1 {
-                    failed += 1
-                } else if verdict == 2 {
-                    skipped += 1
-                }
+                verdict = classifySwiftTestingStatus(status)
             } else {
-                var idx = afterTest.index(after: afterTest.startIndex)
-                while idx < afterTest.endIndex {
-                    if afterTest[idx] == "\"" {
-                        let next = afterTest.index(after: idx)
-                        if next < afterTest.endIndex && afterTest[next] == " " {
-                            let status = afterTest[afterTest.index(after: next)...]
-                            let verdict = classifySwiftTestingStatus(status)
-                            if verdict != -1 {
-                                if verdict == 1 {
-                                    failed += 1
-                                } else if verdict == 2 {
-                                    skipped += 1
-                                }
-                                break
-                            }
+                let inlineVerdict = scanQuotedStatus(in: afterTest, startingAt: afterTest.index(after: afterTest.startIndex))
+                if inlineVerdict != -1 {
+                    verdict = inlineVerdict
+                } else {
+                    var matchedVerdict = -1
+                    var totalBytes = afterTest.utf8.count
+                    var j = i + 1
+                    while j < lines.count && (j - i) <= 64 && totalBytes <= 64 * 1024 {
+                        let contLine = trimHorizontalWhitespace(lines[j])
+                        if extractTestEventLine(from: contLine) != nil || isSuiteOrRunMarker(contLine) {
+                            break
                         }
+                        totalBytes += contLine.utf8.count
+                        if totalBytes > 64 * 1024 {
+                            break
+                        }
+                        let contVerdict = scanQuotedStatus(in: contLine, startingAt: contLine.startIndex)
+                        if contVerdict != -1 {
+                            matchedVerdict = contVerdict
+                            i = j
+                            break
+                        }
+                        j += 1
                     }
-                    idx = afterTest.index(after: idx)
+                    verdict = matchedVerdict
                 }
+            }
+            if verdict == 1 {
+                failed += 1
+            } else if verdict == 2 {
+                skipped += 1
             }
         }
         return (failed: failed, skipped: skipped)
@@ -265,18 +537,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
     private static func countXCTestFailedCases(in block: Substring) -> Int {
         var failedCases = 0
         for rawLine in block.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
-            var line = rawLine.drop(while: { $0 == " " || $0 == "\t" })
-            var end = line.endIndex
-            while end > line.startIndex {
-                let prev = line.index(before: end)
-                let ch = line[prev]
-                if ch == " " || ch == "\t" || ch == "\r" {
-                    end = prev
-                } else {
-                    break
-                }
-            }
-            line = line[..<end]
+            let line = trimHorizontalWhitespace(rawLine)
             if line.hasPrefix("Test Case '"),
                line.contains("' failed ("),
                (line.hasSuffix("seconds).") || line.hasSuffix("seconds)") || line.hasSuffix("second).") || line.hasSuffix("second)")) {
@@ -291,17 +552,13 @@ public enum FactoryRegisteredTestRunnerPolicy {
     public static func parseCounts(runnerId: EngineHelperFactoryRunnerId, output: String) -> (run: Int, passed: Int)? {
         switch runnerId {
         case .nodeTest:
-            guard let total = firstInt(pattern: #"(?m)^(?:ℹ|#)\s*tests\s+(\d+)\b"#, in: output),
-                  let passed = firstInt(pattern: #"(?m)^(?:ℹ|#)\s*pass\s+(\d+)\b"#, in: output) else {
-                return nil
-            }
-            return (run: total, passed: passed)
+            return parseNodeTestCounts(output: output)
         case .swiftTest:
-            let cleaned = output.replacingOccurrences(of: "\u{001B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+            let cleaned = stripANSI(output)
             let fullRange = NSRange(cleaned.startIndex..., in: cleaned)
 
             var startedTopLevelCount = 0
-            let startedXCTestPattern = #"(?m)^[ \t]*Test Suite '(?:All|Selected) tests' started\b"#
+            let startedXCTestPattern = #"(?m)Test Suite '(?:All|Selected) tests' started\b"#
             if let startedRegex = try? NSRegularExpression(pattern: startedXCTestPattern) {
                 startedTopLevelCount = startedRegex.numberOfMatches(in: cleaned, range: fullRange)
             }
@@ -385,7 +642,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 }
             }
 
-            let startedSwiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]{1,8}[ \t]+)?Test run started\.?[ \t]*$"#
+            let startedSwiftTestingPattern = #"(?m)Test run started\.?[ \t\r]*$"#
             let startedSwiftTestingCount: Int
             if let startedSTRegex = try? NSRegularExpression(pattern: startedSwiftTestingPattern) {
                 startedSwiftTestingCount = startedSTRegex.numberOfMatches(in: cleaned, range: fullRange)
@@ -393,7 +650,15 @@ public enum FactoryRegisteredTestRunnerPolicy {
                 startedSwiftTestingCount = 0
             }
 
-            let candidateTestRunPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]{1,8}[ \t]+)?Test run with\b"#
+            let testingLibVersionPattern = #"(?m)^[ \t]*↳[ \t]+Testing Library Version:"#
+            let testingLibVersionCount: Int
+            if let versionRegex = try? NSRegularExpression(pattern: testingLibVersionPattern) {
+                testingLibVersionCount = versionRegex.numberOfMatches(in: cleaned, range: fullRange)
+            } else {
+                testingLibVersionCount = 0
+            }
+
+            let candidateTestRunPattern = #"(?m)Test run with\b"#
             let candidateTestRunCount: Int
             if let candidateRegex = try? NSRegularExpression(pattern: candidateTestRunPattern) {
                 candidateTestRunCount = candidateRegex.numberOfMatches(in: cleaned, range: fullRange)
@@ -408,7 +673,8 @@ public enum FactoryRegisteredTestRunnerPolicy {
             let swiftTestingPattern = #"(?m)^[ \t]*(?:[^\sA-Za-z0-9]{1,8}[ \t]+)?Test run with[ \t]+(\d+)[ \t]+tests?(?:[ \t]+in[ \t]+\d+[ \t]+suites?)?[ \t]+(passed|failed)[ \t]+after[ \t]+\S+[ \t]+seconds?(?:[ \t]+with[ \t]+(\d+)[ \t]+(?:known[ \t]+issues?|issues?|warnings?)(?:[ \t]*\([^)\r\n]*\))?)?\.?[ \t]*$"#
             if let summaryRegex = try? NSRegularExpression(pattern: swiftTestingPattern) {
                 let matches = summaryRegex.matches(in: cleaned, range: fullRange)
-                if candidateTestRunCount != matches.count || startedSwiftTestingCount > matches.count {
+                if candidateTestRunCount != matches.count
+                    || max(startedSwiftTestingCount, testingLibVersionCount) > matches.count {
                     return nil
                 }
                 var blockStart = cleaned.startIndex
@@ -452,7 +718,7 @@ public enum FactoryRegisteredTestRunnerPolicy {
                         stPassed = nextPassed
                     }
                 }
-            } else if candidateTestRunCount > 0 || startedSwiftTestingCount > 0 {
+            } else if candidateTestRunCount > 0 || max(startedSwiftTestingCount, testingLibVersionCount) > 0 {
                 return nil
             }
 
@@ -470,32 +736,13 @@ public enum FactoryRegisteredTestRunnerPolicy {
             }
             return (run: totalRun, passed: totalPassed)
         case .pytest:
-            guard let passed = parseOptionalInt(pattern: #"(\d+)\s+passed\b"#, in: output),
-                  let failed = parseOptionalInt(pattern: #"(\d+)\s+failed\b"#, in: output),
-                  let errors = parseOptionalInt(pattern: #"(\d+)\s+error"#, in: output) else {
-                return nil
-            }
-            guard let partial = checkedAdd(passed, failed),
-                  let total = checkedAdd(partial, errors) else {
-                return nil
-            }
-            guard total > 0 || output.contains("no tests ran") else { return nil }
-            return (run: total, passed: passed)
+            return parsePytestCounts(output: output)
         }
     }
 
     private static func intGroup(_ group: Int, in match: NSTextCheckingResult, text: String) -> Int? {
         guard group < match.numberOfRanges,
               let range = Range(match.range(at: group), in: text) else {
-            return nil
-        }
-        return Int(text[range])
-    }
-
-    private static func firstInt(pattern: String, in text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else {
             return nil
         }
         return Int(text[range])

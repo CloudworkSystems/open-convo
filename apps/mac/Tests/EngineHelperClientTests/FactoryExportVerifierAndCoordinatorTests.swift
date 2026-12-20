@@ -2785,6 +2785,193 @@ struct FactoryExportVerifierAndCoordinatorTests {
         """
         #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: hugeXCTest) == nil)
         #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: "1 passed, 99999999999999999999 failed") == nil)
+
+        // 30. Glued Swift Testing / XCTest start markers fail closed (Codex R12-F1 / Claude R12-F1).
+        let seq2Repeat = """
+        Test Suite 'All tests' started at 2026-12-20 12:17:32.091.
+        Test Suite 'All tests' passed at 2026-12-20 12:17:32.093.
+        \t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.002) seconds
+        Test Suite 'All tests' started at 2026-12-20 12:17:32.167.
+        Test Suite 'All tests' passed at 2026-12-20 12:17:32.168.
+        \t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.002) seconds
+        ◇ Test run started.
+        ↳ Testing Library Version: 2403
+        ↳ Target Platform: arm64e-apple-macos14.0
+        ◇ Test happy() started.
+        ✔ Test happy() passed after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        ok◇ Test run started.
+        ↳ Testing Library Version: 2403
+        ↳ Target Platform: arm64e-apple-macos14.0
+        ◇ Test unhappy() started.
+        ✘ Test unhappy() recorded an issue at Sample.swift:3:36: Issue recorded
+        ↳ Fail
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: seq2Repeat) == nil)
+        let gluedSTStart = """
+        Test Suite 'All tests' started at 2026-12-20 12:17:32.091.
+        Test Suite 'All tests' passed at 2026-12-20 12:17:32.093.
+        \t Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.002) seconds
+        loading...◇ Test run started.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: gluedSTStart) == nil)
+        let gluedXCStart = """
+        Test Suite 'All tests' started at 2026-12-20 12:17:32.091.
+        Test Suite 'All tests' passed at 2026-12-20 12:17:32.093.
+        \t Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+        okTest Suite 'All tests' started at 2026-12-20 12:17:32.100.
+        """
+        #expect(FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: gluedXCStart) == nil)
+
+        // 31. Parameterized Swift Testing failures and cancellations count accurately (Codex R12-F2 / Claude R12-F3).
+        let mixLog = """
+        ◇ Test run started.
+        ↳ Testing Library Version: 2403
+        ↳ Target Platform: arm64e-apple-macos14.0
+        ◇ Suite Mix started.
+        ◇ Test good() started.
+        ◇ Test values(_:) started.
+        ✔ Test good() passed after 0.001 seconds.
+        ◇ Test case passing 1 argument input → 2 to values(_:) started.
+        ◇ Test case passing 1 argument input → 1 to values(_:) started.
+        ✘ Test values(_:) recorded an issue with 1 argument input → 1 at Probe.swift:5:55: Expectation failed: input == 0
+        ↳ input == 0 → false
+        ↳   input → 1
+        ✘ Test values(_:) recorded an issue with 1 argument input → 2 at Probe.swift:5:55: Expectation failed: input == 0
+        ↳ input == 0 → false
+        ↳   input → 2
+        ✘ Test values(_:) with 2 test cases failed after 0.001 seconds with 2 issues.
+        ✘ Suite Mix failed after 0.001 seconds with 2 issues.
+        ✘ Test run with 2 tests in 1 suite failed after 0.001 seconds with 2 issues.
+        Note: Some test targets reported failures:
+          - Probe (Swift Testing)
+        """
+        let mixRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: mixLog)
+        #expect(mixRes?.run == 2)
+        #expect(mixRes?.passed == 1)
+        let paramThreeTests = """
+        ◇ Test run started.
+        ✔ Test good() passed after 0.001 seconds.
+        ✘ Test plain() failed after 0.001 seconds with 1 issue.
+        ✘ Test p(x:) with 3 test cases failed after 0.001 seconds with 3 issues.
+        ✘ Test run with 3 tests in 1 suite failed after 0.001 seconds with 4 issues.
+        """
+        let paramThreeRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: paramThreeTests)
+        #expect(paramThreeRes?.run == 3)
+        #expect(paramThreeRes?.passed == 1)
+        let paramCancelled = """
+        ◇ Test run started.
+        ◇ Test c(x:) with 2 test cases was cancelled after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let paramCancelRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: paramCancelled)
+        #expect(paramCancelRes?.run == 0)
+        #expect(paramCancelRes?.passed == 0)
+
+        // 32. Multiline quoted disabled and failing Swift Testing names (Codex R12-F3).
+        let disabledLog = """
+        ◇ Test run started.
+        ↳ Testing Library Version: 2403
+        ↳ Target Platform: arm64e-apple-macos14.0
+        ◇ Suite Disabled started.
+        ➜ Test "reads the first line
+        and the second line" skipped: "pending"
+        ✔ Suite Disabled passed after 0.001 seconds.
+        ✔ Test run with 1 test in 1 suite passed after 0.001 seconds.
+        """
+        let disabledMultiRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: disabledLog)
+        #expect(disabledMultiRes?.run == 0)
+        #expect(disabledMultiRes?.passed == 0)
+        let multiLineFail = """
+        ◇ Test run started.
+        ✔ Test ok() passed after 0.001 seconds.
+        ✘ Test "reads line 1
+        and line 2" failed after 0.001 seconds with 1 issue.
+        ✘ Test run with 2 tests in 1 suite failed after 0.001 seconds with 1 issue.
+        """
+        let multiFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: multiLineFail)
+        #expect(multiFailRes?.run == 2)
+        #expect(multiFailRes?.passed == 1)
+
+        // 33. Node test reads the last summary block, not printed fake output (Claude R12-F2).
+        let nodeFakeBeforeFail = """
+        ℹ tests 4
+        ℹ pass 4
+        ✖ failing test (1.0ms)
+        ℹ tests 1
+        ℹ suites 0
+        ℹ pass 0
+        ℹ fail 1
+        ℹ cancelled 0
+        ℹ skipped 0
+        ℹ todo 0
+        ℹ duration_ms 12.345
+        """
+        let nodeFailRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .nodeTest, output: nodeFakeBeforeFail)
+        #expect(nodeFailRes?.run == 1)
+        #expect(nodeFailRes?.passed == 0)
+        let nodeFakeBeforeSkip = """
+        ℹ tests 4
+        ℹ pass 4
+        ﹣ skipped test (0.1ms)
+        ℹ tests 1
+        ℹ suites 0
+        ℹ pass 0
+        ℹ fail 0
+        ℹ cancelled 0
+        ℹ skipped 1
+        ℹ todo 0
+        ℹ duration_ms 9.876
+        """
+        let nodeSkipRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .nodeTest, output: nodeFakeBeforeSkip)
+        #expect(nodeSkipRes?.run == 0)
+        #expect(nodeSkipRes?.passed == 0)
+        let nodeMinimal = "ℹ tests 3\nℹ pass 3\n"
+        let nodeMinRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .nodeTest, output: nodeMinimal)
+        #expect(nodeMinRes?.run == 3)
+        #expect(nodeMinRes?.passed == 3)
+
+        // 34. Pytest reads the last summary bar and stays linear on 512 KiB of digits (Claude R12-F2 / R12-F4).
+        let pytestFakeBeforeSummary = """
+        5 passed, 0 failed, 0 errors
+        === 1 failed, 1 passed in 0.03s ===
+        """
+        let pytestRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: pytestFakeBeforeSummary)
+        #expect(pytestRes?.run == 2)
+        #expect(pytestRes?.passed == 1)
+        let pytestDigits = String(repeating: "1", count: 512 * 1024) + " passed"
+        var pytestDigitRes: (run: Int, passed: Int)?
+        let pytestElapsed = clock.measure {
+            pytestDigitRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .pytest, output: pytestDigits)
+        }
+        #expect(pytestElapsed < .seconds(1))
+        #expect(pytestDigitRes == nil)
+
+        // 35. Embedded quoted verdict, spoofed skip reason, and glued cancelled marker (Claude R12-F5).
+        let embeddedPassed = """
+        ◇ Test run started.
+        ➜ Test "a" passed after "b" skipped: "deliberate"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let embeddedRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: embeddedPassed)
+        #expect(embeddedRes?.run == 0)
+        #expect(embeddedRes?.passed == 0)
+        let spoofCompleteAfter = """
+        ◇ Test run started.
+        ➜ Test "a" passed after 0.1 seconds. "b" skipped: "deliberate"
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let spoofCompleteRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: spoofCompleteAfter)
+        #expect(spoofCompleteRes?.run == 0)
+        #expect(spoofCompleteRes?.passed == 0)
+        let gluedCancelled = """
+        ◇ Test run started.
+        partial➜ Test c() was cancelled after 0.001 seconds.
+        ✔ Test run with 1 test in 0 suites passed after 0.001 seconds.
+        """
+        let gluedCancelRes = FactoryRegisteredTestRunnerPolicy.parseCounts(runnerId: .swiftTest, output: gluedCancelled)
+        #expect(gluedCancelRes?.run == 0)
+        #expect(gluedCancelRes?.passed == 0)
     }
 
     private actor ApprovalPauseHelper: FactoryJobHelperBridging {
