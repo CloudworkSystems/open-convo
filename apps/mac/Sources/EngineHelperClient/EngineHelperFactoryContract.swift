@@ -83,12 +83,33 @@ public enum EngineHelperContractV5 {
     /// Exact SHA-256 hex digest format.
     public static let digestRegex = try! NSRegularExpression(pattern: #"\A[0-9a-f]{64}\z"#)
 
+    /// Factory operations that copy, scan, hash, or recursively remove staging or export
+    /// directories and therefore use the bounded 60-second filesystem deadline.
+    public static let filesystemFactoryOperations: Set<String> = [
+        "factory.get",
+        "factory.start",
+        "factory.next",
+        "factory.phase.claim",
+        "factory.phase.record",
+        "factory.stop",
+        "factory.reconcile",
+        "factory.approval.reissue",
+        "factory.export.decide",
+        "factory.export.begin",
+        "factory.export.finish",
+        "factory.discard",
+    ]
+
     /// Returns the bounded deadline for `operation`: 60s for the five filesystem-scanning
-    /// snapshot ops, and 5s for all standard, `rooms.*`, and `factory.*` operations.
+    /// snapshot ops and the 12 filesystem-touching `factory.*` ops, and 5s for `factory.list`,
+    /// `factory.prepare`, and all other standard and `rooms.*` operations.
     public static func timeout(for operation: String,
                                fast: Duration = defaultTimeout,
                                filesystem: Duration = filesystemTimeout) -> Duration {
-        EngineHelperContractV4.timeout(for: operation, fast: fast, filesystem: filesystem)
+        if filesystemFactoryOperations.contains(operation) {
+            return filesystem
+        }
+        return EngineHelperContractV4.timeout(for: operation, fast: fast, filesystem: filesystem)
     }
 }
 
@@ -307,6 +328,26 @@ public enum EngineHelperRefusalReasonV5: String, Equatable, Sendable, Decodable,
             }
             return "The engine could not complete that request."
         }
+    }
+
+    public func plainWords(forOperation operation: String?) -> String {
+        guard let op = operation, !op.hasPrefix("factory.") else {
+            return plainWords
+        }
+        if self == .buildDeferredSlice6 {
+            return "Building from a room is not turned on here. Nothing was started."
+        }
+        if EngineHelperRefusalReasonV4(rawValue: rawValue) != nil {
+            return EngineHelperRefusalReasonV4.plainWords(for: rawValue, operation: op)
+        }
+        return plainWords
+    }
+
+    public static func plainWords(for rawReason: String, operation: String? = nil) -> String {
+        if let known = EngineHelperRefusalReasonV5(rawValue: rawReason) {
+            return known.plainWords(forOperation: operation)
+        }
+        return EngineHelperError.refused(rawReason).plainWords
     }
 }
 
@@ -684,10 +725,16 @@ public struct EngineHelperFactoryExportAttemptSummary: Equatable, Sendable, Deco
     public let isOpen: Bool
 }
 
+public enum EngineHelperFactoryChargeableRoute: String, Equatable, Sendable, Decodable, CaseIterable {
+    case metered
+    case subscription
+    case none
+}
+
 public struct EngineHelperFactorySpendDescriptor: Equatable, Sendable, Decodable {
     public let providerId: String
-    public let chargeableRoute: String?
-    public let callCeiling: Int?
+    public let chargeableRoute: EngineHelperFactoryChargeableRoute
+    public let callCeiling: Int
 }
 
 public struct EngineHelperFactoryTestPlan: Equatable, Sendable, Decodable {
@@ -705,7 +752,7 @@ public struct EngineHelperFactoryFencePlan: Equatable, Sendable, Decodable {
     public let workDir: String?
     public let readOnly: [String]
     public let needsScratchDir: Bool
-    public let network: String
+    public let network: EngineHelperFenceNetworkMode
     public let denySubprocessExec: Bool
     public let requiresProviderHostApproval: Bool
     public let requiresMeteredSpendConfirmation: Bool
@@ -1160,14 +1207,11 @@ public enum EngineHelperV5Error: Error, Equatable, Sendable {
 
     public var plainWords: String {
         switch self {
-        case .refused(let reason, _, let details):
+        case .refused(let reason, let operation, let details):
             if let message = details?.message, !message.isEmpty {
                 return message
             }
-            if let known = EngineHelperRefusalReasonV5(rawValue: reason) {
-                return known.plainWords
-            }
-            return EngineHelperError.refused(reason).plainWords
+            return EngineHelperRefusalReasonV5.plainWords(for: reason, operation: operation)
         case .helper(let error):
             return error.plainWords
         case .undoConflict(let details):

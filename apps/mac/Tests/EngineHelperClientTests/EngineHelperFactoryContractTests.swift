@@ -824,11 +824,12 @@ struct EngineHelperFactoryContractTests {
         #expect(recorded.count == 23)
         for item in recorded {
             #expect(item.request["v"] as? Int == 5)
-            let op = item.request["operation"] as? String
-            if op == "fence.snapshots.create" {
-                #expect(item.timeout == EngineHelperContractV5.filesystemTimeout)
+            let op = item.request["operation"] as? String ?? ""
+            if EngineHelperContractV5.filesystemFactoryOperations.contains(op)
+                || EngineHelperContractV3.filesystemSnapshotOperations.contains(op) {
+                #expect(item.timeout == EngineHelperContractV5.filesystemTimeout, "expected 60s timeout for \(op)")
             } else {
-                #expect(item.timeout == EngineHelperContractV5.defaultTimeout)
+                #expect(item.timeout == EngineHelperContractV5.defaultTimeout, "expected 5s timeout for \(op)")
             }
         }
         let claimWithWorkers = recorded[12].request["payload"] as? [String: Any]
@@ -836,6 +837,64 @@ struct EngineHelperFactoryContractTests {
         let exportFilesPayload = recorded[7].request["payload"] as? [String: Any]
         #expect(exportFilesPayload?["include"] as? String == "export-files")
         #expect(exportFilesPayload?["surface"] as? String == "native")
+    }
+
+    @Test("Contract v5 applies 60s filesystem timeouts, operation-scoped refusal wording, and strict spend/network decoding")
+    func timeoutsOperationScopedRefusalsAndStrictSafetyFields() throws {
+        // F1: All 12 filesystem-touching factory.* ops and 5 snapshot ops get 60s; lightweight ops get 5s.
+        #expect(EngineHelperContractV5.filesystemFactoryOperations.count == 12)
+        for op in EngineHelperContractV5.filesystemFactoryOperations.union(EngineHelperContractV3.filesystemSnapshotOperations) {
+            #expect(EngineHelperContractV5.timeout(for: op) == EngineHelperContractV5.filesystemTimeout, "expected 60s for \(op)")
+        }
+        for op in ["factory.list", "factory.prepare", "hello", "rooms.say", "rooms.get", "bye"] {
+            #expect(EngineHelperContractV5.timeout(for: op) == EngineHelperContractV5.defaultTimeout, "expected 5s for \(op)")
+        }
+
+        // F2: Refusal wording tracks the refused operation instead of blaming builds for room/memory/decision calls.
+        let roomConflict = EngineHelperV5Error.refused(reason: "revision-conflict", operation: "rooms.say", details: nil)
+        #expect(roomConflict.plainWords == EngineHelperRefusalReasonV4.plainWords(for: "revision-conflict", operation: "rooms.say"))
+        #expect(roomConflict.plainWords.lowercased().contains("room"))
+        let roomTransition = EngineHelperV5Error.refused(reason: "invalid-transition", operation: "rooms.delivery.record", details: nil)
+        #expect(roomTransition.plainWords == EngineHelperRefusalReasonV4.invalidTransition.plainWords)
+        #expect(roomTransition.plainWords.lowercased().contains("room"))
+        let memoryConflict = EngineHelperV5Error.refused(reason: "revision-conflict", operation: "memory.set", details: nil)
+        #expect(memoryConflict.plainWords == EngineHelperRefusalReasonV4.plainWords(for: "revision-conflict", operation: "memory.set"))
+        #expect(memoryConflict.plainWords.lowercased().contains("memory"))
+        let decisionRule = EngineHelperV5Error.refused(reason: "rule-refused", operation: "decisions.decide", details: nil)
+        #expect(decisionRule.plainWords == EngineHelperRefusalReasonV3.ruleRefused.plainWords)
+        let deferredRoom = EngineHelperV5Error.refused(reason: "build-deferred-slice-6", operation: "rooms.say", details: nil)
+        #expect(!deferredRoom.plainWords.contains("Slice 6"))
+        #expect(deferredRoom.plainWords == "Building from a room is not turned on here. Nothing was started.")
+        let factoryConflict = EngineHelperV5Error.refused(reason: "revision-conflict", operation: "factory.prepare", details: nil)
+        #expect(factoryConflict.plainWords == EngineHelperRefusalReasonV5.revisionConflict.plainWords)
+        let factoryTransition = EngineHelperV5Error.refused(reason: "invalid-transition", operation: "factory.start", details: nil)
+        #expect(factoryTransition.plainWords == EngineHelperRefusalReasonV5.invalidTransition.plainWords)
+
+        // F3: Spend descriptor requires chargeableRoute (fixed enum) and callCeiling; FencePlan network uses fixed enum.
+        let decoder = JSONDecoder()
+        for route in ["metered", "subscription", "none"] {
+            let validSpend = Data(#"{"providerId":"claude","chargeableRoute":"\#(route)","callCeiling":1}"#.utf8)
+            let decoded = try decoder.decode(EngineHelperFactorySpendDescriptor.self, from: validSpend)
+            #expect(decoded.chargeableRoute.rawValue == route)
+            #expect(decoded.callCeiling == 1)
+        }
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(EngineHelperFactorySpendDescriptor.self, from: Data(#"{"providerId":"claude","callCeiling":1}"#.utf8))
+        }
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(EngineHelperFactorySpendDescriptor.self, from: Data(#"{"providerId":"claude","chargeableRoute":"free","callCeiling":1}"#.utf8))
+        }
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(EngineHelperFactorySpendDescriptor.self, from: Data(#"{"providerId":"claude","chargeableRoute":"metered"}"#.utf8))
+        }
+        let noneFence = Data(#"{"snapshotId":"fc-0","worker":"registered-test-runner","tool":"none","writable":true,"workDir":null,"readOnly":[],"needsScratchDir":true,"network":"none","denySubprocessExec":false,"requiresProviderHostApproval":false,"requiresMeteredSpendConfirmation":false}"#.utf8)
+        let proxyFence = Data(#"{"snapshotId":"fc-1","worker":"agent","tool":"claude","writable":true,"workDir":"/tmp/s","readOnly":[],"needsScratchDir":false,"network":"proxy","denySubprocessExec":false,"requiresProviderHostApproval":true,"requiresMeteredSpendConfirmation":false}"#.utf8)
+        let badFence = Data(#"{"snapshotId":"fc-2","worker":"agent","tool":"claude","writable":true,"workDir":"/tmp/s","readOnly":[],"needsScratchDir":false,"network":"unrestricted","denySubprocessExec":false,"requiresProviderHostApproval":true,"requiresMeteredSpendConfirmation":false}"#.utf8)
+        #expect(try decoder.decode(EngineHelperFactoryFencePlan.self, from: noneFence).network == .none)
+        #expect(try decoder.decode(EngineHelperFactoryFencePlan.self, from: proxyFence).network == .proxy)
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(EngineHelperFactoryFencePlan.self, from: badFence)
+        }
     }
 
     @Test("EngineHelperFactorySettings enforces fail-closed isolation and non-overlap guards")
