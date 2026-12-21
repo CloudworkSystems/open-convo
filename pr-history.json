@@ -1,7 +1,7 @@
 {
  "schemaVersion": 1,
  "repository": "CloudworkSystems/open-convo",
- "takenAt": "2026-12-20T10:19:33.608Z",
+ "takenAt": "2026-12-21T10:19:59.281Z",
  "pulls": [
   {
    "number": 1,
@@ -11181,14 +11181,14 @@
    "createdAt": "2026-12-20T07:11:54Z",
    "endedAt": "",
    "daysOpen": "",
-   "commits": 9,
+   "commits": 15,
    "filesChanged": 23,
-   "additions": 8338,
+   "additions": 9091,
    "deletions": 195,
    "areas": "apps/mac",
    "labels": "agent: antigravity",
    "codexRounds": 1,
-   "codexLatest": "open findings",
+   "codexLatest": "clean",
    "codexP0": 0,
    "codexP1": 2,
    "codexP2": 0,
@@ -11199,8 +11199,8 @@
    "outsideCommit": "",
    "outsideOnHead": "",
    "ownerApproved": "",
-   "headHash": "c60f6890df775e619a679710cc6c7c4560021e5d",
-   "updatedAt": "2026-12-20T07:15:17Z",
+   "headHash": "6b2aa602ecb5a6474548ad7d978460702601b749",
+   "updatedAt": "2026-12-20T19:07:17Z",
    "link": "https://github.com/CloudworkSystems/open-convo/pull/388"
   }
  ]
