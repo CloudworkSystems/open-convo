@@ -7,6 +7,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { runOnce, status } from '../../src/gate.mjs';
 import { runCommand } from '../../src/git.mjs';
 import { startFakeGitHub } from './fake-github.mjs';
@@ -14,6 +15,18 @@ import { startFakeGitHub } from './fake-github.mjs';
 // A Monday at 10 AM in New York: outside quiet hours.
 export const DAYTIME = Date.parse('2026-11-16T15:00:00Z');
 export const MINUTE = 60 * 1000;
+
+/** A local terminal with an invented owner response. */
+export function terminal(answer, onQuestion = () => {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  output.once('data', (question) => {
+    onQuestion(question.toString());
+    input.end(answer === null ? '' : `${answer}\n`);
+  });
+  return { input, output };
+}
 
 const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
 export function git(cwd, ...args) {
@@ -80,8 +93,25 @@ export async function makeWorld(t, { startMs = DAYTIME } = {}) {
     commands,
     privateKey,
     thread: 'test thread 7',
-    /** Runs the gate once against the fake GitHub. */
-    run: (extra = {}) => runOnce({ home, shared, seam, now, apiBase: fake.apiBase, gitUrl: fake.gitUrl, run, ...extra }),
+    /** Exactly one invocation. The clock never advances on its own. */
+    tick: (extra = {}) => runOnce({ home, shared, seam, now, apiBase: fake.apiBase, gitUrl: fake.gitUrl, run, ...extra }),
+    /** Process a batch with real gate restarts. Advance only the simulated
+     * minute between sends, never a pause, branch hold or other failure. */
+    async run(extra = {}) {
+      const lines = [];
+      let handled = 0;
+      for (let turn = 0; turn < 100; turn += 1) {
+        const step = await world.tick(extra);
+        lines.push(...step.lines);
+        handled += step.handled;
+        const next = world.status().results.find((row) => row.reason === 'spacing' && Date.parse(row.until) > now());
+        if (!next) return { lines, handled };
+        const due = Date.parse(next.until);
+        if (due - now() > MINUTE) throw new Error('Unexpected delay between test writes');
+        clock.ms = due;
+      }
+      throw new Error('Paced batch did not finish');
+    },
     status: () => status({ home, shared, now }),
     /** Makes a commit on `branch` (started from `from`) in the agent's repository. */
     commit(branch, files = { 'notes.txt': `notes for ${branch}\n` }, { from = 'main' } = {}) {

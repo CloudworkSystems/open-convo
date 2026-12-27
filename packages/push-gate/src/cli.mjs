@@ -16,6 +16,7 @@ import { API_BASE, GIT_URL } from './constants.mjs';
 import { KeyUnavailable, NoConnection, RateLimited, SignInFailed, WrongReach, scrub } from './errors.mjs';
 import { NOTHING_WAITING, allow, runOnce, status } from './gate.mjs';
 import { signInHelperSettings } from './git.mjs';
+import { GateRecordError } from './store.mjs';
 
 const USAGE = `Usage:
   push-gate token [--permissions name:level,...] -- <command> [arguments]
@@ -88,18 +89,33 @@ function runWithToken(command, args, token, { env, gitUrl, spawnImpl }) {
  *   how the app's key is read; loaded only by the commands that need it
  * @returns {Promise<number>} the exit code
  */
-export async function main(argv, { loadSeam, env = process.env, out = (line) => console.log(line), err = (line) => console.error(line), now = Date.now, apiBase = API_BASE, gitUrl = GIT_URL, fetchImpl = fetch, spawnImpl = spawn, run } = {}) {
+export async function main(argv, { loadSeam, env = process.env, out = (line) => console.log(line), err = (line) => console.error(line), now = Date.now, apiBase = API_BASE, gitUrl = GIT_URL, fetchImpl = fetch, spawnImpl = spawn, run, input, output } = {}) {
   const [command, ...rest] = argv;
 
   if (command === 'status') {
-    for (const line of status(folders(env)).lines) out(line);
-    return 0;
+    try {
+      const report = status({ ...folders(env), now });
+      for (const line of report.lines) out(line);
+      return report.problem ? 1 : 0;
+    } catch {
+      err('The gate could not read its local queue. Check the folders and try again.');
+      return 1;
+    }
   }
 
   if (command === 'allow') {
-    const answer = allow(folders(env), rest[0]);
-    (answer.ok ? out : err)(answer.line);
-    return answer.ok ? 0 : 1;
+    if (rest.length !== 1) {
+      err(USAGE);
+      return 2;
+    }
+    try {
+      const answer = await allow({ ...folders(env), now, input, output }, rest[0]);
+      (answer.ok ? out : err)(answer.line);
+      return answer.ok ? 0 : 1;
+    } catch {
+      err('Could not confirm and save this exception. Check the gate’s local files before trying again.');
+      return 1;
+    }
   }
 
   if (command === 'run-once') {
@@ -115,6 +131,14 @@ export async function main(argv, { loadSeam, env = process.env, out = (line) => 
     try {
       await runOnce({ ...folders(env), seam, restart: rest.includes('--restart'), say, now, apiBase, gitUrl, fetchImpl, ...(run ? { run } : {}) });
     } catch (error) {
+      if (error instanceof GateRecordError) {
+        err(error.message);
+        return 1;
+      }
+      if (['ENOSPC', 'EDQUOT', 'EIO', 'EACCES', 'EPERM', 'EROFS'].includes(error?.code)) {
+        err('The gate could not save its local files. Check disk space and folder permissions before trying again.');
+        return 1;
+      }
       // An unexpected error: one sentence, never a stack trace. The request it
       // happened on has a "failed" result (push-gate status shows it).
       err(`The push gate run stopped on an unexpected error (${scrub(error?.message ?? 'no reason given').slice(0, 200)}). Run push-gate status to see which request it was.`);

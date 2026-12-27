@@ -3,42 +3,47 @@
 The one paced door from the Studio to GitHub. Agents hand finished work to
 the gate as a request. The gate checks it, paces it, writes to GitHub as
 Cloudwork Agents with a token made for that one request, and writes back a
-plain result. The plan is the contract:
-[docs/plans/push-gate.md](../../docs/plans/push-gate.md).
+plain result. The [original plan](../../docs/plans/push-gate.md) describes
+the gate. The [pace limits](#pace-limits) below include the additional
+one-minute gap and the owner's confirmation for overnight requests.
 
 Node 22, no dependencies. Both this folder and `scripts/push-gate/` are in
 `.github/CODEOWNERS`: the limits live here, so every change needs the
 owner's approval.
 
-**Nothing runs by itself yet.** Until the key move (app switch, Build Order
-step 4), every run is a command the owner approves in the OPEN-CONVO
-session. The background job file in `scripts/push-gate/` is written but not
-installed. Setup is in [scripts/push-gate/SETUP.md](../../scripts/push-gate/SETUP.md).
+The [background job](../../scripts/push-gate/SETUP.md) requires separate
+installation. When installed, it checks the queue every minute and updates
+its own copy from the protected `main` branch daily. Testing a development
+branch leaves the installed gate unchanged.
 
 ## Commands
 
 Run from a fresh worktree of `main`:
 
 ```
-node packages/push-gate/bin/push-gate.mjs token -- <command>
+node packages/push-gate/bin/push-gate.mjs token --permissions contents:read -- <read-command>
 node packages/push-gate/bin/push-gate.mjs run-once
 node packages/push-gate/bin/push-gate.mjs status
 node packages/push-gate/bin/push-gate.mjs allow <request>
 ```
 
-- `token -- <command>` runs one command with a one-hour Cloudwork Agents
+- `token` runs one command with a one-hour Cloudwork Agents
   token and revokes the token when the command ends. `gh` finds it in its
   environment and `git` gets it through a sign-in helper that exists only
   for that command. It prints the hand-over line: "Cloudwork Agents token:
   App ID 5665711, installation 179798275, CloudworkSystems/open-convo,
-  expires <time>". Add `--permissions contents:write,pull_requests:write`
-  before `--` to ask for less than the default (contents, pull requests and
-  issues). Those three are the only names it takes.
+  expires <time>". For approved reads, specify the needed read permissions
+  explicitly. The defaults include write access. Route every approved
+  change through the queue so the gate can enforce its limits.
 - `run-once` handles every waiting request once. `run-once --restart` is the
   owner's restart after a stop (see "Pace limits"). `run-once --quiet`
   prints nothing when nothing is waiting (the background job uses it).
 - `status` lists each request's result. It needs no key and changes nothing.
-- `allow <request>` lets one request through quiet hours.
+- During quiet hours, the owner can run `allow <request>` in an interactive
+  terminal. Check the request, repository, submitting agent, destination
+  and expiry. Type `ALLOW` followed by a space and the exact request name
+  to confirm. Press Return alone to cancel. A pipe or a file cannot answer
+  the prompt. This command saves a decision locally. It sends nothing.
 
 Folders: `PUSH_GATE_HOME` (default `~/.push-gate`) holds the gate's own
 files and its git checkout. `PUSH_GATE_SHARED` (default `<home>/shared`)
@@ -111,11 +116,23 @@ and what to change, and is never retried as it is.
 
 ## Pace limits
 
-- One push per pull request every 10 minutes. A newer push request for a
-  branch replaces an older one still waiting.
-- Quiet hours, 11 PM to 6 AM New York time, following daylight saving:
-  requests wait until 6 AM unless the owner runs `allow`.
-- About 60 writes an hour for all agents together. Over that, requests wait.
+- The queue starts GitHub changes at least one minute apart across all
+  agents. A push, opening a pull request and adding a label each take a
+  separate turn. Comments, replies, edits, retries and the gate's own
+  notice also count. Failed attempts use their turn. The gate saves its
+  place, revokes the temporary token and waits for a later run. When the
+  next scheduled check comes less than a minute after the last attempt,
+  the following check can put the sends about two minutes apart.
+- Push attempts on one branch stay at least 10 minutes apart, including
+  retries. A newer push request for a branch replaces an older one still
+  waiting.
+- From 11 PM until 6 AM New York time, each send needs an exception for
+  that exact request. The gate checks again before each step. The exception
+  ends at 6 AM, including when the clocks change. Replacing the request,
+  reusing its name or waiting until another night requires a new decision.
+  Old empty files in `work/allowed/` no longer grant exceptions.
+- The limit is 60 changes in a rolling hour across all agents. An overnight
+  exception leaves every pacing check and stop in place.
 - A rate-limit answer from GitHub (429, or "secondary rate limit") stops
   every write for the wait GitHub names or an hour, whichever is longer.
   One note goes on issue #52 once writes resume. A 403 during a push that
@@ -129,11 +146,30 @@ and what to change, and is never retried as it is.
   time, kind, branch or pull request, result. It is kept 30 days and never
   holds a token or the text of a comment.
 
+### Checking an overnight exception
+
+The gate saves one private receipt per decision under
+`<home>/work/quiet-approvals/`. Every overnight attempt in
+`<home>/work/write-log.jsonl` includes the matching `quietApproval` record,
+even after the request leaves the queue. The receipt lists the request
+name, submitting agent, action, local account number, method, confirmation
+time and expiry. Its key identifies the approved content without storing
+the message. The account number cannot distinguish people or programs
+that share a login. The receipt stays out of shared results.
+
+Missing, unreadable or changed receipts leave the request waiting. If the
+gate cannot check its saved pauses or write times, it holds pending
+requests. `status` still lists the requests and explains which record to
+check. Repair the record before retrying. A restart cannot skip the check.
+The next active run removes receipts older than 30 days. The next write
+removes old log entries.
+
 ## Results
 
 Each request gets `results/<name>.json` with a `state` and one `sentence`:
 
-- `waiting`: why, and `until` when a time is known.
+- `waiting` gives the reason and `until` when a time is known. A request
+  waiting for the next one-minute slot also has `"reason": "spacing"`.
 - `done`: the commit, and the pull request's number and link.
 - `refused`: what is wrong and what to change.
 - `failed`: the gate stopped on an unexpected error while handling it. The
@@ -147,6 +183,9 @@ Each request gets `results/<name>.json` with a `state` and one `sentence`:
    through a read or a push (a reset, a hang-up, a 408) counts as this, not
    as a refusal. If git fails on the gate's own Mac instead (a full disk),
    requests wait with a sentence that says so, and no refusal is counted.
+   The gate publishes its startup lock only after the file is complete.
+   A partial lock from an older version gets one minute to finish before a
+   later run can replace it.
 2. **Interrupted:** each request moves from waiting to working to done or
    refused, saved to disk before each step. A request left in working is
    checked against GitHub first (is the branch already at that commit, does
@@ -174,6 +213,8 @@ Each request gets `results/<name>.json` with a `state` and one `sentence`:
 - `src/git.mjs`: the gate's own bare checkout, with hooks off and no git
   settings read from the user or the system.
 - `src/store.mjs`: the request, result, state and log files.
+- `src/quiet-approval.mjs` handles the terminal confirmation and checks
+  the saved receipt against the request before each overnight send.
 - `src/gate.mjs`, `src/cli.mjs`: the run and the command line.
 - The Mac-only part, reading the app's key through the 1Password service
   account, is `scripts/push-gate/mac-seam.mjs`. The package asks it for the

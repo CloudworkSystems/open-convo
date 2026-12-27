@@ -297,10 +297,10 @@ test("a token that can't be revoked is reported, not passed over", async (t) => 
   const { lines } = await world.run();
   assert.equal(world.result('stuck').state, 'done');
   assert.equal(world.fake.liveTokens().length, 1);
-  const said = /^A token could not be revoked and works until November 16(,| at) 11:00 AM EST\. The owner can end it now by suspending the app's installation\.$/;
+  const said = /^A token could not be revoked and works until November 16(,| at) 11:01 AM EST\. The owner can end it now by suspending the app's installation\.$/;
   assert.equal(lines.filter((line) => said.test(line)).length, 1);
   // It is in the request's own result, in one plain sentence.
-  assert.match(world.result('stuck').sentence, /^Done: the comment is on #52 \(.*\)\. A token could not be revoked and works until November 16(,| at) 11:00 AM EST\. The owner can end it now by suspending the app's installation\.$/);
+  assert.match(world.result('stuck').sentence, /^Done: the comment is on #52 \(.*\)\. A token could not be revoked and works until November 16(,| at) 11:01 AM EST\. The owner can end it now by suspending the app's installation\.$/);
   assert.deepEqual(world.log().at(-1), { time: new Date(world.now()).toISOString(), kind: 'revoke', target: 'token', result: 'failed' });
   assert.match(world.status().lines.at(-1), said);
   assert.equal(world.everythingWritten().includes(world.fake.liveTokens()[0]), false);
@@ -313,9 +313,8 @@ test("a token that can't be revoked is reported, not passed over", async (t) => 
 test("three tokens that can't be revoked within an hour stop every write until restart, as refusals do", async (t) => {
   const world = await makeWorld(t);
   for (const id of ['u-1', 'u-2', 'u-3', 'u-4']) world.commentRequest(id, { issue: 52 });
-  // Every revoke after the reach check's own fails.
-  let revokes = 0;
-  world.fake.failNext((method, path) => method === 'DELETE' && path === '/installation/token' && (revokes += 1) > 1, 500, { times: 9 });
+  // Fail only the request's token. Each new run also checks installation access.
+  world.fake.failNext((method, path) => method === 'DELETE' && path === '/installation/token' && [...world.fake.tokens.values()].at(-1).scoped, 500, { times: 9 });
 
   await world.run();
 
@@ -442,12 +441,17 @@ test('a write GitHub accepted before a crash counts toward the hourly cap on the
 
   // The 60th write was never answered, but it is counted: the 61st waits.
   world.commentRequest('b-61', { issue: 52 });
-  await world.run();
-  assert.equal(world.result('b-60').state, 'done');
+  await world.tick();
+  assert.equal(world.result('b-60').reason, 'spacing');
   assert.equal(world.result('b-61').state, 'waiting');
   assert.match(world.result('b-61').sentence, /^Waiting: the agents have made about 60 writes to GitHub in the last hour\./);
   assert.equal(world.fake.comments.length, 60);
   assert.equal(world.log().length, 60);
+  world.clock.ms += MINUTE;
+  await world.tick();
+  assert.equal(world.result('b-60').state, 'done');
+  assert.equal(world.result('b-61').state, 'done');
+  assert.equal(world.fake.comments.length, 61);
 });
 
 test("another run's lock keeps this run out, but not for more than 30 minutes", async (t) => {

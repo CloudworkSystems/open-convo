@@ -8,11 +8,13 @@
 
 import { AGENTS, API_BASE, APP_LOGIN, FULL_NAME, GIT_URL, HOUR, LIMITS, OWNER, REPORT_ISSUE } from './constants.mjs';
 import { createSession } from './app-token.mjs';
-import { checkRequest, checkText, REQUEST_ID } from './checks.mjs';
+import { checkRequest, checkText } from './checks.mjs';
 import { CapReached, CheckFailed, GitHubRefused, KeyUnavailable, LocalFailure, NoConnection, RateLimited, SignInFailed, WrongReach, scrub } from './errors.mjs';
 import { createGit, runCommand } from './git.mjs';
-import { capUntil, pushGapUntil, quietUntil, sayTime } from './pace.mjs';
-import { createStore } from './store.mjs';
+import { capUntil, pushGapUntil, quietUntil, sayTime, writeGapUntil } from './pace.mjs';
+import { quietApproval } from './quiet-approval.mjs';
+import { createStore, GateRecordError } from './store.mjs';
+export { allow } from './quiet-approval.mjs';
 
 const REPO_PATH = `/repos/${FULL_NAME}`;
 const REVIEW_LINE = /^Local review: .*\(recorded by the push gate\)\.$/m;
@@ -30,6 +32,31 @@ const localSentence = (error) => `Waiting: ${scrub(error.message)}. GitHub refus
 const failedSentence = (id, error) =>
   `Failed: the push gate stopped on an unexpected error while handling request "${id}" (${scrub(error?.message ?? 'no reason given').slice(0, 200)}). It looks at GitHub first and tries again on its next run, so tell the owner if this stays.`;
 const short = (sha) => sha.slice(0, 12);
+
+// A local record problem holds requests wherever they were left. Keep
+// completed outcomes, including those awaiting only final cleanup.
+function heldByRecord(store, error) {
+  const ids = new Set(store.listWaiting().map((entry) => entry.id));
+  for (const item of store.listWorking()) {
+    if (item.finished) ids.delete(item.id);
+    else ids.add(item.id);
+  }
+  return [...ids].map((id) => ({ id, state: 'waiting', sentence: `Waiting: ${error.message}` }));
+}
+
+// Wait for another run instead of sleeping while holding a credential.
+class PaceHold extends Error {
+  constructor(until, sentence, reason) {
+    super(sentence);
+    this.until = until;
+    this.reason = reason;
+  }
+}
+
+const quietSentence = (id, until) =>
+  `Waiting: quiet hours, 11 PM to 6 AM New York time. It goes at ${sayTime(until)}, or sooner if the owner confirms push-gate allow ${id}.`;
+const gapSentence = (until) => `Waiting: the gate spaces GitHub changes at least one minute apart. Next check at or after ${sayTime(until)}.`;
+const branchSentence = (branch, until) => `Waiting: branch ${branch} was pushed less than 10 minutes ago. It goes after ${sayTime(until)}.`;
 
 // Every page of a list from GitHub, up to 1,000 entries.
 async function listAll(session, path, token) {
@@ -86,12 +113,13 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
   };
 
   // Nothing waiting: do nothing and write nothing.
-  const before = store.loadState();
-  const noteDue = before.noteOwed && now() >= before.pausedUntil && !quietUntil(now());
-  const clearing = restart && before.stopped;
-  if (!store.listWaiting().length && !store.listWorking().length && !noteDue && !clearing) {
-    tell(NOTHING_WAITING);
-    return { handled: 0, lines };
+  if (!store.listWaiting().length && !store.listWorking().length) {
+    const before = store.loadState();
+    const noteDue = before.noteOwed && now() >= before.pausedUntil && !quietUntil(now());
+    if (!noteDue && !(restart && before.stopped)) {
+      tell(NOTHING_WAITING);
+      return { handled: 0, lines };
+    }
   }
 
   if (!store.lock(now())) {
@@ -100,12 +128,19 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
   }
   try {
     return await runLocked();
+  } catch (error) {
+    if (error instanceof GateRecordError && store.ownsLock()) {
+      for (const { id, ...result } of heldByRecord(store, error)) store.writeResult(id, result, now());
+    }
+    throw error;
   } finally {
     store.unlock();
   }
 
   async function runLocked() {
     const state = store.loadState();
+    // Verify pacing records before restarting or touching a queued request.
+    store.readLog();
     const session = createSession({
       seam,
       apiBase,
@@ -157,7 +192,7 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
       tell(`${id}: ${value.sentence}`);
     };
     const refuse = (id, why) => result(id, { state: 'refused', sentence: refusedSentence(id, why) });
-    const wait = (id, sentence, until) => result(id, { state: 'waiting', sentence, ...(until ? { until: new Date(until).toISOString() } : {}) });
+    const wait = (id, sentence, until, reason) => result(id, { state: 'waiting', sentence, ...(until ? { until: new Date(until).toISOString() } : {}), ...(reason ? { reason } : {}) });
 
     // One write to GitHub: counted, and logged whatever happens.
     // The line is written, and counted toward the hourly cap, before the
@@ -170,7 +205,13 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
     // led to it: a retry after a lost answer, or the gate's own note on #52.
     // So no write can be the 61st in an hour.
     async function write(kind, target, work, item, onLogged) {
-      const full = capUntil(store.recentWriteTimes(now()), now(), 1);
+      if (!store.ownsLock()) throw new LocalFailure('the gate lost its turn to another run');
+      const ms = now();
+      const quiet = quietUntil(ms);
+      const approval = quietApproval(store, item, ms, quiet);
+      if (quiet && !approval) throw new PaceHold(quiet, quietSentence(item?.id, quiet));
+      const times = store.recentWriteTimes(ms);
+      const full = capUntil(times, ms, 1);
       if (full) {
         // An interrupted write that wasn't on GitHub after all keeps its line
         // in the log, counted. The retry waits for room like any other write.
@@ -180,7 +221,9 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
         }
         throw new CapReached(full);
       }
-      const entry = store.logWrite({ kind, target, result: 'started' }, now());
+      const gap = writeGapUntil(times, ms);
+      if (gap) throw new PaceHold(gap, gapSentence(gap), 'spacing');
+      const entry = store.logWrite({ kind, target, result: 'started', quietApproval: approval ?? undefined }, ms);
       onLogged?.(entry);
       if (item) {
         item.lastWrite = entry;
@@ -246,7 +289,7 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
     // is written first, so a run that dies in between repeats the step
     // instead of losing the request.
     const valid = [];
-    for (const { entry, raw, unreadable } of read) {
+    for (const { entry, raw, unreadable, origin } of read) {
       // A run that died right after taking a request on leaves it in both
       // places. The working copy is the one that counts; the leftover file is
       // only removed, so the request is handled once. (A name can't be used
@@ -270,7 +313,7 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
         handled += 1;
         continue;
       }
-      valid.push({ entry, request: checked.request });
+      valid.push({ entry, origin, request: checked.request });
     }
     // A newer push request for a branch replaces an older one still waiting,
     // so fixes go up as one push. "Still waiting" includes a request the gate
@@ -380,7 +423,7 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
     }
 
     // ---- The one note on #52 once writes resume after a rate-limit stop.
-    if (state.noteOwed && !quietUntil(now())) {
+    if (state.noteOwed && !quietUntil(now()) && !writeGapUntil(store.recentWriteTimes(now()), now())) {
       const opening = `The push gate stopped every write ${sayTime(state.pausedAt)} because GitHub answered with a rate limit.`;
       const body = `${opening} Writes started again ${sayTime(now())}.\n\nPush gate, on the Studio`;
       const listPath = `${REPO_PATH}/issues/${REPORT_ISSUE}/comments`;
@@ -415,7 +458,7 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
         }
       } catch (error) {
         // With the hourly cap used up, the note stays owed for a later run.
-        if (!(error instanceof CapReached) && settle(error, null, items)) return { handled, lines };
+        if (!(error instanceof CapReached || error instanceof PaceHold) && settle(error, null, items)) return { handled, lines };
       }
     }
 
@@ -437,15 +480,17 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
       }
 
       // Pace limits.
-      const quiet = quietUntil(now());
-      if (quiet && !store.isAllowed(id)) {
-        wait(id, `Waiting: quiet hours, 11 PM to 6 AM New York time. It goes at ${sayTime(quiet)}, or sooner if the owner runs push-gate allow ${id}.`, quiet);
+      const ms = now();
+      const quiet = quietUntil(ms);
+      if (quiet && !quietApproval(store, one.item ?? { id, request, origin: one.origin }, ms, quiet)) {
+        wait(id, quietSentence(id, quiet), quiet);
         continue;
       }
       // A request with an interrupted write first has to look whether GitHub
       // has it, which sends nothing. If it doesn't, the retry meets the cap
       // in write(), so it is never counted as room already used.
-      const cap = one.item?.lastWrite ? null : capUntil(store.recentWriteTimes(now()), now(), writesNeeded(request));
+      const times = store.recentWriteTimes(ms);
+      const cap = one.item?.lastWrite ? null : capUntil(times, ms, one.item ? 1 : writesNeeded(request));
       if (cap) {
         wait(id, capSentence(cap), cap);
         continue;
@@ -458,16 +503,25 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
       if (request.kind === 'push' && !alreadyPushed) {
         const gap = pushGapUntil(state.lastPush[request.branch], now());
         if (gap) {
-          wait(id, `Waiting: branch ${request.branch} was pushed less than 10 minutes ago. It goes after ${sayTime(gap)}.`, gap);
+          wait(id, branchSentence(request.branch, gap), gap);
           continue;
         }
+      }
+
+      const gap = writeGapUntil(times, ms);
+      if (gap) {
+        wait(id, gapSentence(gap), gap, 'spacing');
+        continue;
       }
 
       // Waiting to working.
       let item = one.item;
       if (!item) {
+        // Another request may have replaced the file while an earlier
+        // request was talking to GitHub. Leave the new one for the next run.
+        if (store.readWaiting(one.entry).origin !== one.origin) continue;
         try {
-          item = store.take(one.entry, request, now());
+          item = store.take(one.entry, request, now(), one.origin);
         } catch (error) {
           refuse(
             id,
@@ -496,6 +550,10 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
           wait(id, capSentence(error.until), error.until);
           continue;
         }
+        if (error instanceof PaceHold) {
+          wait(id, error.message, error.until, error.reason);
+          continue;
+        }
         let stop;
         try {
           stop = settle(error, id, rest);
@@ -520,18 +578,16 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
       const bundle = store.workingBundle(id);
 
       await git.ensureRepo();
-      await git.fetchMain();
-
-      // The commit in the bundle is exactly the one named.
-      const heads = await git.bundleHeads(bundle);
-      if (heads.length !== 1 || heads[0].sha !== commit) {
-        throw new CheckFailed(`its bundle doesn't hold exactly the named commit ${short(commit)}, so make the bundle from that one commit and name the same commit`);
-      }
-      await git.fetchBundle(bundle, heads[0].ref, id);
-      if ((await git.revParse(`refs/gate/request/${id}`)) !== commit) {
-        throw new CheckFailed(`its bundle doesn't hold exactly the named commit ${short(commit)}, so make the bundle from that one commit and name the same commit`);
-      }
-      try {
+      async function checkBeforePush() {
+        await git.fetchMain();
+        const heads = await git.bundleHeads(bundle);
+        if (heads.length !== 1 || heads[0].sha !== commit) {
+          throw new CheckFailed(`its bundle doesn't hold exactly the named commit ${short(commit)}, so make the bundle from that one commit and name the same commit`);
+        }
+        await git.fetchBundle(bundle, heads[0].ref, id);
+        if ((await git.revParse(`refs/gate/request/${id}`)) !== commit) {
+          throw new CheckFailed(`its bundle doesn't hold exactly the named commit ${short(commit)}, so make the bundle from that one commit and name the same commit`);
+        }
         // It builds on the current main.
         if (!(await git.isAncestor('refs/gate/main', commit))) {
           throw new CheckFailed("its commit doesn't build on the current main, so bring the branch up to date with main and send the new commit");
@@ -541,8 +597,18 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
         if (workflows.length) {
           throw new CheckFailed(`it changes ${workflows[0]}, and the agents' app has no permission to push workflow files, so leave .github/workflows/ out`);
         }
-        // Forward only: no force push, ever.
+      }
+
+      try {
+        // Once pushed, only finish the remaining steps on the same branch
+        // and pull request. Never recreate a branch deleted between runs.
+        const sent = ['pushed', 'opened'].includes(item.step);
+        if (!sent) await checkBeforePush();
         const onGitHub = await git.remoteBranch(branch);
+        if (sent && onGitHub !== commit) {
+          throw new CheckFailed(`branch ${branch} moved or disappeared after the push, so check the branch before requesting anything else`);
+        }
+        // Forward only: no force push, ever.
         if (onGitHub && onGitHub !== commit) {
           await git.fetchRemoteBranch(branch, id);
           if (!(await git.isAncestor(onGitHub, commit))) {
@@ -562,6 +628,13 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
         // An interrupted push that isn't on GitHub, with a newer request for
         // the branch waiting, is not sent again: the newer one goes instead.
         if (onGitHub !== commit && replacedBy.has(id)) throw new CheckFailed(replacedSentence(replacedBy.get(id)));
+
+        // We may check an interrupted push immediately. If it never arrived,
+        // retrying the push still needs a full ten minutes on that branch.
+        if (onGitHub !== commit) {
+          const gap = pushGapUntil(state.lastPush[branch], now());
+          if (gap) throw new PaceHold(gap, `Waiting: the last push attempt on branch ${branch} was less than 10 minutes ago. It can retry after ${sayTime(gap)}.`);
+        }
 
         const openPull = async (token) => {
           const found = await session.call('GET', `${REPO_PATH}/pulls?state=open&head=${encodeURIComponent(`${OWNER}:${branch}`)}&per_page=5`, token);
@@ -589,22 +662,33 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
             // The push's time is saved before the push is sent. If the run dies
             // or the connection drops after GitHub has accepted it, the 10
             // minutes for this branch still count from here.
-            item.step = 'pushing';
-            item.pushingAt = now();
-            store.saveWorking(item);
-            state.lastPush[branch] = item.pushingAt;
-            store.saveState(state);
-            await write('push', branch, () => git.push(commit, branch, token), item);
+            await write('push', branch, () => git.push(commit, branch, token), item, (entry) => {
+              item.step = 'pushing';
+              item.pushingAt = Date.parse(entry.time);
+              if (existing) item.pullNumber = existing.number;
+              state.lastPush[branch] = item.pushingAt;
+              store.saveState(state);
+            });
           } else {
             foundOnGitHub(item, 'push');
           }
-          item.step = 'pushed';
+          if (!sent) item.step = 'pushed';
           store.saveWorking(item);
 
           // The pull request: open it, or record the review on the one already open.
           let pull = await openPull(token);
           let unrecorded = false;
-          if (pull) foundOnGitHub(item, 'pull request');
+          if ((item.pullNumber && pull?.number !== item.pullNumber) || (item.step === 'opened' && !pull)) {
+            throw new CheckFailed('the original pull request closed or changed while the gate waited, so check it before sending another request');
+          }
+          if (sent && pull?.head?.sha && pull.head.sha !== commit) {
+            throw new CheckFailed('the pull request no longer shows the reviewed commit, so check the branch before trying again');
+          }
+          if (pull) {
+            foundOnGitHub(item, 'pull request');
+            item.pullNumber = pull.number;
+            store.saveWorking(item);
+          }
           if (!pull && request.pullRequest) {
             const body = newBody;
             pull = (
@@ -616,6 +700,7 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
               )
             ).data;
             item.step = 'opened';
+            item.pullNumber = pull.number;
             store.saveWorking(item);
           } else if (pull) {
             // Every push to an open pull request leaves its review record there,
@@ -714,28 +799,31 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
 /** The result of every request, for any agent session to read and pass on. */
 export function status({ home, shared, now = Date.now }) {
   const store = createStore({ home, shared });
-  const results = store.listResults();
+  let results = store.listResults();
+  let state;
+  let problem;
+  try {
+    state = store.loadState();
+    store.readLog();
+  } catch (error) {
+    if (!(error instanceof GateRecordError)) throw error;
+    problem = error.message;
+    // Status also works before the next run can update the result files.
+    const held = heldByRecord(store, error);
+    const ids = new Set(held.map((r) => r.id));
+    results = [...held, ...results.filter((r) => !ids.has(r.id))];
+  }
   const known = new Set(results.map((r) => r.id));
   const lines = [];
   const fresh = store.listWaiting().filter((entry) => !known.has(entry.id));
   // A "failed" request is still with the gate: it is tried again on the next run.
   const waiting = results.filter((r) => r.state === 'waiting' || r.state === 'failed');
-  if (!waiting.length && !fresh.length) lines.push(NOTHING_WAITING);
+  if (problem && !waiting.some((r) => r.sentence?.includes(problem))) lines.push(problem);
+  if (!problem && !waiting.length && !fresh.length) lines.push(NOTHING_WAITING);
   for (const entry of fresh) lines.push(`${entry.id}: Waiting: the gate hasn't looked at it yet. It will on its next run.`);
   for (const r of waiting) lines.push(`${r.id}: ${r.sentence}`);
   for (const r of results.filter((x) => x.state !== 'waiting' && x.state !== 'failed')) lines.push(`${r.id}: ${r.sentence}`);
-  const state = store.loadState();
-  if (state.stopped) lines.push(`The push gate has stopped every write because ${state.stopped.reason}. The owner needs to restart it.`);
-  for (const expiresAt of state.unrevoked ?? []) if (Date.parse(expiresAt) > now()) lines.push(unrevokedLine(expiresAt));
-  return { lines, results };
-}
-
-/** The owner lets one request through quiet hours. */
-export function allow({ home, shared }, id) {
-  if (!REQUEST_ID.test(id ?? '')) return { ok: false, line: 'Name the request to let through, as push-gate status shows it.' };
-  const store = createStore({ home, shared });
-  const there = store.listWaiting().some((entry) => entry.id === id) || store.listWorking().some((item) => item.id === id);
-  if (!there) return { ok: false, line: `No waiting request is named "${id}". Run push-gate status to see the names.` };
-  store.allow(id);
-  return { ok: true, line: `Request "${id}" may go during quiet hours. It still passes every check and the other pace limits.` };
+  if (state?.stopped) lines.push(`The push gate has stopped every write because ${state.stopped.reason}. The owner needs to restart it.`);
+  for (const expiresAt of state?.unrevoked ?? []) if (Date.parse(expiresAt) > now()) lines.push(unrevokedLine(expiresAt));
+  return { lines, results, ...(problem ? { problem } : {}) };
 }
