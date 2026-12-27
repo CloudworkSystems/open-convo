@@ -55,6 +55,13 @@ export function capUntil(writeTimes, ms, needed = 1) {
   return recent[Math.min(over, recent.length) - 1] + HOUR;
 }
 
+/** A clock that went backwards must not give the next write an early turn. */
+export function writeGapUntil(writeTimes, ms) {
+  const last = writeTimes.reduce((latest, time) => Math.max(latest, time), -Infinity);
+  const until = last + LIMITS.writeGapMs;
+  return until > ms ? until : null;
+}
+
 /** Null when the branch may be pushed now, else when its 10 minutes are up. */
 export function pushGapUntil(lastPushMs, ms) {
   if (!Number.isFinite(lastPushMs)) return null;

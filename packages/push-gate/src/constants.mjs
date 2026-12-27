@@ -19,6 +19,7 @@ export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
 
 export const LIMITS = {
+  writeGapMs: MINUTE, // all queue writes, including retries and the gate's own notices
   pushGapMs: 10 * MINUTE, // one push per pull request every 10 minutes
   writesPerHour: 60, // all agents together
   rateLimitPauseMs: HOUR, // the least a rate-limit stop lasts

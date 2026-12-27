@@ -88,7 +88,7 @@ function runWithToken(command, args, token, { env, gitUrl, spawnImpl }) {
  *   how the app's key is read; loaded only by the commands that need it
  * @returns {Promise<number>} the exit code
  */
-export async function main(argv, { loadSeam, env = process.env, out = (line) => console.log(line), err = (line) => console.error(line), now = Date.now, apiBase = API_BASE, gitUrl = GIT_URL, fetchImpl = fetch, spawnImpl = spawn, run } = {}) {
+export async function main(argv, { loadSeam, env = process.env, out = (line) => console.log(line), err = (line) => console.error(line), now = Date.now, apiBase = API_BASE, gitUrl = GIT_URL, fetchImpl = fetch, spawnImpl = spawn, run, input, output } = {}) {
   const [command, ...rest] = argv;
 
   if (command === 'status') {
@@ -97,9 +97,18 @@ export async function main(argv, { loadSeam, env = process.env, out = (line) => 
   }
 
   if (command === 'allow') {
-    const answer = allow(folders(env), rest[0]);
-    (answer.ok ? out : err)(answer.line);
-    return answer.ok ? 0 : 1;
+    if (rest.length !== 1) {
+      err(USAGE);
+      return 2;
+    }
+    try {
+      const answer = await allow({ ...folders(env), now, input, output }, rest[0]);
+      (answer.ok ? out : err)(answer.line);
+      return answer.ok ? 0 : 1;
+    } catch {
+      err('Could not confirm and save this exception. Check the gate’s local files before trying again.');
+      return 1;
+    }
   }
 
   if (command === 'run-once') {

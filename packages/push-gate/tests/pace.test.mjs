@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { main } from '../src/cli.mjs';
 import { capUntil, quietUntil } from '../src/pace.mjs';
-import { makeWorld, MINUTE } from './helpers/world.mjs';
+import { makeWorld, MINUTE, terminal } from './helpers/world.mjs';
 
 const HOUR = 60 * MINUTE;
 const at = (text) => Date.parse(text);
@@ -18,14 +18,14 @@ test('plan test 9: a second push to one pull request within 10 minutes waits, an
   const start = world.now();
   const first = world.commit(branch);
   world.pushRequest('paced-1', branch, first);
-  await world.run();
+  await world.tick();
   assert.equal(world.onGitHub(branch), first);
 
   // One minute later a fix arrives: it waits for the 10 minutes.
   world.clock.ms = start + MINUTE;
   const second = world.commit(branch, { 'notes.txt': 'a first fix\n' });
   world.pushRequest('paced-2', branch, second);
-  await world.run();
+  await world.tick();
   assert.equal(world.result('paced-2').state, 'waiting');
   assert.match(world.result('paced-2').sentence, /^Waiting: branch claude\/paced was pushed less than 10 minutes ago\./);
   assert.equal(world.result('paced-2').until, iso(start + 10 * MINUTE));
@@ -104,7 +104,7 @@ test('plan test 10: the owner can let one request through quiet hours with push-
 
   const env = { PUSH_GATE_HOME: world.home, PUSH_GATE_SHARED: world.shared };
   const said = [];
-  assert.equal(await main(['allow', 'let-through'], { env, out: (line) => said.push(line), err: (line) => said.push(line) }), 0);
+  assert.equal(await main(['allow', 'let-through'], { env, now: world.now, ...terminal('ALLOW let-through'), out: (line) => said.push(line), err: (line) => said.push(line) }), 0);
   assert.equal(await main(['allow', 'no-such-request'], { env, out: (line) => said.push(line), err: (line) => said.push(line) }), 1);
   assert.match(said[1], /^No waiting request is named "no-such-request"\./);
   await world.run();
@@ -456,7 +456,7 @@ test('plan test 11: the retry of a write whose answer was lost is never the 61st
   assert.equal(world.fake.comments.length, 59);
 
   // The 60th write is logged, then the run dies before GitHub gets it.
-  world.clock.ms = start + MINUTE;
+  world.clock.ms = start + 59 * MINUTE;
   world.commentRequest('b-60', { issue: 52 });
   await assert.rejects(
     world.run({
@@ -470,18 +470,18 @@ test('plan test 11: the retry of a write whose answer was lost is never the 61st
   assert.equal(world.fake.comments.length, 59);
   assert.equal(world.log().length, 60);
 
-  // The next run looks, finds the comment isn't on GitHub, and may not send it again yet:
-  // its lost attempt already used the hour's last place.
-  world.clock.ms = start + 2 * MINUTE;
-  await world.run();
+  // The lost attempt used the hour's last place. The next run waits
+  // even before looking for the comment on GitHub.
+  world.clock.ms = start + 59 * MINUTE + 1000;
+  await world.tick();
   assert.equal(world.result('b-60').state, 'waiting');
-  assert.match(world.result('b-60').sentence, /^Waiting: the agents have made about 60 writes to GitHub in the last hour\./);
+  assert.equal(world.result('b-60').reason, 'spacing');
   assert.equal(world.result('b-60').until, iso(start + HOUR));
   assert.equal(world.fake.comments.length, 59);
   assert.equal(world.log().length, 60);
   const writesSent = world.fake.writes.length;
   world.clock.ms = start + HOUR - 1000;
-  await world.run();
+  await world.tick();
   assert.equal(world.fake.writes.length, writesSent);
 
   // Once the first hour's writes are an hour old, it goes, and is posted once.

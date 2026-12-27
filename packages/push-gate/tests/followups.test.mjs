@@ -297,7 +297,7 @@ test('F1: a transfer that breaks off after an HTTP 200 is no connection for a fe
     await world.run({ run: pushBreaks });
     assert.equal(world.result('broken-1').state, 'waiting');
     assert.match(world.result('broken-1').sentence, /^Waiting: GitHub can't be reached\./);
-    world.clock.ms += MINUTE;
+    world.clock.ms += 10 * MINUTE;
   }
   assert.doesNotMatch(world.status().lines.join('\n'), /stopped every write/);
 
@@ -347,7 +347,7 @@ test("F1: GitHub's progress lines before a transfer breaks off don't make it a r
       await world.run({ run });
       assert.equal(world.result('progress-1').state, 'waiting');
       assert.match(world.result('progress-1').sentence, /^Waiting: GitHub can't be reached\./);
-      world.clock.ms += MINUTE;
+      world.clock.ms += run === pushBreaks ? 10 * MINUTE : MINUTE;
     }
   }
   assert.doesNotMatch(world.status().lines.join('\n'), /stopped every write/);
