@@ -13,7 +13,7 @@ import { CapReached, CheckFailed, GitHubRefused, KeyUnavailable, LocalFailure, N
 import { createGit, runCommand } from './git.mjs';
 import { capUntil, pushGapUntil, quietUntil, sayTime, writeGapUntil } from './pace.mjs';
 import { quietApproval } from './quiet-approval.mjs';
-import { createStore } from './store.mjs';
+import { createStore, GateRecordError } from './store.mjs';
 export { allow } from './quiet-approval.mjs';
 
 const REPO_PATH = `/repos/${FULL_NAME}`;
@@ -32,6 +32,17 @@ const localSentence = (error) => `Waiting: ${scrub(error.message)}. GitHub refus
 const failedSentence = (id, error) =>
   `Failed: the push gate stopped on an unexpected error while handling request "${id}" (${scrub(error?.message ?? 'no reason given').slice(0, 200)}). It looks at GitHub first and tries again on its next run, so tell the owner if this stays.`;
 const short = (sha) => sha.slice(0, 12);
+
+// A local record problem holds requests wherever they were left. Keep
+// completed outcomes, including those awaiting only final cleanup.
+function heldByRecord(store, error) {
+  const ids = new Set(store.listWaiting().map((entry) => entry.id));
+  for (const item of store.listWorking()) {
+    if (item.finished) ids.delete(item.id);
+    else ids.add(item.id);
+  }
+  return [...ids].map((id) => ({ id, state: 'waiting', sentence: `Waiting: ${error.message}` }));
+}
 
 // Wait for another run instead of sleeping while holding a credential.
 class PaceHold extends Error {
@@ -102,12 +113,13 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
   };
 
   // Nothing waiting: do nothing and write nothing.
-  const before = store.loadState();
-  const noteDue = before.noteOwed && now() >= before.pausedUntil && !quietUntil(now());
-  const clearing = restart && before.stopped;
-  if (!store.listWaiting().length && !store.listWorking().length && !noteDue && !clearing) {
-    tell(NOTHING_WAITING);
-    return { handled: 0, lines };
+  if (!store.listWaiting().length && !store.listWorking().length) {
+    const before = store.loadState();
+    const noteDue = before.noteOwed && now() >= before.pausedUntil && !quietUntil(now());
+    if (!noteDue && !(restart && before.stopped)) {
+      tell(NOTHING_WAITING);
+      return { handled: 0, lines };
+    }
   }
 
   if (!store.lock(now())) {
@@ -116,12 +128,19 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
   }
   try {
     return await runLocked();
+  } catch (error) {
+    if (error instanceof GateRecordError && store.ownsLock()) {
+      for (const { id, ...result } of heldByRecord(store, error)) store.writeResult(id, result, now());
+    }
+    throw error;
   } finally {
     store.unlock();
   }
 
   async function runLocked() {
     const state = store.loadState();
+    // Verify pacing records before restarting or touching a queued request.
+    store.readLog();
     const session = createSession({
       seam,
       apiBase,
@@ -780,18 +799,31 @@ export async function runOnce({ home, shared, seam, restart = false, say = () =>
 /** The result of every request, for any agent session to read and pass on. */
 export function status({ home, shared, now = Date.now }) {
   const store = createStore({ home, shared });
-  const results = store.listResults();
+  let results = store.listResults();
+  let state;
+  let problem;
+  try {
+    state = store.loadState();
+    store.readLog();
+  } catch (error) {
+    if (!(error instanceof GateRecordError)) throw error;
+    problem = error.message;
+    // Status also works before the next run can update the result files.
+    const held = heldByRecord(store, error);
+    const ids = new Set(held.map((r) => r.id));
+    results = [...held, ...results.filter((r) => !ids.has(r.id))];
+  }
   const known = new Set(results.map((r) => r.id));
   const lines = [];
   const fresh = store.listWaiting().filter((entry) => !known.has(entry.id));
   // A "failed" request is still with the gate: it is tried again on the next run.
   const waiting = results.filter((r) => r.state === 'waiting' || r.state === 'failed');
-  if (!waiting.length && !fresh.length) lines.push(NOTHING_WAITING);
+  if (problem && !waiting.some((r) => r.sentence?.includes(problem))) lines.push(problem);
+  if (!problem && !waiting.length && !fresh.length) lines.push(NOTHING_WAITING);
   for (const entry of fresh) lines.push(`${entry.id}: Waiting: the gate hasn't looked at it yet. It will on its next run.`);
   for (const r of waiting) lines.push(`${r.id}: ${r.sentence}`);
   for (const r of results.filter((x) => x.state !== 'waiting' && x.state !== 'failed')) lines.push(`${r.id}: ${r.sentence}`);
-  const state = store.loadState();
-  if (state.stopped) lines.push(`The push gate has stopped every write because ${state.stopped.reason}. The owner needs to restart it.`);
-  for (const expiresAt of state.unrevoked ?? []) if (Date.parse(expiresAt) > now()) lines.push(unrevokedLine(expiresAt));
-  return { lines, results };
+  if (state?.stopped) lines.push(`The push gate has stopped every write because ${state.stopped.reason}. The owner needs to restart it.`);
+  for (const expiresAt of state?.unrevoked ?? []) if (Date.parse(expiresAt) > now()) lines.push(unrevokedLine(expiresAt));
+  return { lines, results, ...(problem ? { problem } : {}) };
 }

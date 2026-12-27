@@ -10,12 +10,16 @@
 // leaves either the old file or the new one, never half of one.
 
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DAY, HOUR, LIMITS } from './constants.mjs';
 import { REQUEST_ID } from './checks.mjs';
 
+// Only fixed, safe messages from this class can reach shared result files.
+export class GateRecordError extends Error {}
+
 const EMPTY_STATE = { stopped: null, pausedUntil: 0, pausedAt: 0, noteOwed: false, lastPush: {}, refusals: [], unrevoked: [] };
+const PARTIAL_LOCK_GRACE_MS = 60 * 1000;
 
 function writeAtomic(path, text, mode = 0o644) {
   const tmp = `${path}.tmp-${randomUUID()}`;
@@ -214,10 +218,17 @@ export function createStore({ home, shared }) {
     try {
       const saved = JSON.parse(readFileSync(statePath, 'utf8'));
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error();
-      return { ...structuredClone(EMPTY_STATE), ...saved };
+      const state = { ...structuredClone(EMPTY_STATE), ...saved };
+      if (!Number.isFinite(state.pausedUntil) || !Number.isFinite(state.pausedAt) || typeof state.noteOwed !== 'boolean'
+        || !state.lastPush || typeof state.lastPush !== 'object' || Array.isArray(state.lastPush)
+        || !Object.values(state.lastPush).every(Number.isFinite)
+        || !Array.isArray(state.refusals) || !state.refusals.every(Number.isFinite)
+        || !Array.isArray(state.unrevoked) || !state.unrevoked.every((date) => typeof date === 'string' && Number.isFinite(Date.parse(date)))
+        || (state.stopped !== null && typeof state.stopped?.reason !== 'string')) throw new Error();
+      return state;
     } catch (error) {
       if (error.code === 'ENOENT') return structuredClone(EMPTY_STATE);
-      throw new Error('The gate cannot check its saved pauses. Check the state file before sending again.');
+      throw new GateRecordError('The gate cannot check its saved pauses. Check the state file before sending again.');
     }
   }
 
@@ -232,9 +243,9 @@ export function createStore({ home, shared }) {
       text = readFileSync(logPath, 'utf8');
     } catch (error) {
       if (error.code === 'ENOENT') return [];
-      throw new Error('The gate cannot read its write log. Check the file before sending again.');
+      throw new GateRecordError('The gate cannot read its write log. Check the file before sending again.');
     }
-    if (!text.trim()) throw new Error('The gate cannot verify an empty write log. Check the file before sending again.');
+    if (!text.trim()) throw new GateRecordError('The gate cannot verify an empty write log. Check the file before sending again.');
     const lines = [];
     for (const line of text.split('\n')) {
       if (!line) continue;
@@ -243,7 +254,7 @@ export function createStore({ home, shared }) {
         if (typeof entry.time !== 'string' || new Date(entry.time).toISOString() !== entry.time) throw new Error();
         lines.push(entry);
       } catch {
-        throw new Error('The gate cannot verify the times in its write log. Check the file before sending again.');
+        throw new GateRecordError('The gate cannot verify the times in its write log. Check the file before sending again.');
       }
     }
     return lines;
@@ -312,41 +323,61 @@ export function createStore({ home, shared }) {
     }
   }
 
-  /** Takes the run lock. False when another run holds it. */
+  /** Publish a complete lock in one step, without replacing another run's
+   * lock. A crash during the write can only leave an unused staging file. */
   function lock(nowMs) {
     mkdirSync(workDir, { recursive: true, mode: 0o700 });
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: nowMs, lockId }), { flag: 'wx', mode: 0o600 });
-        return true;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        let held;
+    const staged = `${lockPath}.tmp-${lockId}`;
+    try {
+      writeFileSync(staged, JSON.stringify({ pid: process.pid, at: nowMs, lockId }), { flag: 'wx', mode: 0o600 });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          held = JSON.parse(readFileSync(lockPath, 'utf8'));
+          linkSync(staged, lockPath);
+          return true;
         } catch (error) {
-          // Another process may be between creating and filling its lock.
-          if (error.code === 'ENOENT') continue;
-          return false;
+          if (error.code !== 'EEXIST') throw error;
         }
-        let alive = false;
-        if (held && Number.isInteger(held.pid)) {
-          try {
-            process.kill(held.pid, 0);
-            alive = true;
-          } catch (error) {
-            alive = error.code !== 'ESRCH';
-          }
-        }
-        // A lock is only honored for 30 minutes. After a crash the process
-        // number can be handed to some other program, which would otherwise
-        // keep the gate out for good.
-        const fresh = Number.isFinite(held?.at) && nowMs - held.at < 30 * 60 * 1000;
-        if (alive && fresh) return false;
-        rmSync(lockPath, { force: true });
+        // A second contender may have already replaced a stale lock.
+        if (attempt || !releaseStaleLock(nowMs)) return false;
       }
+      return false;
+    } finally {
+      rmSync(staged, { force: true });
     }
-    return false;
+  }
+
+  function releaseStaleLock(nowMs) {
+    try {
+      const old = lstatSync(lockPath);
+      if (!old.isFile()) return false;
+      let held;
+      try {
+        held = JSON.parse(readPlainFile(lockPath, 4096).bytes);
+      } catch (error) {
+        if (error.code === 'ENOENT') return true;
+      }
+      if (!Number.isSafeInteger(held?.pid) || held.pid <= 0 || !Number.isFinite(held?.at)) {
+        // Older versions created the lock before filling it. Give a live
+        // writer one minute, then recover a partial lock on the next run.
+        if (nowMs - old.mtimeMs < PARTIAL_LOCK_GRACE_MS) return false;
+      } else if (nowMs - held.at < 30 * 60 * 1000) {
+        // Process numbers can be reused after a crash. Even a live process
+        // can hold a valid lock for at most 30 minutes.
+        try {
+          process.kill(held.pid, 0);
+          return false;
+        } catch (error) {
+          if (error.code !== 'ESRCH') return false;
+        }
+      }
+      const latest = lstatSync(lockPath);
+      if (latest.dev !== old.dev || latest.ino !== old.ino || latest.ctimeMs !== old.ctimeMs) return false;
+      rmSync(lockPath);
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') return true;
+      throw error;
+    }
   }
 
   function ownsLock() {

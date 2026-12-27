@@ -3,8 +3,9 @@
 The one paced door from the Studio to GitHub. Agents hand finished work to
 the gate as a request. The gate checks it, paces it, writes to GitHub as
 Cloudwork Agents with a token made for that one request, and writes back a
-plain result. The plan is the contract:
-[docs/plans/push-gate.md](../../docs/plans/push-gate.md).
+plain result. The [original plan](../../docs/plans/push-gate.md) describes
+the gate. The [pace limits](#pace-limits) below include the additional
+one-minute gap and the owner's confirmation for overnight requests.
 
 Node 22, no dependencies. Both this folder and `scripts/push-gate/` are in
 `.github/CODEOWNERS`: the limits live here, so every change needs the
@@ -119,7 +120,9 @@ and what to change, and is never retried as it is.
   agents. A push, opening a pull request and adding a label each take a
   separate turn. Comments, replies, edits, retries and the gate's own
   notice also count. Failed attempts use their turn. The gate saves its
-  place, revokes the temporary token and waits for a later run.
+  place, revokes the temporary token and waits for a later run. When the
+  next scheduled check comes less than a minute after the last attempt,
+  the following check can put the sends about two minutes apart.
 - Push attempts on one branch stay at least 10 minutes apart, including
   retries. A newer push request for a branch replaces an older one still
   waiting.
@@ -154,8 +157,10 @@ time and expiry. Its key identifies the approved content without storing
 the message. The account number cannot distinguish people or programs
 that share a login. The receipt stays out of shared results.
 
-Missing, unreadable or changed receipts leave the request waiting. A
-damaged write log stops sends until the gate can check the timing again.
+Missing, unreadable or changed receipts leave the request waiting. If the
+gate cannot check its saved pauses or write times, it holds pending
+requests. `status` still lists the requests and explains which record to
+check. Repair the record before retrying. A restart cannot skip the check.
 The next active run removes receipts older than 30 days. The next write
 removes old log entries.
 
@@ -178,6 +183,9 @@ Each request gets `results/<name>.json` with a `state` and one `sentence`:
    through a read or a push (a reset, a hang-up, a 408) counts as this, not
    as a refusal. If git fails on the gate's own Mac instead (a full disk),
    requests wait with a sentence that says so, and no refusal is counted.
+   The gate publishes its startup lock only after the file is complete.
+   A partial lock from an older version gets one minute to finish before a
+   later run can replace it.
 2. **Interrupted:** each request moves from waiting to working to done or
    refused, saved to disk before each step. A request left in working is
    checked against GitHub first (is the branch already at that commit, does
