@@ -1,7 +1,7 @@
 {
  "schemaVersion": 1,
  "repository": "CloudworkSystems/open-convo",
- "takenAt": "2026-12-21T10:19:59.281Z",
+ "takenAt": "2026-12-28T10:19:41.682Z",
  "pulls": [
   {
    "number": 1,
@@ -11202,6 +11202,38 @@
    "headHash": "6b2aa602ecb5a6474548ad7d978460702601b749",
    "updatedAt": "2026-12-20T19:07:17Z",
    "link": "https://github.com/CloudworkSystems/open-convo/pull/388"
+  },
+  {
+   "number": 389,
+   "title": "Space Push Gate changes and record overnight approvals",
+   "agent": "codex",
+   "state": "merged",
+   "draft": "",
+   "branch": "codex/push-gate-safeguards-20261227",
+   "createdAt": "2026-12-27T20:59:02Z",
+   "endedAt": "2026-12-27T21:15:37Z",
+   "daysOpen": 0.01,
+   "commits": 2,
+   "filesChanged": 13,
+   "additions": 1088,
+   "deletions": 160,
+   "areas": "packages/push-gate",
+   "labels": "agent: codex",
+   "codexRounds": 0,
+   "codexLatest": "clean",
+   "codexP0": 0,
+   "codexP1": 0,
+   "codexP2": 0,
+   "codexP3": 0,
+   "outsideReviewer": "",
+   "outsideRounds": 0,
+   "outsideLatest": "",
+   "outsideCommit": "",
+   "outsideOnHead": "",
+   "ownerApproved": "yes",
+   "headHash": "6d5a68bb6fcff8b6123a13fe6d77be6229c46473",
+   "updatedAt": "2026-12-27T21:15:39Z",
+   "link": "https://github.com/CloudworkSystems/open-convo/pull/389"
   }
  ]
 }
