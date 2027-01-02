@@ -52,7 +52,7 @@ test('Canvas keeps recorded parent and domain links, empty folders and unassigne
   assert.ok(scene.links.every((link) => nodeIds.has(link.source) && nodeIds.has(link.target)));
 });
 
-test('Canvas renders existing records as HTML while Atlas clearly reserves the planned 3D wiki and RAG view', () => {
+test('Canvas renders existing records as HTML while Atlas renders the 2D-first knowledge graph view over sample wiki data', () => {
   const state = sampleState();
   const props = { state, onDomain: () => {}, onSession: () => {} };
   const runtime = createBrowserRuntime();
@@ -65,10 +65,9 @@ test('Canvas renders existing records as HTML while Atlas clearly reserves the p
   assert.match(canvas, /An idea: &lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(canvas, /<img/);
   const atlas = renderToStaticMarkup(createElement(DeskRuntimeContext.Provider, { value: runtime }, createElement(Atlas, props)));
-  assert.match(atlas, /Planned · not connected/);
-  assert.match(atlas, /3D knowledge graph/);
-  assert.match(atlas, /Karpathy-style LLM wiki/);
-  assert.match(atlas, /graph retrieval \(RAG\)/);
+  assert.match(atlas, /Interactive knowledge graph \(2D-first, 3D-ready\)/);
+  assert.match(atlas, /SAMPLE WIKI/);
+  assert.match(atlas, /Loading local sample wiki/);
   assert.doesNotMatch(atlas, /<svg[^>]+Recorded workspace relationships|Open session|<foreignObject/);
   runtime.revoke();
 });

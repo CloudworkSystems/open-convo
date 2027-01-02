@@ -204,14 +204,37 @@ function ownSpace(map: Readonly<Record<string, string>> | undefined, id: string)
   return typeof value === 'string' && value.trim() && !CONTROL.test(value) ? value.trim() : undefined;
 }
 
-function parseDuplicatePaths(entry: AtlasIndexHealthInput): string[] {
+function parseDuplicatePaths(entry: AtlasIndexHealthInput, knownPaths: readonly string[]): string[] {
   const prefix = entry.detail.startsWith('Same text: ')
     ? 'Same text: '
     : entry.detail.startsWith('Same about line: ')
       ? 'Same about line: '
       : '';
   if (!prefix) return [entry.path];
-  return entry.detail.slice(prefix.length).split(', ').filter(Boolean);
+  const remainder = entry.detail.slice(prefix.length);
+  if (knownPaths.length > 0) {
+    // Match known paths greedily so filenames containing ", " (for example "Tea, Coffee.md") stay intact.
+    const candidates = [...knownPaths].sort((a, b) => b.length - a.length || compareText(a, b));
+    const matched: string[] = [];
+    let pos = 0;
+    let ok = true;
+    while (pos < remainder.length) {
+      const hit = candidates.find(
+        (candidate) =>
+          remainder.startsWith(candidate, pos)
+          && (pos + candidate.length === remainder.length || remainder.startsWith(', ', pos + candidate.length)),
+      );
+      if (!hit) {
+        ok = false;
+        break;
+      }
+      matched.push(hit);
+      pos += hit.length;
+      if (remainder.startsWith(', ', pos)) pos += 2;
+    }
+    if (ok && matched.length > 0) return matched;
+  }
+  return remainder.split(', ').filter(Boolean);
 }
 
 function noteLabel(notePath: string): string {
@@ -448,7 +471,7 @@ export function buildAtlasScene(input: AtlasSceneInput = {}): AtlasScene {
       else if (entry.kind === 'too-long') addFlag(entry.path, 'too-long');
       else if (entry.kind === 'conflict') addFlag(entry.path, 'conflict');
       else if (entry.kind === 'duplicate') {
-        for (const p of parseDuplicatePaths(entry)) addFlag(p, 'duplicate');
+        for (const p of parseDuplicatePaths(entry, knownWikiPaths)) addFlag(p, 'duplicate');
       }
     }
 

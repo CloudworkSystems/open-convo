@@ -875,9 +875,15 @@ test('empty nested domains and unassigned sessions share their saved identities 
     await page.screenshot({ path: join(screenshots, 'canvas.png'), fullPage: true });
     await page.getByRole('button', { name: 'Cloudwork Atlas', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Cloudwork Atlas', exact: true })).toBeVisible();
-    await expect(page.getByRole('region', { name: 'Atlas', exact: true })).toContainText('Planned · not connected');
-    await expect(page.getByRole('region', { name: 'Atlas', exact: true }).getByRole('button', { name: `Open session ${session.title}`, exact: true })).toHaveCount(0);
+    const atlasRegion = page.getByRole('region', { name: 'Atlas', exact: true });
+    await expect(atlasRegion).toHaveAttribute('data-atlas-ready', 'true');
+    await expect(atlasRegion).toContainText('Interactive knowledge graph (2D-first, 3D-ready)');
+    await expect(atlasRegion).toContainText('Sample wiki · invented data only · 100% local, zero network requests');
+    await expect(atlasRegion.getByRole('button', { name: `Open session ${session.title}`, exact: true })).toHaveCount(0);
     await page.screenshot({ path: join(screenshots, 'atlas.png'), fullPage: true });
+    await atlasRegion.getByRole('button', { name: 'List & health', exact: true }).click();
+    await expect(atlasRegion).toContainText('Invented writing ideas');
+    await expect(atlasRegion).toContainText(session.title);
     await page.getByRole('button', { name: 'Cloudwork Canvas', exact: true }).click();
     const canvasSession = page.getByRole('region', { name: 'Canvas', exact: true }).getByRole('button', { name: `Open session ${session.title}`, exact: true });
     await expect(canvasSession).toBeVisible();
