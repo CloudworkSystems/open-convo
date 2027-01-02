@@ -65,6 +65,18 @@ public struct EngineHelperRoomsLaunch: Equatable, Sendable {
     }
 }
 
+/// Isolated Contract v5 build store arguments passed to `engine-helper` in True Convo Test
+/// (docs/plans/engine-join-factory.md). Nil preserves Contract v1, v2, v3, or v4 startup.
+public struct EngineHelperFactoryLaunch: Equatable, Sendable {
+    public var factoryDir: String
+    public var keysMode: String
+
+    public init(factoryDir: String, keysMode: String = "test-keychain") {
+        self.factoryDir = factoryDir
+        self.keysMode = keysMode
+    }
+}
+
 public struct EngineHelperProcessLaunch: Sendable {
     /// The bundled supervisor (`ParticipantSupervisorLocation`).
     public var supervisorPath: String
@@ -80,6 +92,8 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var fence: EngineHelperFenceLaunch?
     /// Optional Contract v4 meeting rooms path + key mode; when set alongside `memory` and `fence`, starts Contract v4.
     public var rooms: EngineHelperRoomsLaunch?
+    /// Optional Contract v5 build store path + key mode; when set alongside `memory`, `fence`, and `rooms`, starts Contract v5.
+    public var factory: EngineHelperFactoryLaunch?
     /// Owner trial only: the helper reads and never answers.
     public var stopAnswering: Bool
     /// `NAME=value` entries; the supervisor's environment rule applies.
@@ -91,6 +105,7 @@ public struct EngineHelperProcessLaunch: Sendable {
                 memory: EngineHelperMemoryLaunch? = nil,
                 fence: EngineHelperFenceLaunch? = nil,
                 rooms: EngineHelperRoomsLaunch? = nil,
+                factory: EngineHelperFactoryLaunch? = nil,
                 stopAnswering: Bool = false, environment: [String], workingFolder: ParticipantWorkingFolder) {
         self.supervisorPath = supervisorPath
         self.nodePath = nodePath
@@ -99,6 +114,7 @@ public struct EngineHelperProcessLaunch: Sendable {
         self.memory = memory
         self.fence = fence
         self.rooms = rooms
+        self.factory = factory
         self.stopAnswering = stopAnswering
         self.environment = environment
         self.workingFolder = workingFolder
@@ -108,6 +124,15 @@ public struct EngineHelperProcessLaunch: Sendable {
     public var binary: String { NetworkBlockRule.toolPath }
     /// Exactly what the supervisor is asked to run after the binary path.
     public var arguments: [String] {
+        if let memory, let fence, let rooms, let factory {
+            return EngineHelperCommandLineRule.argumentsV5(
+                nodePath: nodePath, helperPath: helperPath, logbookPath: logbookPath,
+                vaultDir: memory.vaultDir, memoryDbPath: memory.memoryDbPath,
+                decisionsDir: fence.decisionsDir, decisionsStorePath: fence.decisionsStorePath,
+                snapshotsDir: fence.snapshotsDir, roomsDir: rooms.roomsDir,
+                factoryDir: factory.factoryDir, keysMode: factory.keysMode,
+                stopAnswering: stopAnswering)
+        }
         if let memory, let fence, let rooms {
             return EngineHelperCommandLineRule.argumentsV4(
                 nodePath: nodePath, helperPath: helperPath, logbookPath: logbookPath,

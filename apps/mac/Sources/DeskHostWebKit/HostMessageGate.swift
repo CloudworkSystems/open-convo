@@ -84,12 +84,21 @@ public enum HostRequestPipeline {
         case refused(HostResponse)
     }
 
+    public enum DecodedWithLanes: Equatable, Sendable {
+        case request(HostRequest)
+        case roomsRequest(DeskRoomsWebViewRequest)
+        case factoryRequest(DeskFactoryWebViewRequest)
+        case refused(HostResponse)
+    }
+
     public static func decode(_ body: NSDictionary, acceptsParticipant: Bool = false) -> Decoded {
-        switch decodeWithRooms(body, acceptsParticipant: acceptsParticipant, acceptsRooms: false) {
+        switch decodeWithLanes(body, acceptsParticipant: acceptsParticipant, acceptsRooms: false, acceptsFactory: false) {
         case .request(let req): return .request(req)
         case .refused(let resp): return .refused(resp)
         case .roomsRequest(let roomReq):
             return .refused(.refused(.unknownOperation, echo: roomReq.echo))
+        case .factoryRequest(let factoryReq):
+            return .refused(.refused(.unknownOperation, echo: factoryReq.echo))
         }
     }
 
@@ -101,6 +110,23 @@ public enum HostRequestPipeline {
     public static func decodeWithRooms(_ body: NSDictionary,
                                        acceptsParticipant: Bool = false,
                                        acceptsRooms: Bool = false) -> DecodedWithRooms {
+        switch decodeWithLanes(body, acceptsParticipant: acceptsParticipant, acceptsRooms: acceptsRooms, acceptsFactory: false) {
+        case .request(let req): return .request(req)
+        case .roomsRequest(let roomReq): return .roomsRequest(roomReq)
+        case .refused(let resp): return .refused(resp)
+        case .factoryRequest(let factoryReq):
+            return .refused(.refused(.unknownOperation, echo: factoryReq.echo))
+        }
+    }
+
+    /// Decodes an admitted WebKit message object, additionally admitting ONLY the 6 WebView
+    /// meeting-room ops when `acceptsRooms == true` and ONLY the 4 WebView build-safe ops when
+    /// `acceptsFactory == true` (True Convo Test only). Every native-only `rooms.*` and
+    /// `factory.*` operation ALWAYS returns `.refused(unknown-operation)`.
+    public static func decodeWithLanes(_ body: NSDictionary,
+                                       acceptsParticipant: Bool = false,
+                                       acceptsRooms: Bool = false,
+                                       acceptsFactory: Bool = false) -> DecodedWithLanes {
         let value: JSONValue
         do {
             value = try JSONBridge.jsonValue(from: body, byteBudget: ProofLimits.envelopeBytes)
@@ -116,6 +142,14 @@ public enum HostRequestPipeline {
             switch roomOutcome {
             case .request(let roomRequest):
                 return .roomsRequest(roomRequest)
+            case .rejected(let rejection):
+                return .refused(.refused(rejection.refusal, echo: rejection.echo))
+            }
+        }
+        if acceptsFactory, let factoryOutcome = DeskFactoryWebViewRequestDecoder.decodeIfAllowedFactoryOperation(value) {
+            switch factoryOutcome {
+            case .request(let factoryRequest):
+                return .factoryRequest(factoryRequest)
             case .rejected(let rejection):
                 return .refused(.refused(rejection.refusal, echo: rejection.echo))
             }

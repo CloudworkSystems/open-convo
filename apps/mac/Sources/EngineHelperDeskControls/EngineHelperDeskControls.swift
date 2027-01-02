@@ -341,7 +341,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.decisionsInbox(afterCursor: afterCursor) },
-                v4: { try await $0.decisionsInbox(afterCursor: afterCursor) }
+                v4: { try await $0.decisionsInbox(afterCursor: afterCursor) },
+                v5: { try await $0.decisionsInbox(limit: nil, afterCursor: afterCursor) }
             )
             return DeskDecisionInboxPage(
                 status: Self.storeStatus(res.status),
@@ -357,7 +358,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.decisionsHistory() },
-                v4: { try await $0.decisionsHistory() }
+                v4: { try await $0.decisionsHistory() },
+                v5: { try await $0.decisionsHistory() }
             )
             return DeskDecisionHistoryPage(
                 status: Self.storeStatus(res.status),
@@ -401,7 +403,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         let result = await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) },
-                v4: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) }
+                v4: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) },
+                v5: { try await $0.decide(decisionId: decisionId, decision: mappedAction, deferMode: deferMode) }
             )
             return DeskDecisionActionOutcome(
                 decisionId: res.decisionId,
@@ -422,12 +425,15 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.listSnapshots(afterCursor: afterCursor) },
-                v4: { try await $0.listSnapshots(afterCursor: afterCursor) }
+                v4: { try await $0.listSnapshots(afterCursor: afterCursor) },
+                v5: { try await $0.listSnapshots(limit: nil, afterCursor: afterCursor) }
             )
+            // Keep internal factory staging snapshots (`fc-*`) hidden from owner-facing Undo Jobs.
+            let visibleSnapshots = res.snapshots.filter { !EngineHelperContractV5.isInternalFactorySnapshotId($0.jobId) }
             return DeskFenceSnapshotListPage(
                 status: Self.storeStatus(res.status),
                 emptyMessage: res.emptyMessage,
-                snapshots: res.snapshots.map { snap in
+                snapshots: visibleSnapshots.map { snap in
                     DeskFenceSnapshot(
                         jobId: snap.jobId,
                         workDir: snap.workDir,
@@ -460,6 +466,13 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
                     )
                 },
                 v4: {
+                    try await $0.inspectSnapshot(
+                        jobId: jobId,
+                        afterPath: afterPath,
+                        expectedConflictStateHash: expectedConflictStateHash
+                    )
+                },
+                v5: {
                     try await $0.inspectSnapshot(
                         jobId: jobId,
                         afterPath: afterPath,
@@ -503,6 +516,13 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
                         confirmConflictOverwrite: confirmConflictOverwrite,
                         expectedConflictStateHash: expectedConflictStateHash
                     )
+                },
+                v5: {
+                    try await $0.undoSnapshot(
+                        jobId: jobId,
+                        confirmConflictOverwrite: confirmConflictOverwrite,
+                        expectedConflictStateHash: expectedConflictStateHash
+                    )
                 }
             )
             return DeskFenceUndoOutcome(
@@ -520,7 +540,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.listJobKeys(jobId: jobId) },
-                v4: { try await $0.listJobKeys(jobId: jobId) }
+                v4: { try await $0.listJobKeys(jobId: jobId) },
+                v5: { try await $0.listJobKeys(jobId: jobId) }
             )
             return DeskFenceJobKeysList(
                 jobId: res.jobId,
@@ -533,7 +554,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         await runDecisions { conn in
             let res = try await conn.runFenceCumulative(
                 v3: { try await $0.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled) },
-                v4: { try await $0.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled) }
+                v4: { try await $0.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled) },
+                v5: { try await $0.toggleJobKey(jobId: jobId, keyName: keyName, enabled: enabled) }
             )
             return DeskFenceJobKeySwitch(keyName: res.keyName, enabled: res.enabled)
         }
@@ -593,7 +615,7 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
         case .refused?: return .couldNotAnswer
         case .notRunning?, .stuck?, .stopped?, .badReply?, nil:
             switch status {
-            case .notSet, .memoryRefused, .fenceRefused, .roomsRefused:
+            case .notSet, .memoryRefused, .fenceRefused, .roomsRefused, .factoryRefused:
                 return .notSetUp
             case .versionMismatch(let seen):
                 return .versionMismatch(expected: expectedVersion, seen: seen)
@@ -728,6 +750,8 @@ public final class EngineHelperDeskControls: DeskEngineStatusControlling, DeskEn
             return .fenceSettingsRefused(reason.plainWords)
         case .roomsRefused(let reason):
             return .roomsSettingsRefused(reason.plainWords)
+        case .factoryRefused(let reason):
+            return .factorySettingsRefused(reason.plainWords)
         case .notFound(let path): return .notFound(path: path)
         case .starting: return .starting
         case .running(let version): return .running(version: version)
