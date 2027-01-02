@@ -12,6 +12,8 @@ import Testing
 private final class FakeDecisionInboxProvider: DeskDecisionInboxProviding {
     var inboxAsyncHandler: ((String?) async -> Result<DeskDecisionInboxPage, DeskDecisionInboxError>)?
     var inboxHandler: ((String?) -> Result<DeskDecisionInboxPage, DeskDecisionInboxError>)?
+    var historyAsyncHandler: (() async -> Result<DeskDecisionHistoryPage, DeskDecisionInboxError>)?
+    var historyHandler: (() -> Result<DeskDecisionHistoryPage, DeskDecisionInboxError>)?
     var historyResult: Result<DeskDecisionHistoryPage, DeskDecisionInboxError> = .success(DeskDecisionHistoryPage(status: .ready))
     var decideHandler: ((String, DeskDecisionAction) -> Result<DeskDecisionActionOutcome, DeskDecisionInboxError>)?
     var snapshotsHandler: ((String?) -> Result<DeskFenceSnapshotListPage, DeskDecisionInboxError>)?
@@ -29,6 +31,7 @@ private final class FakeDecisionInboxProvider: DeskDecisionInboxProviding {
     private(set) var recordedInspectCalls: [(jobId: String, afterPath: String?, expectedHash: String?)] = []
     private(set) var recordedUndoCalls: [(jobId: String, confirm: Bool, expectedHash: String?)] = []
     private(set) var recordedKeyToggles: [(jobId: String, keyName: String, enabled: Bool)] = []
+    private(set) var recordedHistoryCalls = 0
     private(set) var retryCalls = 0
 
     func decisionsInbox(afterCursor: String?) async -> Result<DeskDecisionInboxPage, DeskDecisionInboxError> {
@@ -39,7 +42,10 @@ private final class FakeDecisionInboxProvider: DeskDecisionInboxProviding {
     }
 
     func decisionsHistory() async -> Result<DeskDecisionHistoryPage, DeskDecisionInboxError> {
-        historyResult
+        recordedHistoryCalls += 1
+        if let historyAsyncHandler { return await historyAsyncHandler() }
+        if let historyHandler { return historyHandler() }
+        return historyResult
     }
 
     func decide(decisionId: String, action: DeskDecisionAction) async -> Result<DeskDecisionActionOutcome, DeskDecisionInboxError> {
@@ -899,6 +905,107 @@ struct DeskDecisionInboxTests {
         #expect(provider.recordedDecisions.count == 2)
         #expect(provider.recordedDecisions[1].decisionId == "dec-0002")
         #expect(provider.recordedDecisions[1].action == .deny)
+
+        controller.shutDown()
+    }
+
+    @Test("Answering a card auto-refreshes History with source: person without clicking Refresh")
+    func answeringCardAutoRefreshesHistoryWithoutManualRefresh() async {
+        let provider = FakeDecisionInboxProvider()
+        let card = makeCard(1, fenceKind: .extraFolder)
+        var entries: [DeskDecisionHistoryEntry] = [
+            DeskDecisionHistoryEntry(seq: 1, type: "asked", decisionId: "dec-0001", actionId: card.actionId, kind: "file", description: card.description, at: "2026-12-09T08:00:00Z"),
+        ]
+        provider.inboxHandler = { _ in
+            .success(DeskDecisionInboxPage(status: .ready, pending: [card]))
+        }
+        provider.historyHandler = {
+            .success(DeskDecisionHistoryPage(status: .ready, entries: entries))
+        }
+        provider.decideHandler = { id, action in
+            entries.append(DeskDecisionHistoryEntry(
+                seq: 2,
+                type: "answered",
+                decisionId: id,
+                answer: action == .approve ? "yes" : "no",
+                source: "person",
+                at: "2026-12-09T08:01:00Z"
+            ))
+            return .success(DeskDecisionActionOutcome(decisionId: id, decision: "approve", state: "approved"))
+        }
+
+        let model = DeskDecisionInboxModel(provider: provider)
+        await model.refresh()
+        #expect(model.historyEntries.count == 1)
+
+        await model.decideSelected(action: .approve)
+        #expect(model.pendingCards.isEmpty)
+        #expect(model.historyEntries.count == 2)
+        #expect(model.historyEntries[1].type == "answered")
+        #expect(model.historyEntries[1].decisionId == "dec-0001")
+        #expect(model.historyEntries[1].source == "person")
+    }
+
+    @Test("Switching to the History tab auto-refreshes newly recorded entries and drops stale responses")
+    func switchingToHistoryTabAutoRefreshesAndDropsStaleResponses() async {
+        let provider = FakeDecisionInboxProvider()
+        var entries: [DeskDecisionHistoryEntry] = [
+            DeskDecisionHistoryEntry(seq: 1, type: "asked", decisionId: "dec-0001", at: "2026-12-09T08:00:00Z"),
+        ]
+        provider.historyHandler = {
+            .success(DeskDecisionHistoryPage(status: .ready, entries: entries))
+        }
+
+        let controller = DeskDecisionInboxWindowController(provider: provider)
+        await controller.model.refresh()
+        #expect(controller.model.historyEntries.count == 1)
+        let callsBeforeTabSwitch = provider.recordedHistoryCalls
+
+        // Record an external answer in the ledger before switching tabs.
+        entries.append(DeskDecisionHistoryEntry(
+            seq: 2,
+            type: "answered",
+            decisionId: "dec-0001",
+            answer: "yes",
+            source: "person",
+            at: "2026-12-09T08:02:00Z"
+        ))
+
+        controller.tabControl.selectedSegment = DeskDecisionInboxTab.history.rawValue
+        controller.tabControl.sendAction(controller.tabControl.action, to: controller.tabControl.target)
+
+        for _ in 0..<40 where controller.model.historyEntries.count < 2 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(provider.recordedHistoryCalls == callsBeforeTabSwitch + 1)
+        #expect(controller.model.historyEntries.count == 2)
+        #expect(controller.model.historyEntries[1].source == "person")
+
+        // Stale overlapping history response must not overwrite a newer history refresh
+        // AND must not fire a redundant onChange render after the newer call already rendered.
+        var callCount = 0
+        var changeCount = 0
+        let previousOnChange = controller.model.onChange
+        controller.model.onChange = {
+            changeCount += 1
+            previousOnChange?()
+        }
+        provider.historyHandler = nil
+        provider.historyAsyncHandler = {
+            callCount += 1
+            if callCount == 1 {
+                try? await Task.sleep(for: .milliseconds(40))
+                return .success(DeskDecisionHistoryPage(status: .ready, entries: [entries[0]]))
+            }
+            return .success(DeskDecisionHistoryPage(status: .ready, entries: entries))
+        }
+        async let slow: Void = controller.model.refreshHistory()
+        try? await Task.sleep(for: .milliseconds(5))
+        await controller.model.refreshHistory()
+        let changesAfterFast = changeCount
+        await slow
+        #expect(controller.model.historyEntries.count == 2)
+        #expect(changeCount == changesAfterFast, "superseded refreshHistory() must not fire a redundant onChange")
 
         controller.shutDown()
     }
