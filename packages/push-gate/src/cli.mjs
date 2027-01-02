@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createSession } from './app-token.mjs';
+import { DesktopError, desktopCommand } from './desktop.mjs';
 import { API_BASE, GIT_URL } from './constants.mjs';
 import { KeyUnavailable, NoConnection, RateLimited, SignInFailed, WrongReach, scrub } from './errors.mjs';
 import { NOTHING_WAITING, allow, runOnce, status } from './gate.mjs';
@@ -21,6 +22,8 @@ import { GateRecordError } from './store.mjs';
 const USAGE = `Usage:
   push-gate token [--permissions name:level,...] -- <command> [arguments]
   push-gate run-once [--restart] [--quiet]
+  push-gate prepare-desktop <desktop-copy> <desktop-commit> <main-commit>
+  push-gate verify-desktop <desktop-copy> <desktop-commit> <main-commit>
   push-gate status
   push-gate allow <request>
 
@@ -91,6 +94,22 @@ function runWithToken(command, args, token, { env, gitUrl, spawnImpl }) {
  */
 export async function main(argv, { loadSeam, env = process.env, out = (line) => console.log(line), err = (line) => console.error(line), now = Date.now, apiBase = API_BASE, gitUrl = GIT_URL, fetchImpl = fetch, spawnImpl = spawn, run, input, output } = {}) {
   const [command, ...rest] = argv;
+
+  if (command === 'prepare-desktop' || command === 'verify-desktop') {
+    if (rest.length !== 3) {
+      err(USAGE);
+      return 2;
+    }
+    try {
+      const result = desktopCommand(command, rest);
+      out((result.staged ? 'Staged for review' : 'Verified') + ' on ' + result.branch + '. Desktop ' + result.revision
+        + ' reproduces tree ' + result.tree + ' from ' + result.files + ' files. Nothing queued or sent.');
+      return 0;
+    } catch (error) {
+      err(error instanceof DesktopError ? error.message : 'The desktop check stopped. Inspect the local source and public copies.');
+      return 1;
+    }
+  }
 
   if (command === 'status') {
     try {

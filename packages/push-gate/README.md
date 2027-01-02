@@ -50,6 +50,60 @@ files and its git checkout. `PUSH_GATE_SHARED` (default `<home>/shared`)
 holds `requests/`, where agents drop requests, and `results/`, which only
 the gate writes.
 
+### Preparing OpenConvo Desktop locally
+
+The [desktop preparation plan](../../docs/plans/desktop-preparation.md)
+describes the inputs, limits and approval steps for these local commands.
+
+The desktop and the public repository have different Git histories. Keep a
+clean local copy of each. Start a separate review branch from the checked
+public `main` revision. Keep publishing disabled on the desktop's T3 remote.
+Run these commands at the public copy's root using the reviewed Push Gate
+binary. Use full commit IDs for both revisions.
+
+    node "$GATE" prepare-desktop "$DESKTOP_COPY" "$DESKTOP_COMMIT" "$PUBLIC_MAIN"
+    git diff --cached --stat
+    git diff --cached --check
+
+Review the staged files, including attribution and privacy, then commit them
+locally as one desktop-only commit. Extra commits could expose files later
+removed from the branch, so verification refuses them. Run the following check
+on that exact public commit.
+
+    node "$GATE" verify-desktop "$DESKTOP_COPY" "$DESKTOP_COMMIT" "$PUBLIC_MAIN"
+
+Preparation stages only `desktop/`. It reads committed free overlay files,
+the registered upstream changes and original notices. It excludes local
+reports, settings, other editions and desktop Git history. It rejects
+unregistered changes and several recognizable kinds of private material.
+Reviewers must still inspect the content. Later updates must descend from
+the previous desktop revision and reproduce its previous snapshot first.
+This version supports updates on the same T3 release and file list only.
+Before changing the release, approved files or snapshot format, review a
+Gate update that can still check the earlier snapshot.
+
+Git rejects whitespace errors, including trailing spaces in Markdown or
+lines in the saved patch. Review the original edits and run the checks again.
+If a correction is needed after a push, start a fresh branch at the checked
+main and prepare one replacement commit for a new review and pull request.
+Keep the earlier branch intact. Never force-push it.
+
+Verification reconstructs the complete source in a temporary Git index
+and compares the resulting file contents, names and executable flags with
+the specified desktop commit. It needs the original local desktop repository
+with its pinned T3 tag and the tested desktop commit. A reader with just
+the upstream source can follow the instructions in `desktop/README.md`.
+The check makes no claim about GitHub's current revision. Confirm that
+separately using an authorized read.
+
+Neither command signs in, runs code from the candidate, creates a queue
+request, contacts GitHub or installs anything. To abandon a preparation,
+discard the isolated review copy. After publication a reviewed revert can
+remove the desktop addition without touching earlier apps. Any future push
+still needs owner authorization and independent review of the exact public
+commit. Use the normal request process below. Changes to Push Gate itself
+need separate owner review.
+
 ## Requests
 
 A request is a JSON file in `requests/`. Its file name, without `.json`, is
